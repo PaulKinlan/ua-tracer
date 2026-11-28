@@ -1407,15 +1407,104 @@ function fmtTraceDelta(ms: number, space = false): string {
   return `+${fmtDelta(ms)}`;
 }
 
+const PARENT_SHORT_LABEL: Partial<Record<AssetKind, string>> = {
+  css: "CSS",
+  "css-print": "print",
+  iframe: "iframe",
+  redirect: "302",
+  manifest: "manifest",
+  js: "JS",
+  module: "module",
+  worker: "worker",
+};
+
+const PROBE_PARENT_KIND: Partial<Record<AssetKind, AssetKind>> = {
+  "css-import": "css",
+  "css-import-print": "css",
+  "css-bg": "css",
+  "css-font": "css",
+  "css-dark": "css",
+  "css-light": "css",
+  "css-reduced-motion": "css",
+  "css-contrast-more": "css",
+  "css-reduced-transparency": "css",
+  "css-forced-colors": "css",
+  "css-inverted-colors": "css",
+  "css-reduced-data": "css",
+  "css-coarse": "css",
+  "css-fine": "css",
+  "css-hover": "css",
+  "css-vp-narrow": "css",
+  "css-vp-wide": "css",
+  "css-portrait": "css",
+  "css-landscape": "css",
+  "css-gamut-p3": "css",
+  "css-hdr": "css",
+  "css-scripting-enabled": "css",
+  "css-scripting-none": "css",
+  "css-standalone": "css",
+  "css-never": "css",
+  "css-has": "css",
+  "css-anchor": "css",
+  "css-scroll-timeline": "css",
+  "css-print-bg": "css-print",
+  "iframe-img": "iframe",
+  "redirect-target": "redirect",
+  "manifest-icon": "manifest",
+  "js-ran": "js",
+  "js-delayed": "js",
+  "fetch-ran": "js",
+  "wasm-ran": "js",
+  worker: "js",
+  ws: "js",
+  sse: "js",
+  "fetch-later": "js",
+  pagehide: "js",
+  harness: "js",
+  "webmcp-api": "js",
+  "webmcp-tool": "js",
+  timing: "js",
+  "module-ran": "module",
+  "worker-ran": "worker",
+};
+
+function buildFirstTsByKind(hits: HitRecord[]): Map<AssetKind, number> {
+  const map = new Map<AssetKind, number>();
+  for (const h of hits) {
+    const prev = map.get(h.kind);
+    if (prev === undefined || h.ts < prev) map.set(h.kind, h.ts);
+  }
+  return map;
+}
+
+function resolveParentDelta(
+  hit: HitRecord,
+  firstTsByKind: Map<AssetKind, number>,
+): { parentKind: AssetKind; parentLabel: string; parentTs: number; sinceParent: number } | null {
+  const parentKind = PROBE_PARENT_KIND[hit.kind];
+  if (!parentKind) return null;
+  const parentTs = firstTsByKind.get(parentKind);
+  if (parentTs === undefined) return null;
+  const sinceParent = hit.ts - parentTs;
+  if (sinceParent < 0) return null;
+  return {
+    parentKind,
+    parentLabel: PARENT_SHORT_LABEL[parentKind] ?? parentKind,
+    parentTs,
+    sinceParent,
+  };
+}
+
 const MAX_WATERFALL_ROWS = 150;
 
 function serverWaterfallSvg(hits: HitRecord[], t0: number): string {
   if (hits.length === 0) return "";
   const shown = hits.slice(0, MAX_WATERFALL_ROWS);
+  const firstTsByKind = buildFirstTsByKind(hits);
   const rowH = 20;
   const labelW = 215;
-  const plotW = 420;
-  const width = 760;
+  const plotW = 400;
+  const width = 780;
   const padTop = 26;
   const height = padTop + shown.length * rowH + 10;
   const deltas = shown.map((h) => Math.max(0, h.ts - t0));
@@ -1454,16 +1543,40 @@ function serverWaterfallSvg(hits: HitRecord[], t0: number): string {
       const rawLabel = KIND_LABEL[h.kind] ?? h.kind;
       const label = escapeHtml(rawLabel.length > 30 ? `${rawLabel.slice(0, 29)}…` : rawLabel);
       const fullLabel = escapeHtml(rawLabel);
-      const guide =
-        xPos > labelW
-          ? `<line x1="${labelW}" y1="${y + 9}" x2="${xPos}" y2="${y + 9}" stroke="${fill}" stroke-width="1.5" opacity="0.22"/>`
-          : "";
+
+      const parentInfo = resolveParentDelta(h, firstTsByKind);
+      let guide = "";
+      let parentTitleNote = "";
+      let parentTspan = "";
+      if (parentInfo) {
+        const parentDelta = Math.max(0, parentInfo.parentTs - t0);
+        const parentOffset =
+          zoomed && parentDelta > scaleMax ? plotW : Math.round((parentDelta / scaleMax) * plotW);
+        const xParent = labelW + parentOffset;
+        const pLabel = escapeHtml(parentInfo.parentLabel);
+        const pDeltaStr = fmtTraceDelta(parentInfo.sinceParent);
+        parentTitleNote = `; ${pDeltaStr} after ${pLabel}`;
+        if (!isLate) {
+          parentTspan = `<tspan opacity="0.68"> (${pDeltaStr} ← ${pLabel})</tspan>`;
+        }
+        if (xPos > xParent) {
+          guide =
+            `<line x1="${labelW}" y1="${y + 9}" x2="${xParent}" y2="${y + 9}" stroke="currentColor" stroke-width="1" opacity="0.1"/>` +
+            `<line x1="${xParent}" y1="${y + 9}" x2="${xPos}" y2="${y + 9}" stroke="${fill}" stroke-width="2" opacity="0.5"/>` +
+            `<circle cx="${xParent}" cy="${y + 9}" r="2.5" fill="${fill}" opacity="0.7"/>`;
+        } else if (xPos > labelW) {
+          guide = `<line x1="${labelW}" y1="${y + 9}" x2="${xPos}" y2="${y + 9}" stroke="${fill}" stroke-width="1.5" opacity="0.22"/>`;
+        }
+      } else if (xPos > labelW) {
+        guide = `<line x1="${labelW}" y1="${y + 9}" x2="${xPos}" y2="${y + 9}" stroke="${fill}" stroke-width="1.5" opacity="0.22"/>`;
+      }
+
       return `<g>
-  <title>${fullLabel}: +${delta}ms (server arrival)</title>
+  <title>${fullLabel}: +${delta}ms (server arrival${parentTitleNote})</title>
   <text x="4" y="${y + 13}" font-size="11" font-family="monospace" fill="currentColor">${label}</text>
   ${guide}
   <rect x="${markerX}" y="${y + 3}" width="8" height="12" rx="4" fill="${fill}" opacity="${opacity}"/>
-  <text x="${markerX + 12}" y="${y + 13}" font-size="10" font-family="monospace" fill="currentColor">${deltaLabel}</text>
+  <text x="${markerX + 12}" y="${y + 13}" font-size="10" font-family="monospace" fill="currentColor">${deltaLabel}${parentTspan}</text>
 </g>`;
     })
     .join("\n");
@@ -1832,16 +1945,21 @@ export function traceDetailHtml(
       : ""
   }`;
 
+  const firstTsByKind = buildFirstTsByKind(hits);
   const rows = hits
     .map((h) => {
       const delta = h.ts - t0;
+      const parentInfo = resolveParentDelta(h, firstTsByKind);
+      const parentSub = parentInfo
+        ? `<div class="muted" style="font-size:0.85em">${fmtTraceDelta(parentInfo.sinceParent)} ← ${escapeHtml(parentInfo.parentLabel)}</div>`
+        : "";
       const cookiePill =
         h.kind !== "homepage" && h.cookieSent
           ? ' <span class="badge meta" title="Sent ua-tracer-trace cookie">cookie</span>'
           : "";
       return `<tr>
   <td class="mono ts-cell">${fmtTs(h.ts)}</td>
-  <td class="delta mono" title="${delta >= 0 ? `+${delta} ms` : `${delta} ms`}">${fmtTraceDelta(delta, true)}</td>
+  <td class="delta mono" title="${delta >= 0 ? `+${delta} ms` : `${delta} ms`}">${fmtTraceDelta(delta, true)}${parentSub}</td>
   <td><span class="badge kind">${escapeHtml(KIND_LABEL[h.kind] ?? h.kind)}</span>${cookiePill}</td>
   <td class="mono">${escapeHtml(h.method)}</td>
   <td><span class="ua" title="${escapeHtml(h.ua)}">${escapeHtml(h.ua || "—")}</span></td>
@@ -1961,7 +2079,7 @@ ${baselineBanner}
 ${edgeStrip}
 ${summary}
 <h2>Server-side request waterfall</h2>
-<p>Every request the server received for this trace, in receive order. Markers show server arrival time relative to <code>GET /</code> (<code>+0ms</code>), not client fetch duration; see the client-side waterfall below for request start, TTFB, and download spans.</p>
+<p>Every request the server received for this trace, in receive order. Markers show server arrival time relative to <code>GET /</code> (<code>+0ms</code>); bold connectors and <code>(+ms ← parent)</code> labels trace server-inferred parent → child fetch delays for nested CSS, iframe, manifest, <code>302</code>, JS, and Worker dependencies.</p>
 ${serverWaterfallSvg(hits, t0)}
 <div id="hits" class="scrollx"><table>
 <thead><tr><th scope="col">Received</th><th scope="col">Δ</th><th scope="col">Kind</th><th scope="col">Method</th><th scope="col">User-Agent</th></tr></thead>

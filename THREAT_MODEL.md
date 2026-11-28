@@ -42,7 +42,7 @@ JS?". It runs on Cloudflare Workers + Cloudflare D1 (live at uatracer.com):
   reports.ts:1495), daily rollups (`refreshDailyRollups`, reports.ts:1186), and CSV exports
   (`tracesToCsv`, reports.ts:699).
 - `views.ts` renders all HTML and dynamic `1200×630` OpenGraph SVG cards (`aboutPageHtml`,
-  views.ts:3280; `traceOgSvg`, views.ts:3124; `agentOgSvg`, views.ts:3222); `probes.ts` generates
+  views.ts:3398; `traceOgSvg`, views.ts:3242; `agentOgSvg`, views.ts:3340); `probes.ts` generates
   probe assets and the external live-poller script `TRACE_LIVE_JS` (probes.ts:639).
 - `crons.ts` runs the hourly D1 snapshot-repair & rollup pass via `handleScheduledRepair` (crons.ts:149)
   when `UA_TRACER_CRON` is enabled (wrangler.jsonc:14). `backfill.ts` / `backfill-verified.ts` are
@@ -232,10 +232,10 @@ Actors:
 
 - All client strings (UA, headers, Client Hints, probe paths, query filters, report/form bodies,
   security recon paths, Web Bot Auth notes, anomaly flags, baseline comparisons) pass through `escapeHtml`
-  (views.ts:76) across `traceDetailHtml` (views.ts:1536), `serverWaterfallSvg` (views.ts:1412),
-  `reportsPageHtml` (views.ts:2233), `securityPageHtml` (views.ts:2577), `agentPageHtml`
-  (views.ts:2798), `comparePageHtml` (views.ts:2990), `traceOgSvg` (views.ts:3124), and
-  `agentOgSvg` (views.ts:3222).
+  (views.ts:76) across `traceDetailHtml` (views.ts:1649), `serverWaterfallSvg` (views.ts:1500),
+  `reportsPageHtml` (views.ts:2351), `securityPageHtml` (views.ts:2695), `agentPageHtml`
+  (views.ts:2916), `comparePageHtml` (views.ts:3108), `traceOgSvg` (views.ts:3242), and
+  `agentOgSvg` (views.ts:3340).
 - Client-side live updates load only from static first-party `/static/trace-live.js` (`TRACE_LIVE_JS`,
   probes.ts:639) using DOM node text construction.
 
@@ -277,7 +277,7 @@ does the same shape recur at the next ingress?"**
   from wire headers (`clientHeaders`, storage.ts:62; `withEvidence`, storage.ts:961); annotations come
   only from `EVIDENCE_KEYS` (storage.ts:42).
 - **I3 — Escape HTML/SVG & neutralize CSV.** All untrusted strings go through `escapeHtml`
-  (views.ts:76) in HTML/SVG cards (`traceOgSvg`, views.ts:3124; `agentOgSvg`, views.ts:3222) and CSV
+  (views.ts:76) in HTML/SVG cards (`traceOgSvg`, views.ts:3242; `agentOgSvg`, views.ts:3340) and CSV
   formula escaping (`csvCell`, reports.ts:689; `securityProbesToCsv`, security-probes.ts:645).
 - **I4 — Unenumerable trace secrets.** Wrong/missing secrets on `/r/`, `speculation.json`, and
   `/r-disallowed/` return indistinguishable 404s via `storedSecret` (server.ts:555-563);

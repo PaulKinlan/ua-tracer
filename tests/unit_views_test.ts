@@ -1254,4 +1254,137 @@ describe("unit_views", () => {
       ".delta { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }",
     );
   });
+
+  test("server timeline infers parent -> child delays for no-JS parsers and tolerates orphan hits", () => {
+    const trace: TraceRecord = {
+      id: "nojs-tree",
+      ts: 2_000_000,
+      ip: "198.51.100.77",
+      ua: "SimpleParserBot/1.0",
+      method: "GET",
+      headers: {},
+    };
+    const hits: HitRecord[] = [
+      {
+        id: "nojs-tree",
+        kind: "homepage",
+        ts: 2_000_000,
+        ip: "198.51.100.77",
+        ua: "UA",
+        method: "GET",
+        headers: {},
+      },
+      {
+        id: "nojs-tree",
+        kind: "css",
+        ts: 2_000_268,
+        ip: "198.51.100.77",
+        ua: "UA",
+        method: "GET",
+        headers: {},
+      },
+      {
+        id: "nojs-tree",
+        kind: "iframe",
+        ts: 2_000_286,
+        ip: "198.51.100.77",
+        ua: "UA",
+        method: "GET",
+        headers: {},
+      },
+      {
+        id: "nojs-tree",
+        kind: "redirect",
+        ts: 2_000_291,
+        ip: "198.51.100.77",
+        ua: "UA",
+        method: "GET",
+        headers: {},
+      },
+      {
+        id: "nojs-tree",
+        kind: "manifest",
+        ts: 2_000_355,
+        ip: "198.51.100.77",
+        ua: "UA",
+        method: "GET",
+        headers: {},
+      },
+      {
+        id: "nojs-tree",
+        kind: "css-import",
+        ts: 2_000_488,
+        ip: "198.51.100.77",
+        ua: "UA",
+        method: "GET",
+        headers: {},
+      },
+      {
+        id: "nojs-tree",
+        kind: "iframe-img",
+        ts: 2_000_487,
+        ip: "198.51.100.77",
+        ua: "UA",
+        method: "GET",
+        headers: {},
+      },
+      {
+        id: "nojs-tree",
+        kind: "redirect-target",
+        ts: 2_000_491,
+        ip: "198.51.100.77",
+        ua: "UA",
+        method: "GET",
+        headers: {},
+      },
+      {
+        id: "nojs-tree",
+        kind: "manifest-icon",
+        ts: 2_000_505,
+        ip: "198.51.100.77",
+        ua: "UA",
+        method: "GET",
+        headers: {},
+      },
+      {
+        id: "nojs-tree",
+        kind: "css-bg",
+        ts: 2_001_002,
+        ip: "198.51.100.77",
+        ua: "UA",
+        method: "GET",
+        headers: {},
+      },
+      // Orphan child whose parent ("worker") was never fetched
+      {
+        id: "nojs-tree",
+        kind: "worker-ran",
+        ts: 2_001_100,
+        ip: "198.51.100.77",
+        ua: "UA",
+        method: "GET",
+        headers: {},
+      },
+    ];
+    const html = traceDetailHtml(trace, hits);
+
+    // SVG dependency delta labels + anchor circles + tooltip parent notes
+    expect(html).toContain("(+220ms ← CSS)");
+    expect(html).toContain("(+201ms ← iframe)");
+    expect(html).toContain("(+200ms ← 302)");
+    expect(html).toContain("(+150ms ← manifest)");
+    expect(html).toContain("(+734ms ← CSS)");
+    expect(html).toContain("<circle ");
+    expect(html).toContain("(server arrival; +220ms after CSS)</title>");
+
+    // Table delta cells also include muted parent-relative deltas
+    expect(html).toContain("+220ms ← CSS");
+    expect(html).toContain("+201ms ← iframe");
+    expect(html).toContain("+200ms ← 302");
+    expect(html).toContain("+150ms ← manifest");
+
+    // Orphan child renders safely without a parent link
+    expect(html).not.toContain("← worker");
+    expect(html).not.toContain("NaN");
+  });
 });

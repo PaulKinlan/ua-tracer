@@ -853,21 +853,21 @@ describe("gate_mapping", () => {
       },
       {
         name: "in-range wrong line on literal-anchored config citation",
-        from: "`chrome-profile-` (tests/browser_journey_test.ts:249)",
+        from: "`chrome-profile-` (tests/browser_journey_test.ts:291)",
         to: "`chrome-profile-` (tests/browser_journey_test.ts:10)",
         expect: /cites tests\/browser_journey_test\.ts:10, but nothing it names is on that line/,
       },
       {
         name: "range narrowed to single line leaving symbol outside slack",
-        from: "(`repairHealth`, server.ts:1348-1359)",
-        to: "(`repairHealth`, server.ts:1359)",
-        expect: /cites server\.ts:1359 for `repairHealth`/,
+        from: "(`repairHealth`, server.ts:1640-1651)",
+        to: "(`repairHealth`, server.ts:1651)",
+        expect: /cites server\.ts:1651 for `repairHealth`/,
       },
       {
         name: "range narrowed so symbol sits outside explicit range",
-        from: "(`repairHealth`, server.ts:1348-1359)",
-        to: "(`repairHealth`, server.ts:1352-1359)",
-        expect: /cites server\.ts:1352-1359 for `repairHealth`/,
+        from: "(`repairHealth`, server.ts:1640-1651)",
+        to: "(`repairHealth`, server.ts:1644-1651)",
+        expect: /cites server\.ts:1644-1651 for `repairHealth`/,
       },
     ];
 

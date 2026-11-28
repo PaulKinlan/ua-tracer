@@ -16,6 +16,7 @@ import {
   type TraceStats,
 } from "../storage.ts";
 import {
+  aboutPageHtml,
   agentOgSvg,
   agentPageHtml,
   comparePageHtml,
@@ -77,7 +78,7 @@ describe("unit_views", () => {
     });
     expect(html).not.toContain("p".repeat(MAX_PROBE_PATH_CHARS + 1));
     expect(html).not.toContain("u".repeat(MAX_PROBE_UA_CHARS + 1));
-    expect(html.length).toBeLessThanOrEqual(40_000);
+    expect(html.length).toBeLessThanOrEqual(50_000);
     expect(html).toContain(path.slice(0, MAX_PROBE_PATH_CHARS));
   });
 
@@ -764,5 +765,327 @@ describe("unit_views", () => {
     expect(aSvg.endsWith("</svg>")).toBe(true);
     expect(aSvg).not.toContain("<script>");
     expect(aSvg).toContain("&lt;/text&gt;&lt;script&gt;");
+  });
+
+  test("homepage, trace detail, reports mediaEnv, and /about render and escape cleanly", () => {
+    const html = homepageHtml({
+      id: "tr42",
+      secret: "sec42",
+      traces: [],
+      uaGroups: new Map(),
+      uaFilter: "",
+      totalTraces: 0,
+      origin: "https://uatracer.com",
+    });
+    for (const expected of [
+      'media="print" href="/r/tr42/sec42/print.css"',
+      'ping="/r/tr42/sec42/ping"',
+      "ua-tracer-mq-scheme",
+      "ua-tracer-mq-contrast",
+      "ua-tracer-mq-p3",
+      "ua-tracer-supports-has",
+      "ua-tracer-supports-anchor",
+      "ua-tracer-supports-scroll",
+      "ua-tracer-mq-never",
+      "/r/tr42/sec42/pic.avif",
+      "/r/tr42/sec42/pic.webp",
+      "/r/tr42/sec42/dpr-2x.png 2x",
+      'poster="/r/tr42/sec42/video-poster.png"',
+      "/r/tr42/sec42/clip.mp4",
+      "/r/tr42/sec42/captions.vtt",
+      "/r/tr42/sec42/svg-img.png",
+      "/r/tr42/sec42/redirect.png",
+      'id="ua-agent-probe-form"',
+      'toolname="submit_agent_probe"',
+      'toolautosubmit="true"',
+      "AGENT-ACK-tr42",
+    ]) {
+      expect(html).toContain(expected);
+    }
+
+    const detail = traceDetailHtml(
+      {
+        id: "tr42",
+        ts: 1_700_000_000_000,
+        ip: "198.51.100.1",
+        ua: "Mozilla/5.0 Chrome/135.0.0.0",
+        method: "GET",
+        headers: { "sec-ch-ua-platform": '"<script>macOS</script>"' },
+      },
+      [
+        {
+          id: "tr42",
+          kind: "css-dark",
+          ts: 1_700_000_000_010,
+          ip: "198.51.100.1",
+          ua: "UA",
+          method: "GET",
+          headers: { "sec-ch-prefers-color-scheme": "dark" },
+        },
+        {
+          id: "tr42",
+          kind: "video-src",
+          ts: 1_700_000_000_020,
+          ip: "198.51.100.1",
+          ua: "UA",
+          method: "GET",
+          headers: { range: "bytes=0-" },
+        },
+        {
+          id: "tr42",
+          kind: "agent-form",
+          ts: 1_700_000_000_030,
+          ip: "198.51.100.1",
+          ua: "UA",
+          method: "POST",
+          headers: {
+            "x-report-body": JSON.stringify({
+              agent_name: "<img src=x>",
+              agent_invoked: true,
+              token_matched: true,
+            }),
+          },
+        },
+      ],
+    );
+    expect(detail).toContain("Client Hints (<code>Sec-CH-*</code>) received");
+    expect(detail).toContain("&lt;script&gt;macOS&lt;/script&gt;");
+    expect(detail).toContain("sec-ch-prefers-color-scheme");
+    expect(detail).toContain("used Range header on video");
+    expect(detail).toContain("SubmitEvent.agentInvoked");
+    expect(detail).toContain("matched embedded AGENT-ACK token");
+    expect(detail).not.toContain("<img src=x>");
+    expect(detail).toContain("&lt;img src=x&gt;");
+
+    const reportsWithMedia = reportsPageHtml({
+      window: "7d",
+      totalTraces: 5,
+      matrix: [],
+      spoofing: { bots: [], topSpoofingAsns: [] },
+      series: [],
+      network: { byProtocol: [], byTls: [], topAsns: [], topCountries: [] },
+      securitySummary: { totalHits: 0, uniqueEvents: 0, byCategory: [], topPaths: [], topAsns: [] },
+      mediaEnv: {
+        totalTraces: 5,
+        cssTraces: 4,
+        colorScheme: { dark: 2, light: 2 },
+        preferences: {
+          reducedMotion: 1,
+          contrastMore: 0,
+          reducedTransparency: 0,
+          forcedColors: 0,
+          invertedColors: 0,
+          reducedData: 0,
+        },
+        viewport: { narrow: 1, wide: 3, portrait: 1, landscape: 3 },
+        pointer: { coarse: 1, fine: 3, hover: 3 },
+        display: {
+          gamutP3: 2,
+          hdr: 1,
+          scriptingEnabled: 4,
+          scriptingNone: 0,
+          standalone: 0,
+        },
+        cssEngine: {
+          printCss: 4,
+          importPrint: 0,
+          printBg: 0,
+          cssHas: 4,
+          cssAnchor: 3,
+          cssScrollTimeline: 3,
+          mqTrap: 0,
+        },
+        imageFormats: { avif: 4, webp: 0, fallback: 0 },
+        dpr: { dpr1x: 3, dpr2x: 1 },
+        mediaAndProto: {
+          videoPoster: 4,
+          videoSrc: 4,
+          videoTrack: 4,
+          svgImg: 4,
+          redirectFollow: 4,
+          ws: 3,
+          sse: 3,
+          fetchLater: 2,
+          pagehide: 3,
+          ping: 1,
+        },
+        agentActuation: { harness: 2, webmcpApi: 1, webmcpTool: 1, agentForm: 1 },
+        clientHints: {
+          sampledTraces: 5,
+          tracesWithAnyHint: 3,
+          headerCounts: [{ header: "sec-ch-ua", count: 3 }],
+          topPlatforms: [{ value: '"<evil>"', count: 3 }],
+          topArchs: [],
+          topFormFactors: [],
+          topColorSchemes: [],
+          topDprs: [],
+          topMemories: [],
+          topEcts: [],
+        },
+        byFamily: [
+          {
+            slug: "chrome-desktop",
+            label: "Chrome<XSS>",
+            traces: 4,
+            dark: 2,
+            light: 2,
+            narrow: 0,
+            wide: 4,
+            portrait: 0,
+            landscape: 4,
+            touch: 0,
+            fine: 4,
+            hover: 4,
+            reducedMotion: 1,
+            gamutP3: 2,
+            hdr: 1,
+            scriptingOn: 4,
+            scriptingOff: 0,
+            avif: 4,
+            webp: 0,
+            fallbackImg: 0,
+            dpr1x: 3,
+            dpr2x: 1,
+            printCss: 4,
+            printBg: 0,
+            cssHas: 4,
+            cssAnchor: 3,
+            cssScrollTimeline: 3,
+            mqTrap: 0,
+            videoPoster: 4,
+            videoSrc: 4,
+            ws: 3,
+            sse: 3,
+            fetchLater: 2,
+            pagehide: 3,
+            ping: 1,
+            harness: 2,
+            webmcpApi: 1,
+            webmcpTool: 1,
+            agentForm: 1,
+          },
+        ],
+      },
+    });
+    expect(reportsWithMedia).toContain(
+      "CSS media queries, viewport, Client Hints &amp; agent actuation",
+    );
+    expect(reportsWithMedia).toContain("Chrome&lt;XSS&gt;");
+    expect(reportsWithMedia).toContain("&quot;&lt;evil&gt;&quot;");
+    expect(reportsWithMedia).not.toContain("<evil>");
+
+    const about = aboutPageHtml();
+    expect(about).toContain("Paul Kinlan");
+    expect(about).toContain("How it works");
+    expect(about).toContain('href="https://paul.kinlan.me"');
+    expect(about).toContain('href="https://aifoc.us"');
+    expect(about).toContain('href="https://github.com/PaulKinlan/ua-tracer"');
+    expect(about).toContain('href="/about" class="is-active" aria-current="page"');
+  });
+
+  test("traceDetailHtml handles negative deltas/timings, outlier zoom, and capped SVG rows", () => {
+    const trace: TraceRecord = {
+      id: "wf-test",
+      ts: 1_000_000,
+      ip: "192.0.2.10",
+      ua: "Mozilla/5.0 Chrome/157.0.0.0",
+      method: "GET",
+      headers: {},
+    };
+    const hits: HitRecord[] = [
+      {
+        id: "wf-test",
+        kind: "homepage",
+        ts: 1_000_000,
+        ip: "192.0.2.10",
+        ua: "UA",
+        method: "GET",
+        headers: {},
+      },
+      {
+        id: "wf-test",
+        kind: "css",
+        ts: 999_995,
+        ip: "192.0.2.10",
+        ua: "UA",
+        method: "GET",
+        headers: {},
+      },
+      {
+        id: "wf-test",
+        kind: "js",
+        ts: 1_000_200,
+        ip: "192.0.2.10",
+        ua: "UA",
+        method: "GET",
+        headers: {},
+      },
+      {
+        id: "wf-test",
+        kind: "js-delayed",
+        ts: 1_001_500,
+        ip: "192.0.2.10",
+        ua: "UA",
+        method: "GET",
+        headers: {},
+      },
+      {
+        id: "wf-test",
+        kind: "pagehide",
+        ts: 1_180_000,
+        ip: "192.0.2.10",
+        ua: "UA",
+        method: "POST",
+        headers: {},
+      },
+      {
+        id: "wf-test",
+        kind: "timing",
+        ts: 1_000_800,
+        ip: "192.0.2.10",
+        ua: "UA",
+        method: "POST",
+        headers: {},
+        timing: [
+          {
+            name: "https://example.test/worker.js",
+            entryType: "resource",
+            startTime: -4,
+            duration: -2,
+            initiatorType: "other",
+          },
+          {
+            name: "https://example.test/style.css",
+            entryType: "resource",
+            startTime: 100,
+            duration: 50,
+            initiatorType: "link",
+          },
+        ],
+      },
+    ];
+    const html = traceDetailHtml(trace, hits);
+    expect(html).toContain("-5 ms");
+    expect(html).not.toContain("+-");
+    expect(html).not.toContain("-2ms");
+    expect(html).toContain("margin-left:0px");
+    expect(html).toContain(">0ms<");
+    expect(html).toContain("+3m »");
+    expect(html).toContain("Timeline scaled to initial load");
+    expect(html).toContain("1 later hit(s) pinned to right edge");
+
+    const manyHits: HitRecord[] = Array.from({ length: 165 }, (_, i) => ({
+      id: "wf-test",
+      kind: i === 0 ? ("homepage" as const) : ("css" as const),
+      ts: 1_000_000 + i * 10,
+      ip: "192.0.2.10",
+      ua: "UA",
+      method: "GET",
+      headers: {},
+    }));
+    const cappedHtml = traceDetailHtml(trace, manyHits);
+    expect(cappedHtml).toContain("Showing first 150 of 165 hits in chart.");
+    const svgMatch = cappedHtml.match(/<svg[^>]*height="(\d+)"/);
+    expect(Number(svgMatch?.[1] ?? 0)).toBe(10 + 150 * 20 + 14);
   });
 });

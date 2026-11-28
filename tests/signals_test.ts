@@ -339,8 +339,9 @@ describe("signals", () => {
   });
 
   describe("isDatacenterAsn & detectTraceAnomalies", () => {
-    test("ANOMALY_LABELS documents all six anomaly keys", () => {
+    test("ANOMALY_LABELS documents all seven anomaly keys", () => {
       expect(Object.keys(ANOMALY_LABELS).sort()).toEqual([
+        "css-media-trap-fetched",
         "datacenter-browser",
         "http1-modern-browser",
         "missing-sec-ch-ua",

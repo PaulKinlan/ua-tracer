@@ -11,6 +11,7 @@ import {
   dailyActivitySeries,
   MATRIX_STAGES,
   MATRIX_TIER_DEFS,
+  mediaEnvironmentBreakdown,
   protocolAndNetworkBreakdown,
   queryTraces,
   refreshDailyRollups,
@@ -355,7 +356,7 @@ describe("reports", () => {
     expect(secJson.probes[0].path).toBe("/.env");
   });
 
-  test("MATRIX_STAGES and MATRIX_TIER_DEFS cover all 22 stages across the 4 capability tiers", () => {
+  test("MATRIX_STAGES and MATRIX_TIER_DEFS cover all stages across the 4 capability tiers", () => {
     expect(MATRIX_TIER_DEFS.map((t) => t.tier)).toEqual([
       "HTML / Meta",
       "Subresources",
@@ -372,6 +373,13 @@ describe("reports", () => {
       "css-bg",
       "css-font",
       "css-import",
+      "css-print",
+      "css-has",
+      "css-anchor",
+      "pic-avif",
+      "video-poster",
+      "video-src",
+      "redirect-target",
       "manifest",
       "iframe",
       "iframe-img",
@@ -382,7 +390,18 @@ describe("reports", () => {
       "fetch-ran",
       "wasm-ran",
       "worker-ran",
+      "ws",
+      "sse",
+      "fetch-later",
+      "pagehide",
       "csp-report",
+      "ping",
+      "harness",
+      "webmcp-api",
+      "webmcp-tool",
+      "agent-form",
+      "css-print-bg",
+      "css-never",
       "timing",
       "noscript-img",
       "markdown-alt",
@@ -1030,5 +1049,142 @@ describe("reports", () => {
       )
       .first<{ hits: number; unique_events: number }>();
     expect(oldSec).toEqual({ hits: 9, unique_events: 4 });
+  });
+
+  test("mediaEnvironmentBreakdown summarizes CSS media queries, codecs, actuation, and Client Hints", async () => {
+    const db = testDb();
+    const now = 1_800_000_000_000;
+
+    await seedTrace(
+      db,
+      {
+        id: "me-chrome",
+        ts: now - 10_000,
+        ua: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/135.0.0.0 Safari/537.36",
+        ip: "198.51.100.1",
+        ipSource: "peer",
+        method: "GET",
+        headers: {
+          "sec-ch-ua": '"Chromium";v="135"',
+          "sec-ch-ua-platform": '"macOS"',
+        },
+      },
+      {
+        id: "me-chrome",
+        ts: now - 10_000,
+        ua: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/135.0.0.0 Safari/537.36",
+        ip: "198.51.100.1",
+        assetCount: 16,
+        jsRan: true,
+        kinds: [
+          "css",
+          "css-dark",
+          "css-vp-wide",
+          "css-landscape",
+          "css-fine",
+          "css-hover",
+          "css-gamut-p3",
+          "css-hdr",
+          "css-scripting-enabled",
+          "css-has",
+          "css-anchor",
+          "css-scroll-timeline",
+          "pic-avif",
+          "dpr-2x",
+          "video-poster",
+          "video-src",
+          "ws",
+          "sse",
+          "fetch-later",
+          "pagehide",
+          "harness",
+          "webmcp-api",
+          "webmcp-tool",
+          "agent-form",
+        ],
+      },
+    );
+    await db
+      .prepare(
+        `INSERT INTO hits (hit_id, trace_id, kind, ts, ua, ip, method, headers_json)
+         VALUES ('h-me-css', 'me-chrome', 'css', ?, 'UA', '198.51.100.1', 'GET', ?)`,
+      )
+      .bind(
+        now - 9_900,
+        JSON.stringify({
+          "sec-ch-ua-arch": '"arm"',
+          "sec-ch-prefers-color-scheme": "dark",
+          "sec-ch-dpr": "2",
+          ect: "4g",
+        }),
+      )
+      .run();
+
+    await seedTrace(
+      db,
+      {
+        id: "me-bot",
+        ts: now - 5_000,
+        ua: "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+        ip: "66.249.66.1",
+        ipSource: "peer",
+        method: "GET",
+        headers: {},
+        verified: { bot: "Googlebot", status: "verified", note: "ok" },
+      },
+      {
+        id: "me-bot",
+        ts: now - 5_000,
+        ua: "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+        ip: "66.249.66.1",
+        assetCount: 5,
+        jsRan: false,
+        kinds: ["css", "css-light", "css-vp-narrow", "css-print-bg", "css-never", "pic-webp"],
+      },
+    );
+
+    const summary = await mediaEnvironmentBreakdown(db, { sinceMs: now - 60_000 });
+    expect(summary.totalTraces).toBe(2);
+    expect(summary.cssTraces).toBe(2);
+    expect(summary.colorScheme).toEqual({ dark: 1, light: 1 });
+    expect(summary.viewport).toEqual({ narrow: 1, wide: 1, portrait: 0, landscape: 1 });
+    expect(summary.pointer).toEqual({ coarse: 0, fine: 1, hover: 1 });
+    expect(summary.display).toEqual({
+      gamutP3: 1,
+      hdr: 1,
+      scriptingEnabled: 1,
+      scriptingNone: 0,
+      standalone: 0,
+    });
+    expect(summary.cssEngine).toMatchObject({
+      printBg: 1,
+      cssHas: 1,
+      cssAnchor: 1,
+      cssScrollTimeline: 1,
+      mqTrap: 1,
+    });
+    expect(summary.imageFormats).toEqual({ avif: 1, webp: 1, fallback: 0 });
+    expect(summary.mediaAndProto).toMatchObject({
+      videoPoster: 1,
+      videoSrc: 1,
+      ws: 1,
+      sse: 1,
+      fetchLater: 1,
+      pagehide: 1,
+    });
+    expect(summary.agentActuation).toEqual({
+      harness: 1,
+      webmcpApi: 1,
+      webmcpTool: 1,
+      agentForm: 1,
+    });
+    expect(summary.clientHints.sampledTraces).toBe(2);
+    expect(summary.clientHints.tracesWithAnyHint).toBe(1);
+    expect(summary.clientHints.topPlatforms).toEqual([{ value: '"macOS"', count: 1 }]);
+    expect(summary.clientHints.topArchs).toEqual([{ value: '"arm"', count: 1 }]);
+    expect(summary.clientHints.topColorSchemes).toEqual([{ value: "dark", count: 1 }]);
+    expect(summary.clientHints.topDprs).toEqual([{ value: "2", count: 1 }]);
+    expect(summary.clientHints.topEcts).toEqual([{ value: "4g", count: 1 }]);
+    expect(summary.byFamily.map((f) => f.slug)).toEqual(["chrome", "googlebot"]);
   });
 });

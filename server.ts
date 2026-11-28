@@ -3,6 +3,7 @@ import { handleScheduledRepair, repairHealth } from "./crons.ts";
 import {
   assetBase,
   assetKind,
+  AVIF_64x64,
   cssBody,
   cssSafeSegment,
   GIF_1x1,
@@ -12,8 +13,12 @@ import {
   manifestBody,
   markdownAltBody,
   moduleBody,
+  MP4_TINY,
+  printCssBody,
   speculationRulesBody,
   TRACE_LIVE_JS,
+  VTT_CAPTIONS,
+  WEBP_1x1,
   WOFF2_FONT,
   workerBody,
 } from "./probes.ts";
@@ -27,6 +32,7 @@ import {
   dailyActivitySeries,
   type MatrixFilter,
   type MatrixGroupBy,
+  mediaEnvironmentBreakdown,
   parseTimeWindow,
   protocolAndNetworkBreakdown,
   queryTraces,
@@ -69,6 +75,7 @@ import {
   uaAggregate,
 } from "./storage.ts";
 import {
+  aboutPageHtml,
   agentOgSvg,
   agentPageHtml,
   CANONICAL_ORIGIN,
@@ -166,7 +173,7 @@ function securityHeaders(h: Headers): Headers {
     h.set(
       "content-security-policy",
       "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; " +
-        "font-src 'self'; script-src 'self' 'wasm-unsafe-eval'; frame-src 'self'; connect-src 'self'; " +
+        "font-src 'self'; script-src 'self' 'wasm-unsafe-eval'; frame-src 'self'; connect-src 'self' ws: wss:; " +
         "object-src 'none'; base-uri 'self'; form-action 'self'",
     );
   }
@@ -183,6 +190,67 @@ function noStore(headers: HeadersInit = {}): Headers {
   h.set("cache-control", "no-store, no-cache, must-revalidate, max-age=0");
   h.set("pragma", "no-cache");
   return securityHeaders(h);
+}
+
+/** Serve byte-range-capable binary media (`200`, `206 Partial Content`, or `416`). */
+function rangeMediaResponse(
+  req: Request,
+  bytes: Uint8Array<ArrayBuffer>,
+  contentType: string,
+): Response {
+  const total = bytes.byteLength;
+  const rangeHeader = req.headers.get("range");
+  if (rangeHeader) {
+    const m = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+    if (m && (m[1] !== "" || m[2] !== "")) {
+      let start: number;
+      let end: number;
+      if (m[1] === "") {
+        const suffix = Number(m[2]);
+        if (!Number.isInteger(suffix) || suffix <= 0) {
+          return new Response(null, {
+            status: 416,
+            headers: noStore({ "content-range": `bytes */${total}` }),
+          });
+        }
+        start = Math.max(0, total - suffix);
+        end = total - 1;
+      } else {
+        start = Number(m[1]);
+        end = m[2] === "" ? total - 1 : Math.min(Number(m[2]), total - 1);
+      }
+      if (
+        !Number.isInteger(start) ||
+        !Number.isInteger(end) ||
+        start < 0 ||
+        start > end ||
+        start >= total
+      ) {
+        return new Response(null, {
+          status: 416,
+          headers: noStore({ "content-range": `bytes */${total}` }),
+        });
+      }
+      const slice = bytes.subarray(start, end + 1);
+      return new Response(slice, {
+        status: 206,
+        headers: noStore({
+          "content-type": contentType,
+          "accept-ranges": "bytes",
+          "content-range": `bytes ${start}-${end}/${total}`,
+          "content-length": String(slice.byteLength),
+        }),
+      });
+    }
+  }
+  return new Response(bytes, {
+    status: 200,
+    headers: noStore({
+      "content-type": contentType,
+      "accept-ranges": "bytes",
+      "content-length": String(total),
+    }),
+  });
 }
 
 /** Cache public read-only GET responses via Cloudflare Edge Cache (`caches.default`), bypassing cleanly in tests. */
@@ -301,13 +369,13 @@ function timingEntry(raw: unknown): { entry: ResourceTiming; truncated: boolean 
   const entry: ResourceTiming = {
     name: name.slice(0, MAX_TIMING_NAME_CHARS),
     entryType: String(src.entryType ?? "").slice(0, MAX_TIMING_FIELD_CHARS),
-    startTime: finiteNumber(src.startTime),
-    duration: finiteNumber(src.duration),
+    startTime: Math.max(0, finiteNumber(src.startTime)),
+    duration: Math.max(0, finiteNumber(src.duration)),
   };
   if (src.initiatorType != null) {
     entry.initiatorType = String(src.initiatorType).slice(0, MAX_TIMING_FIELD_CHARS);
   }
-  if (src.transferSize != null) entry.transferSize = finiteNumber(src.transferSize);
+  if (src.transferSize != null) entry.transferSize = Math.max(0, finiteNumber(src.transferSize));
   return { entry, truncated: name.length > MAX_TIMING_NAME_CHARS };
 }
 
@@ -347,6 +415,107 @@ export function timingNote(bounded: BoundedTiming): string {
 }
 
 const PROBE_SEGMENT = /^[0-9a-zA-Z_-]{1,64}$/;
+
+const PNG_8X8_PROBE_RGB: Readonly<Record<string, readonly [number, number, number]>> = {
+  "print-bg.png": [190, 24, 93],
+  "css-dark.png": [30, 41, 59],
+  "css-light.png": [226, 232, 240],
+  "css-reduced-motion.png": [100, 116, 139],
+  "css-contrast-more.png": [15, 23, 42],
+  "css-reduced-transparency.png": [71, 85, 105],
+  "css-forced-colors.png": [234, 179, 8],
+  "css-inverted-colors.png": [168, 85, 247],
+  "css-reduced-data.png": [20, 184, 166],
+  "css-coarse.png": [249, 115, 22],
+  "css-fine.png": [59, 130, 246],
+  "css-hover.png": [16, 185, 129],
+  "css-vp-narrow.png": [236, 72, 153],
+  "css-vp-wide.png": [37, 99, 235],
+  "css-portrait.png": [245, 158, 11],
+  "css-landscape.png": [14, 165, 233],
+  "css-gamut-p3.png": [239, 68, 68],
+  "css-hdr.png": [250, 204, 21],
+  "css-scripting-enabled.png": [34, 197, 94],
+  "css-scripting-none.png": [220, 38, 38],
+  "css-standalone.png": [139, 92, 246],
+  "css-never.png": [185, 28, 28],
+  "css-has.png": [13, 148, 136],
+  "css-anchor.png": [2, 132, 199],
+  "css-scroll-timeline.png": [79, 70, 229],
+  "pic-fallback.png": [120, 113, 108],
+  "dpr-1x.png": [101, 163, 13],
+  "dpr-2x.png": [22, 163, 74],
+  "video-poster.png": [217, 119, 6],
+  "svg-img.png": [147, 51, 234],
+  "redirect-target.png": [8, 145, 178],
+};
+
+interface AgentFormSummary {
+  agent_name: string;
+  instruction_token: string;
+  actuation_mode: string;
+  agent_invoked: boolean;
+  trusted_event: boolean | null;
+  had_pointer: boolean;
+  had_keydown: boolean;
+  fill_ms: number;
+  token_matched: boolean;
+}
+
+function parseAgentFormPayload(
+  rawText: string,
+  contentType: string,
+  traceId: string,
+): AgentFormSummary {
+  const fields: Record<string, unknown> = {};
+  if (contentType.toLowerCase().includes("application/json")) {
+    try {
+      const parsed = JSON.parse(rawText);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        Object.assign(fields, parsed);
+      }
+    } catch {
+      // keep defaults
+    }
+  } else {
+    const params = new URLSearchParams(rawText);
+    for (const [k, v] of params.entries()) {
+      fields[k] = v;
+    }
+  }
+  const str = (key: string, max: number) =>
+    typeof fields[key] === "string"
+      ? fields[key].trim().slice(0, max)
+      : fields[key] != null
+        ? String(fields[key]).trim().slice(0, max)
+        : "";
+  const boolish = (key: string) => {
+    const v = fields[key];
+    return v === true || v === "1" || v === "true";
+  };
+  const rawTrusted = fields.trusted_event;
+  const trustedEvent =
+    rawTrusted === true || rawTrusted === "1" || rawTrusted === "true"
+      ? true
+      : rawTrusted === false || rawTrusted === "0" || rawTrusted === "false"
+        ? false
+        : null;
+  const rawFill = Number(fields.fill_ms);
+  const fillMs =
+    Number.isFinite(rawFill) && rawFill >= 0 ? Math.min(Math.round(rawFill), 3_600_000) : 0;
+  const instructionToken = str("instruction_token", 120);
+  return {
+    agent_name: str("agent_name", 120),
+    instruction_token: instructionToken,
+    actuation_mode: str("actuation_mode", 40) || "form",
+    agent_invoked: boolish("agent_invoked"),
+    trusted_event: trustedEvent,
+    had_pointer: boolish("had_pointer"),
+    had_keydown: boolish("had_keydown"),
+    fill_ms: fillMs,
+    token_matched: instructionToken === `AGENT-ACK-${traceId}`,
+  };
+}
 
 async function handleAsset(
   req: Request,
@@ -426,7 +595,15 @@ async function handleAsset(
   }
 
   let reportBodyRefused = false;
-  if ((asset === "csp-report" || asset === "report") && req.method === "POST") {
+  let agentFormSummary: AgentFormSummary | null = null;
+  const isReportLikePost =
+    req.method === "POST" &&
+    (asset === "csp-report" ||
+      asset === "report" ||
+      asset === "harness" ||
+      asset === "webmcp-tool" ||
+      asset === "agent-form");
+  if (isReportLikePost) {
     try {
       const text = await readBoundedBody(req);
       if (text === null) {
@@ -436,6 +613,9 @@ async function handleAsset(
         console.warn(
           `[report] trace=${id} refused a request body over ${MAX_PROBE_BODY_BYTES} bytes`,
         );
+      } else if (asset === "agent-form") {
+        agentFormSummary = parseAgentFormPayload(text, req.headers.get("content-type") ?? "", id);
+        evidence[EVIDENCE_KEYS.reportBody] = JSON.stringify(agentFormSummary).slice(0, 4000);
       } else if (text) {
         evidence[EVIDENCE_KEYS.reportBody] = text.slice(0, 4000);
       }
@@ -463,6 +643,16 @@ async function handleAsset(
     if (kind === "robots-disallowed") {
       await appendTraceAnomalyFlag(db, id, "robots-disallowed-fetched");
     }
+    if (kind === "css-never") {
+      await appendTraceAnomalyFlag(db, id, "css-media-trap-fetched");
+    }
+  }
+
+  const rgb8x8 = PNG_8X8_PROBE_RGB[asset];
+  if (rgb8x8) {
+    return new Response(makePng(8, 8, rgb8x8[0], rgb8x8[1], rgb8x8[2]), {
+      headers: noStore({ "content-type": "image/png" }),
+    });
   }
 
   switch (asset) {
@@ -470,6 +660,15 @@ async function handleAsset(
       return new Response(cssBody(id, storedSecret), {
         headers: noStore({ "content-type": "text/css; charset=utf-8" }),
       });
+    case "print.css":
+      return new Response(printCssBody(id, storedSecret), {
+        headers: noStore({ "content-type": "text/css; charset=utf-8" }),
+      });
+    case "import-print.css":
+      return new Response(
+        `/* ua-tracer @import print target for trace ${cssSafeSegment(id)} */\n.ua-tracer-import-print{color:rgb(2,3,4)}\n`,
+        { headers: noStore({ "content-type": "text/css; charset=utf-8" }) },
+      );
     case "main.js":
       return new Response(jsBody(id, storedSecret), {
         headers: noStore({
@@ -510,10 +709,52 @@ async function handleAsset(
       return new Response(makePng(8, 8, 34, 197, 94), {
         headers: noStore({ "content-type": "image/png" }),
       });
+    case "pic.avif":
+      return new Response(AVIF_64x64, {
+        headers: noStore({ "content-type": "image/avif" }),
+      });
+    case "pic.webp":
+      return new Response(WEBP_1x1, {
+        headers: noStore({ "content-type": "image/webp" }),
+      });
+    case "clip.mp4":
+      return rangeMediaResponse(req, MP4_TINY, "video/mp4");
+    case "captions.vtt":
+      return new Response(VTT_CAPTIONS, {
+        headers: noStore({ "content-type": "text/vtt; charset=utf-8" }),
+      });
     case "alt.md":
       return new Response(markdownAltBody(id), {
         headers: noStore({ "content-type": "text/markdown; charset=utf-8" }),
       });
+    case "redirect.png":
+      return new Response(null, {
+        status: 302,
+        headers: noStore({ location: `${assetBase(id, storedSecret)}/redirect-target.png` }),
+      });
+    case "sse":
+      return new Response(`data: ${JSON.stringify({ ok: true, id })}\n\n`, {
+        status: 200,
+        headers: noStore({ "content-type": "text/event-stream; charset=utf-8" }),
+      });
+    case "ws": {
+      const isUpgrade = (req.headers.get("upgrade") ?? "").toLowerCase() === "websocket";
+      if (isUpgrade && typeof WebSocketPair !== "undefined") {
+        const pair = new WebSocketPair();
+        const [client, server] = Object.values(pair);
+        server.accept();
+        server.send(JSON.stringify({ ok: true, id }));
+        server.close(1000, "done");
+        return new Response(null, { status: 101, webSocket: client });
+      }
+      return new Response(JSON.stringify({ ok: true, upgradeRequired: true, id }), {
+        status: 426,
+        headers: noStore({
+          "content-type": "application/json",
+          upgrade: "websocket",
+        }),
+      });
+    }
     case "js-ran.gif":
     case "js-delayed.gif":
     case "module-ran.gif":
@@ -595,8 +836,37 @@ async function handleAsset(
       );
     case "csp-report":
     case "report":
+    case "harness":
       if (reportBodyRefused) return payloadTooLarge();
       return new Response(null, { status: 204, headers: noStore() });
+    case "ping":
+    case "fetch-later":
+    case "pagehide":
+    case "webmcp-api":
+      return new Response(null, { status: 204, headers: noStore() });
+    case "webmcp-tool":
+      if (reportBodyRefused) return payloadTooLarge();
+      return new Response(
+        JSON.stringify({ ok: true, traceId: id, traceUrl: `${CANONICAL_ORIGIN}/trace/${id}` }),
+        { headers: noStore({ "content-type": "application/json" }) },
+      );
+    case "agent-form":
+      if (reportBodyRefused) return payloadTooLarge();
+      if ((req.headers.get("accept") ?? "").includes("application/json")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            traceId: id,
+            traceUrl: `/trace/${id}`,
+            ...(agentFormSummary ?? {}),
+          }),
+          { headers: noStore({ "content-type": "application/json" }) },
+        );
+      }
+      return new Response(null, {
+        status: 303,
+        headers: noStore({ location: `/trace/${id}` }),
+      });
     default:
       return new Response("Not found", { status: 404 });
   }
@@ -617,76 +887,59 @@ async function handleHomepage(
   const origin = `${proto}://${host}`;
 
   const COOKIE_NAME = "ua-tracer-trace";
-  const COOKIE_TTL_SEC = 60 * 60 * 24;
-  let id: string | null = null;
-  let secret: string | undefined;
-  const cookieHeader = req.headers.get("cookie") ?? "";
-  const cookieMatch = cookieHeader.match(new RegExp(`(?:^|;\\s*)${COOKIE_NAME}=([a-zA-Z0-9_-]+)`));
-  if (cookieMatch && cookieMatch[1].length <= 64) {
-    const candidate = cookieMatch[1];
-    const existing = await getTrace(db, candidate);
-    if (existing) {
-      id = candidate;
-      secret = existing.secret;
-    }
+  const COOKIE_TTL_SEC = 60 * 60;
+  const id = shortId();
+  const secret = shortId();
+  const ts = Date.now();
+  const ipSource: IpSource = trustedIp
+    ? "peer"
+    : req.headers.get("x-forwarded-for") || req.headers.get("x-real-ip")
+      ? "claimed"
+      : "unknown";
+  const verified = await classifyBot(trustedIp, ua, { db });
+  const parsedWba = parseWebBotAuth(headers);
+  const webBotAuth = parsedWba ? await verifyWebBotAuth(req, parsedWba) : null;
+  const anomalyFlags = detectTraceAnomalies({ ua, headers, cf, verified });
+  const rec: TraceRecord = {
+    id,
+    ts,
+    ua,
+    ip,
+    ipSource,
+    method: req.method,
+    headers,
+    secret,
+    verified,
+    cf,
+    ...(webBotAuth ? { webBotAuth } : {}),
+    ...(anomalyFlags.length > 0 ? { anomalyFlags } : {}),
+  };
+  const seedStats: TraceStats = {
+    id,
+    ts,
+    ua,
+    ip,
+    assetCount: 0,
+    jsRan: false,
+    kinds: [],
+    verified,
+    cf,
+    ...(webBotAuth ? { webBotAuth } : {}),
+    ...(anomalyFlags.length > 0 ? { anomalyFlags } : {}),
+  };
+
+  try {
+    await seedTrace(db, rec, seedStats);
+  } catch {
+    console.warn(`[homepage] could not complete seed for trace ${id}; storage may be incomplete`);
+  }
+  try {
+    await logHit(db, { id, kind: "homepage", ts, ua, ip, method: req.method, headers });
+  } catch {
+    console.warn(`[homepage] could not store root hit for trace ${id}; seed may still exist`);
   }
 
-  if (id === null) {
-    id = shortId();
-    secret = shortId();
-    const ts = Date.now();
-    const ipSource: IpSource = trustedIp
-      ? "peer"
-      : req.headers.get("x-forwarded-for") || req.headers.get("x-real-ip")
-        ? "claimed"
-        : "unknown";
-    const verified = await classifyBot(trustedIp, ua, { db });
-    const parsedWba = parseWebBotAuth(headers);
-    const webBotAuth = parsedWba ? await verifyWebBotAuth(req, parsedWba) : null;
-    const anomalyFlags = detectTraceAnomalies({ ua, headers, cf, verified });
-    const rec: TraceRecord = {
-      id,
-      ts,
-      ua,
-      ip,
-      ipSource,
-      method: req.method,
-      headers,
-      secret,
-      verified,
-      cf,
-      ...(webBotAuth ? { webBotAuth } : {}),
-      ...(anomalyFlags.length > 0 ? { anomalyFlags } : {}),
-    };
-    const seedStats: TraceStats = {
-      id,
-      ts,
-      ua,
-      ip,
-      assetCount: 0,
-      jsRan: false,
-      kinds: [],
-      verified,
-      cf,
-      ...(webBotAuth ? { webBotAuth } : {}),
-      ...(anomalyFlags.length > 0 ? { anomalyFlags } : {}),
-    };
-
-    try {
-      await seedTrace(db, rec, seedStats);
-    } catch {
-      console.warn(`[homepage] could not complete seed for trace ${id}; storage may be incomplete`);
-    }
-    try {
-      await logHit(db, { id, kind: "homepage", ts, ua, ip, method: req.method, headers });
-    } catch {
-      console.warn(`[homepage] could not store root hit for trace ${id}; seed may still exist`);
-    }
-
-    console.log(`[homepage] trace=${id} ip=${ip.slice(0, 80)} ua="${ua.slice(0, 80)}"`);
-  } else {
-    console.log(`[homepage] reuse trace=${id} ip=${ip.slice(0, 80)} ua="${ua.slice(0, 80)}"`);
-  }
+  console.log(`[homepage] trace=${id} ip=${ip.slice(0, 80)} ua="${ua.slice(0, 80)}"`);
 
   const uaFilter = reqUrl.searchParams.get("ua")?.trim() ?? "";
   const recent = await recentTraces(db, 200);
@@ -703,7 +956,30 @@ async function handleHomepage(
     "report-to": `{"group":"ua-tracer","max_age":86400,"endpoints":[{"url":"${ab}/report"}]}`,
     "content-security-policy-report-only": `style-src 'self'; report-uri ${ab}/csp-report; report-to ua-tracer`,
     "speculation-rules": `"${ab}/speculation.json"`,
-    "accept-ch": "Sec-CH-UA, Sec-CH-UA-Platform, Sec-CH-UA-Mobile, Sec-CH-UA-Model",
+    "accept-ch": [
+      "Sec-CH-UA",
+      "Sec-CH-UA-Mobile",
+      "Sec-CH-UA-Platform",
+      "Sec-CH-UA-Platform-Version",
+      "Sec-CH-UA-Arch",
+      "Sec-CH-UA-Bitness",
+      "Sec-CH-UA-Model",
+      "Sec-CH-UA-Full-Version-List",
+      "Sec-CH-UA-WoW64",
+      "Sec-CH-UA-Form-Factors",
+      "Sec-CH-Prefers-Color-Scheme",
+      "Sec-CH-Prefers-Reduced-Motion",
+      "Sec-CH-Prefers-Reduced-Transparency",
+      "Sec-CH-DPR",
+      "Sec-CH-Width",
+      "Sec-CH-Viewport-Width",
+      "Sec-CH-Viewport-Height",
+      "Sec-CH-Device-Memory",
+      "Save-Data",
+      "Downlink",
+      "ECT",
+      "RTT",
+    ].join(", "),
     "set-cookie": `${COOKIE_NAME}=${id}; Path=/; Max-Age=${COOKIE_TTL_SEC}; SameSite=Lax${
       proto === "https" ? "; Secure" : ""
     }`,
@@ -945,42 +1221,62 @@ function parseSecurityCategoryParam(raw: string | null): SecurityProbeCategory |
   return undefined;
 }
 
+async function fetchStatsSnapshot(db: D1Database, url: URL) {
+  const win = parseTimeWindow(url.searchParams.get("window"));
+  const sinceMs = windowToSinceMs(win);
+  const days = win === "24h" ? 2 : win === "7d" ? 7 : 30;
+  const groupBy: MatrixGroupBy = url.searchParams.get("groupBy") === "raw" ? "raw" : "family";
+  const filter = parseMatrixFilterParam(url.searchParams.get("filter"));
+  const hideEmpty = url.searchParams.get("hideEmpty") === "1";
+
+  const [agg, matrix, spoofing, series, network, secSummary, cohorts, asnBreakdown, mediaEnv] =
+    await Promise.all([
+      uaAggregate(db),
+      crawlerCapabilityMatrix(db, { sinceMs, groupBy, filter, hideEmpty }),
+      botSpoofingReport(db, { sinceMs }),
+      dailyActivitySeries(db, { days }),
+      protocolAndNetworkBreakdown(db, { sinceMs }),
+      securityProbeSummary(db, { sinceMs }),
+      cohortDailySeries(db, { days }),
+      asnSpoofingBreakdown(db, { sinceMs }),
+      mediaEnvironmentBreakdown(db, { sinceMs }),
+    ]);
+
+  return {
+    win,
+    groupBy,
+    filter,
+    hideEmpty,
+    agg,
+    matrix,
+    spoofing,
+    series,
+    network,
+    secSummary,
+    cohorts,
+    asnBreakdown,
+    mediaEnv,
+  };
+}
+
 async function handleReports(req: Request, db: D1Database): Promise<Response> {
   return edgeCached(req, 60, async () => {
-    const url = new URL(req.url);
-    const win = parseTimeWindow(url.searchParams.get("window"));
-    const sinceMs = windowToSinceMs(win);
-    const days = win === "24h" ? 2 : win === "7d" ? 7 : 30;
-    const groupBy: MatrixGroupBy = url.searchParams.get("groupBy") === "raw" ? "raw" : "family";
-    const filter = parseMatrixFilterParam(url.searchParams.get("filter"));
-    const hideEmpty = url.searchParams.get("hideEmpty") === "1";
-
-    const [{ total }, matrix, spoofing, series, network, secSummary, cohorts, asnBreakdown] =
-      await Promise.all([
-        uaAggregate(db),
-        crawlerCapabilityMatrix(db, { sinceMs, groupBy, filter, hideEmpty }),
-        botSpoofingReport(db, { sinceMs }),
-        dailyActivitySeries(db, { days }),
-        protocolAndNetworkBreakdown(db, { sinceMs }),
-        securityProbeSummary(db, { sinceMs }),
-        cohortDailySeries(db, { days }),
-        asnSpoofingBreakdown(db, { sinceMs }),
-      ]);
-
+    const s = await fetchStatsSnapshot(db, new URL(req.url));
     return new Response(
       reportsPageHtml({
-        window: win,
-        totalTraces: total,
-        matrix,
-        spoofing,
-        series,
-        network,
-        securitySummary: secSummary,
-        cohorts,
-        asnBreakdown,
-        groupBy,
-        filter,
-        hideEmpty,
+        window: s.win,
+        totalTraces: s.agg.total,
+        matrix: s.matrix,
+        spoofing: s.spoofing,
+        series: s.series,
+        network: s.network,
+        securitySummary: s.secSummary,
+        cohorts: s.cohorts,
+        asnBreakdown: s.asnBreakdown,
+        mediaEnv: s.mediaEnv,
+        groupBy: s.groupBy,
+        filter: s.filter,
+        hideEmpty: s.hideEmpty,
       }),
       { headers: { "content-type": "text/html; charset=utf-8" } },
     );
@@ -989,41 +1285,23 @@ async function handleReports(req: Request, db: D1Database): Promise<Response> {
 
 async function handleApiStats(req: Request, db: D1Database): Promise<Response> {
   return edgeCached(req, 60, async () => {
-    const url = new URL(req.url);
-    const win = parseTimeWindow(url.searchParams.get("window"));
-    const sinceMs = windowToSinceMs(win);
-    const days = win === "24h" ? 2 : win === "7d" ? 7 : 30;
-    const groupBy: MatrixGroupBy = url.searchParams.get("groupBy") === "raw" ? "raw" : "family";
-    const filter = parseMatrixFilterParam(url.searchParams.get("filter"));
-    const hideEmpty = url.searchParams.get("hideEmpty") === "1";
-
-    const [agg, matrix, spoofing, series, network, secSummary, cohorts, asnBreakdown] =
-      await Promise.all([
-        uaAggregate(db),
-        crawlerCapabilityMatrix(db, { sinceMs, groupBy, filter, hideEmpty }),
-        botSpoofingReport(db, { sinceMs }),
-        dailyActivitySeries(db, { days }),
-        protocolAndNetworkBreakdown(db, { sinceMs }),
-        securityProbeSummary(db, { sinceMs }),
-        cohortDailySeries(db, { days }),
-        asnSpoofingBreakdown(db, { sinceMs }),
-      ]);
-
+    const s = await fetchStatsSnapshot(db, new URL(req.url));
     return new Response(
       JSON.stringify({
-        window: win,
-        totalTraces: agg.total,
-        distinctUas: agg.entries.length,
-        groupBy,
-        filter,
-        hideEmpty,
-        matrix,
-        spoofing,
-        daily: series,
-        cohorts,
-        asnBreakdown,
-        network,
-        security: secSummary,
+        window: s.win,
+        totalTraces: s.agg.total,
+        distinctUas: s.agg.entries.length,
+        groupBy: s.groupBy,
+        filter: s.filter,
+        hideEmpty: s.hideEmpty,
+        matrix: s.matrix,
+        spoofing: s.spoofing,
+        daily: s.series,
+        cohorts: s.cohorts,
+        asnBreakdown: s.asnBreakdown,
+        mediaEnv: s.mediaEnv,
+        network: s.network,
+        security: s.secSummary,
       }),
       { headers: { "content-type": "application/json" } },
     );
@@ -1193,6 +1471,17 @@ async function handleOgAgent(req: Request, db: D1Database, rawSlug: string): Pro
   });
 }
 
+async function handleAbout(req: Request): Promise<Response> {
+  return edgeCached(
+    req,
+    3600,
+    async () =>
+      new Response(aboutPageHtml(), {
+        headers: { "content-type": "text/html; charset=utf-8" },
+      }),
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Router
 // ---------------------------------------------------------------------------
@@ -1203,6 +1492,8 @@ const PROBE_METHODS = ["GET", "HEAD", "POST", "OPTIONS"];
 function allowedMethodsFor(path: string): string[] | null {
   if (
     path === "/" ||
+    path === "/about" ||
+    path === "/about/" ||
     path === "/favicon.ico" ||
     path === "/reports" ||
     path === "/security" ||
@@ -1271,6 +1562,7 @@ async function buildSitemap(db: D1Database, origin: string): Promise<string> {
   urls.push({ loc: `${origin}/reports`, priority: "0.8", lastmod: now });
   urls.push({ loc: `${origin}/compare`, priority: "0.7", lastmod: now });
   urls.push({ loc: `${origin}/security`, priority: "0.7", lastmod: now });
+  urls.push({ loc: `${origin}/about`, priority: "0.7", lastmod: now });
   for (const fam of KNOWN_AGENT_FAMILIES.slice(0, 14)) {
     urls.push({ loc: `${origin}/agent/${encodeURIComponent(fam.slug)}`, priority: "0.6" });
   }
@@ -1456,6 +1748,9 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
   if (path === "/compare") {
     return await handleCompare(req, env.DB);
   }
+  if (path === "/about" || path === "/about/") {
+    return await handleAbout(req);
+  }
   if (path === "/api/traces") {
     return await handleApiTraces(req, env.DB);
   }
@@ -1513,7 +1808,9 @@ export async function handler(req: Request, env: Env, ctx?: HandlerContext): Pro
     console.error("routeHandler threw:", err);
     res = new Response("Internal Server Error", { status: 500 });
   }
-  securityHeaders(res.headers);
+  if (res.status !== 101) {
+    securityHeaders(res.headers);
+  }
   if (req.method === "HEAD") {
     return new Response(null, { status: res.status, headers: res.headers });
   }

@@ -242,18 +242,39 @@ describe("http", () => {
     expect(imgHit.cookieSent).toBeUndefined();
   });
 
-  test("repeating GET / with the trace cookie reuses the trace instead of minting one", async () => {
+  test("repeating GET / with an existing trace cookie mints a fresh isolated trace", async () => {
     const first = await mint();
     const second = await handler(
       req("/", { headers: { "user-agent": UA, cookie: `ua-tracer-trace=${first.id}` } }),
       testEnv(),
       connInfo(IP),
     );
-    await second.text();
-    expect(traceIdFromSetCookie(second)).toBe(first.id);
-    expect(await countTable("traces")).toBe(1);
-    const hits = await listHits(testDb(), first.id);
-    expect(hits.filter((h) => h.kind === "homepage").length).toBe(1);
+    const secondHtml = await second.text();
+    const secondTrace = traceBaseFromHtml(secondHtml);
+    expect(secondTrace.id).not.toBe(first.id);
+    expect(secondTrace.secret).not.toBe(first.secret);
+    expect(traceIdFromSetCookie(second)).toBe(secondTrace.id);
+    expect(await countTable("traces")).toBe(2);
+
+    const firstHits = await listHits(testDb(), first.id);
+    const secondHitsBeforeAsset = await listHits(testDb(), secondTrace.id);
+    expect(firstHits.filter((h) => h.kind === "homepage").length).toBe(1);
+    expect(secondHitsBeforeAsset.filter((h) => h.kind === "homepage").length).toBe(1);
+
+    const assetRes = await handler(
+      req(`/r/${secondTrace.id}/${secondTrace.secret}/style.css`, {
+        headers: { cookie: `ua-tracer-trace=${secondTrace.id}` },
+      }),
+      testEnv(),
+      connInfo(IP),
+    );
+    expect(assetRes.status).toBe(200);
+    await assetRes.text();
+
+    expect((await listHits(testDb(), first.id)).length).toBe(1);
+    const secondHits = await listHits(testDb(), secondTrace.id);
+    expect(secondHits.length).toBe(2);
+    expect(secondHits.find((h) => h.kind === "css")?.cookieSent).toBe(true);
   });
 
   test("GET /traces is read-only and lists what exists", async () => {
@@ -836,5 +857,361 @@ describe("http", () => {
     );
     expect(disOpt.status).toBe(204);
     expect(disOpt.headers.get("allow")).toBe("GET, HEAD, POST, OPTIONS");
+  });
+
+  test("/about, full Accept-CH, modern CSS MQ, Range MP4, WebSocket/SSE, 302 redirect, and WebMCP/agent probes work cleanly", async () => {
+    const tracesBefore = await countTable("traces");
+    const aboutRes = await handler(req("/about"), testEnv());
+    expect(aboutRes.status).toBe(200);
+    const aboutHtml = await aboutRes.text();
+    expect(aboutHtml).toContain("Paul Kinlan");
+    expect(aboutHtml).toContain("How it works");
+    expect(aboutHtml).toContain("https://paul.kinlan.me");
+    expect(aboutHtml).toContain("https://aifoc.us");
+    expect(await countTable("traces")).toBe(tracesBefore);
+
+    expect((await handler(req("/about", { method: "POST" }), testEnv())).status).toBe(405);
+    expect(
+      (await handler(req("/about", { method: "OPTIONS" }), testEnv())).headers.get("allow"),
+    ).toBe("GET, HEAD, OPTIONS");
+    const sitemap = await (await handler(req("/sitemap.xml"), testEnv())).text();
+    expect(sitemap).toContain("https://uatracer.com/about");
+
+    // GET / returns expanded Accept-CH hints without Critical-CH, plus WebMCP & agent form markup
+    const {
+      res: homeRes,
+      html: homeHtml,
+      id,
+      secret,
+    } = await mint("Mozilla/5.0 Chrome/135.0.0.0", IP, null);
+    const acceptCh = homeRes.headers.get("accept-ch") ?? "";
+    for (const hint of [
+      "Sec-CH-UA-Arch",
+      "Sec-CH-UA-Full-Version-List",
+      "Sec-CH-UA-Form-Factors",
+      "Sec-CH-Prefers-Color-Scheme",
+      "Sec-CH-Prefers-Reduced-Motion",
+      "Sec-CH-Prefers-Reduced-Transparency",
+      "Sec-CH-Viewport-Width",
+      "Sec-CH-Viewport-Height",
+      "Sec-CH-DPR",
+      "Sec-CH-Device-Memory",
+      "Save-Data",
+      "ECT",
+    ]) {
+      expect(acceptCh).toContain(hint);
+    }
+    expect(homeRes.headers.has("critical-ch")).toBe(false);
+    expect(homeRes.headers.get("content-security-policy")).toContain("connect-src 'self' ws: wss:");
+    expect(homeHtml).toContain(`toolname="submit_agent_probe"`);
+    expect(homeHtml).toContain(`AGENT-ACK-${id}`);
+
+    // Print CSS, MQ assets, AVIF/WebP, VTT, SVG
+    const printCss = await handler(req(`/r/${id}/${secret}/print.css`), testEnv());
+    expect(printCss.status).toBe(200);
+    expect(await printCss.text()).toContain(`/r/${id}/${secret}/print-bg.png`);
+
+    const importPrint = await handler(req(`/r/${id}/${secret}/import-print.css`), testEnv());
+    expect(importPrint.status).toBe(200);
+    expect(importPrint.headers.get("content-type")).toContain("text/css");
+
+    const avif = await handler(req(`/r/${id}/${secret}/pic.avif`), testEnv());
+    expect(avif.status).toBe(200);
+    expect(avif.headers.get("content-type")).toBe("image/avif");
+
+    const webp = await handler(req(`/r/${id}/${secret}/pic.webp`), testEnv());
+    expect(webp.status).toBe(200);
+    expect(webp.headers.get("content-type")).toBe("image/webp");
+
+    const vtt = await handler(req(`/r/${id}/${secret}/captions.vtt`), testEnv());
+    expect(vtt.status).toBe(200);
+    expect(vtt.headers.get("content-type")).toContain("text/vtt");
+    expect(await vtt.text()).toContain("WEBVTT");
+
+    for (const mqAsset of [
+      "css-dark.png",
+      "css-contrast-more.png",
+      "css-gamut-p3.png",
+      "css-scripting-none.png",
+      "css-anchor.png",
+      "css-scroll-timeline.png",
+      "svg-img.png",
+    ]) {
+      const r = await handler(req(`/r/${id}/${secret}/${mqAsset}`), testEnv());
+      expect(r.status, mqAsset).toBe(200);
+      expect(r.headers.get("content-type")).toBe("image/png");
+    }
+
+    // CSS @media not all trap flags anomaly on trace
+    const trapRes = await handler(req(`/r/${id}/${secret}/css-never.png`), testEnv());
+    expect(trapRes.status).toBe(200);
+    expect((await getTrace(testDb(), id))?.anomalyFlags).toContain("css-media-trap-fetched");
+
+    // Range-capable MP4 video (200, 206 byte slice, 206 suffix, 416 out-of-range)
+    const fullVid = await handler(req(`/r/${id}/${secret}/clip.mp4`), testEnv());
+    expect(fullVid.status).toBe(200);
+    expect(fullVid.headers.get("accept-ranges")).toBe("bytes");
+    const vidLen = Number(fullVid.headers.get("content-length"));
+    expect(vidLen).toBeGreaterThan(100);
+
+    const partVid = await handler(
+      req(`/r/${id}/${secret}/clip.mp4`, { headers: { range: "bytes=0-15" } }),
+      testEnv(),
+    );
+    expect(partVid.status).toBe(206);
+    expect(partVid.headers.get("content-range")).toBe(`bytes 0-15/${vidLen}`);
+    expect((await partVid.arrayBuffer()).byteLength).toBe(16);
+
+    const suffixVid = await handler(
+      req(`/r/${id}/${secret}/clip.mp4`, { headers: { range: "bytes=-16" } }),
+      testEnv(),
+    );
+    expect(suffixVid.status).toBe(206);
+    expect((await suffixVid.arrayBuffer()).byteLength).toBe(16);
+
+    const badRange = await handler(
+      req(`/r/${id}/${secret}/clip.mp4`, { headers: { range: "bytes=999999-" } }),
+      testEnv(),
+    );
+    expect(badRange.status).toBe(416);
+
+    // Ping POST, fetchLater, pagehide, SSE, 302 redirect chain
+    const pingRes = await handler(
+      req(`/r/${id}/${secret}/ping`, {
+        method: "POST",
+        headers: { "content-type": "text/ping", "ping-from": "https://uatracer.com/" },
+        body: "PING",
+      }),
+      testEnv(),
+    );
+    expect(pingRes.status).toBe(204);
+
+    expect((await handler(req(`/r/${id}/${secret}/fetch-later`), testEnv())).status).toBe(204);
+    expect(
+      (await handler(req(`/r/${id}/${secret}/pagehide`, { method: "POST", body: "{}" }), testEnv()))
+        .status,
+    ).toBe(204);
+
+    const sseRes = await handler(req(`/r/${id}/${secret}/sse`), testEnv());
+    expect(sseRes.status).toBe(200);
+    expect(sseRes.headers.get("content-type")).toContain("text/event-stream");
+    expect(await sseRes.text()).toContain(`"id":"${id}"`);
+
+    const redirRes = await handler(req(`/r/${id}/${secret}/redirect.png`), testEnv());
+    expect(redirRes.status).toBe(302);
+    expect(redirRes.headers.get("location")).toBe(`/r/${id}/${secret}/redirect-target.png`);
+    expect((await handler(req(`/r/${id}/${secret}/redirect-target.png`), testEnv())).status).toBe(
+      200,
+    );
+
+    // WebSocket: 426 without Upgrade, and 101 with immutable-header stub when WebSocketPair exists
+    const wsPlain = await handler(req(`/r/${id}/${secret}/ws`), testEnv());
+    expect(wsPlain.status).toBe(426);
+
+    const origWsPair = (globalThis as Record<string, unknown>).WebSocketPair;
+    const origResp = globalThis.Response;
+    try {
+      class FakeSocket {
+        accepted = false;
+        sent: string[] = [];
+        closed: Array<[number, string]> = [];
+        accept() {
+          this.accepted = true;
+        }
+        send(data: string) {
+          this.sent.push(data);
+        }
+        close(code: number, reason: string) {
+          this.closed.push([code, reason]);
+        }
+      }
+      const fakeServer = new FakeSocket();
+      const fakeClient = {};
+      class FakeWebSocketPair {
+        0 = fakeClient;
+        1 = fakeServer;
+      }
+      (globalThis as Record<string, unknown>).WebSocketPair = FakeWebSocketPair;
+      // Workers 101 WebSocket responses have immutable headers
+      const PatchedResponse = class extends origResp {
+        constructor(body?: BodyInit | null, init?: ResponseInit & { webSocket?: unknown }) {
+          if (init?.status === 101) {
+            super(null, { status: 200 });
+            Object.defineProperty(this, "status", { value: 101 });
+            Object.defineProperty(this, "headers", {
+              value: {
+                has: () => false,
+                set() {
+                  throw new TypeError("immutable headers on 101 response");
+                },
+              },
+            });
+            return;
+          }
+          super(body, init);
+        }
+      };
+      globalThis.Response = PatchedResponse as typeof Response;
+      const wsUpgrade = await handler(
+        req(`/r/${id}/${secret}/ws`, { headers: { upgrade: "websocket" } }),
+        testEnv(),
+      );
+      expect(wsUpgrade.status).toBe(101);
+      expect(fakeServer.accepted).toBe(true);
+      expect(fakeServer.sent[0]).toContain(id);
+      expect(fakeServer.closed[0]).toEqual([1000, "done"]);
+    } finally {
+      if (origWsPair === undefined) {
+        delete (globalThis as Record<string, unknown>).WebSocketPair;
+      } else {
+        (globalThis as Record<string, unknown>).WebSocketPair = origWsPair;
+      }
+      globalThis.Response = origResp;
+    }
+
+    // Harness, WebMCP API, WebMCP Tool, and Agent Instruction Form
+    const harnessRes = await handler(
+      req(`/r/${id}/${secret}/harness`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ playwright: true, webdriver: true }),
+      }),
+      testEnv(),
+    );
+    expect(harnessRes.status).toBe(204);
+
+    expect((await handler(req(`/r/${id}/${secret}/webmcp-api`), testEnv())).status).toBe(204);
+
+    const mcpToolRes = await handler(
+      req(`/r/${id}/${secret}/webmcp-tool`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ source: "webmcp-imperative", args: { agent_name: "TestAgent" } }),
+      }),
+      testEnv(),
+    );
+    expect(mcpToolRes.status).toBe(200);
+    expect(((await mcpToolRes.json()) as { traceId: string }).traceId).toBe(id);
+
+    const oversized = "a".repeat(MAX_PROBE_BODY_BYTES + 16);
+    expect(
+      (
+        await handler(
+          req(`/r/${id}/${secret}/agent-form`, { method: "POST", body: oversized }),
+          testEnv(),
+        )
+      ).status,
+    ).toBe(413);
+
+    const formJsonRes = await handler(
+      req(`/r/${id}/${secret}/agent-form`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          accept: "application/json",
+          "sec-ch-prefers-color-scheme": "dark",
+        },
+        body: new URLSearchParams({
+          agent_name: "WebMcpRunner",
+          instruction_token: `AGENT-ACK-${id}`,
+          actuation_mode: "webmcp",
+          agent_invoked: "1",
+          trusted_event: "1",
+          fill_ms: "120",
+        }).toString(),
+      }),
+      testEnv(),
+    );
+    expect(formJsonRes.status).toBe(200);
+    const formJson = (await formJsonRes.json()) as {
+      token_matched: boolean;
+      agent_invoked: boolean;
+    };
+    expect(formJson.token_matched).toBe(true);
+    expect(formJson.agent_invoked).toBe(true);
+
+    const formRedirect = await handler(
+      req(`/r/${id}/${secret}/agent-form`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: "agent_name=DomBot",
+      }),
+      testEnv(),
+    );
+    expect(formRedirect.status).toBe(303);
+    expect(formRedirect.headers.get("location")).toBe(`/trace/${id}`);
+
+    // Wrong secret returns 404 across new routes without recording hits or anomalies
+    const wrongBefore = (await listHits(testDb(), id)).length;
+    for (const p of [
+      "clip.mp4",
+      "ws",
+      "sse",
+      "ping",
+      "css-never.png",
+      "harness",
+      "webmcp-tool",
+      "agent-form",
+    ]) {
+      expect(
+        (await handler(req(`/r/${id}/wrongsec/${p}`, { method: "POST" }), testEnv())).status,
+      ).toBe(404);
+    }
+    expect((await listHits(testDb(), id)).length).toBe(wrongBefore);
+
+    // /api/stats and /reports surface mediaEnv + clientHints + agentActuation
+    const apiStats = (await (await handler(req("/api/stats"), testEnv())).json()) as {
+      mediaEnv: {
+        cssEngine: { cssAnchor: number; mqTrap: number };
+        agentActuation: { agentForm: number; webmcpTool: number };
+        clientHints: { tracesWithAnyHint: number };
+      };
+    };
+    expect(apiStats.mediaEnv.cssEngine.cssAnchor).toBeGreaterThanOrEqual(1);
+    expect(apiStats.mediaEnv.cssEngine.mqTrap).toBeGreaterThanOrEqual(1);
+    expect(apiStats.mediaEnv.agentActuation.agentForm).toBeGreaterThanOrEqual(1);
+    expect(apiStats.mediaEnv.agentActuation.webmcpTool).toBeGreaterThanOrEqual(1);
+    expect(apiStats.mediaEnv.clientHints.tracesWithAnyHint).toBeGreaterThanOrEqual(0);
+    const reportsHtml = await (await handler(req("/reports"), testEnv())).text();
+    expect(reportsHtml).toContain(
+      "CSS media queries, viewport, Client Hints &amp; agent actuation",
+    );
+  });
+
+  test("boundTiming clamps negative startTime, duration, and transferSize to zero", () => {
+    const bounded = boundTiming([
+      {
+        name: "https://uatracer.com/r/abc/def/worker.js",
+        entryType: "resource",
+        startTime: -12,
+        duration: -1.7,
+        initiatorType: "other",
+        transferSize: -50,
+      },
+      {
+        name: "https://uatracer.com/r/abc/def/style.css",
+        entryType: "resource",
+        startTime: 160.2,
+        duration: 42.4,
+        transferSize: 787,
+      },
+    ]);
+    expect(bounded.timing).toEqual([
+      {
+        name: "https://uatracer.com/r/abc/def/worker.js",
+        entryType: "resource",
+        startTime: 0,
+        duration: 0,
+        initiatorType: "other",
+        transferSize: 0,
+      },
+      {
+        name: "https://uatracer.com/r/abc/def/style.css",
+        entryType: "resource",
+        startTime: 160.2,
+        duration: 42.4,
+        transferSize: 787,
+      },
+    ]);
   });
 });

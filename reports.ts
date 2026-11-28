@@ -6,10 +6,13 @@ import {
   type AsnSpoofingRow,
   type AssetKind,
   type CapabilityMatrixRow,
+  type ClientHintSummary,
   type CohortDailyPoint,
   type CompareAgentsReport,
   classifyAgentFamily,
   MAX_TRACE_UA_CHARS,
+  type MediaEnvironmentBreakdown,
+  type MediaEnvironmentFamilyRow,
   normUa,
   resolveAgentFamilyBySlug,
   type TraceBaselineComparison,
@@ -23,8 +26,11 @@ export type {
   AgentProfileReport,
   AsnSpoofingRow,
   CapabilityMatrixRow,
+  ClientHintSummary,
   CohortDailyPoint,
   CompareAgentsReport,
+  MediaEnvironmentBreakdown,
+  MediaEnvironmentFamilyRow,
   TraceBaselineComparison,
 };
 
@@ -175,6 +181,13 @@ export const MATRIX_STAGES: readonly MatrixStage[] = [
   { kind: "css-bg", label: "CSS bg", tier: "Subresources" },
   { kind: "css-font", label: "Font", tier: "Subresources" },
   { kind: "css-import", label: "@import", tier: "Subresources" },
+  { kind: "css-print", label: "Print CSS", tier: "Subresources" },
+  { kind: "css-has", label: "CSS :has", tier: "Subresources" },
+  { kind: "css-anchor", label: "Anchor", tier: "Subresources" },
+  { kind: "pic-avif", label: "AVIF", tier: "Subresources" },
+  { kind: "video-poster", label: "Poster", tier: "Subresources" },
+  { kind: "video-src", label: "Video", tier: "Subresources" },
+  { kind: "redirect-target", label: "302 follow", tier: "Subresources" },
   { kind: "js", label: "JS dl", tier: "Subresources" },
   { kind: "module", label: "Module", tier: "Subresources" },
   { kind: "js-ran", label: "JS ran", tier: "JS & Execution" },
@@ -183,10 +196,21 @@ export const MATRIX_STAGES: readonly MatrixStage[] = [
   { kind: "fetch-ran", label: "Fetch", tier: "JS & Execution" },
   { kind: "wasm-ran", label: "Wasm", tier: "JS & Execution" },
   { kind: "worker-ran", label: "Worker", tier: "JS & Execution" },
+  { kind: "ws", label: "WS", tier: "JS & Execution" },
+  { kind: "sse", label: "SSE", tier: "JS & Execution" },
+  { kind: "fetch-later", label: "fetchLater", tier: "JS & Execution" },
+  { kind: "pagehide", label: "Pagehide", tier: "JS & Execution" },
   { kind: "timing", label: "Timing", tier: "JS & Execution" },
   { kind: "shadow-img", label: "Shadow img", tier: "Advanced & Trap" },
   { kind: "speculation-prefetch", label: "Speculation", tier: "Advanced & Trap" },
   { kind: "csp-report", label: "CSP", tier: "Advanced & Trap" },
+  { kind: "ping", label: "Ping", tier: "Advanced & Trap" },
+  { kind: "harness", label: "Harness", tier: "Advanced & Trap" },
+  { kind: "webmcp-api", label: "WebMCP", tier: "Advanced & Trap" },
+  { kind: "webmcp-tool", label: "MCP Tool", tier: "Advanced & Trap" },
+  { kind: "agent-form", label: "Agent Form", tier: "Advanced & Trap" },
+  { kind: "css-print-bg", label: "Print bg", tier: "Advanced & Trap" },
+  { kind: "css-never", label: "MQ trap", tier: "Advanced & Trap" },
   { kind: "robots-disallowed", label: "Robots trap", tier: "Advanced & Trap" },
 ];
 
@@ -1271,5 +1295,386 @@ export async function refreshDailyRollups(
   return {
     traceRollupRows: traceBuckets.size,
     securityRollupRows: secRes.results.length,
+  };
+}
+
+export const CLIENT_HINT_HEADERS: readonly string[] = [
+  "sec-ch-ua",
+  "sec-ch-ua-mobile",
+  "sec-ch-ua-platform",
+  "sec-ch-ua-platform-version",
+  "sec-ch-ua-arch",
+  "sec-ch-ua-bitness",
+  "sec-ch-ua-model",
+  "sec-ch-ua-full-version-list",
+  "sec-ch-ua-wow64",
+  "sec-ch-ua-form-factors",
+  "sec-ch-prefers-color-scheme",
+  "sec-ch-prefers-reduced-motion",
+  "sec-ch-prefers-reduced-transparency",
+  "sec-ch-dpr",
+  "sec-ch-width",
+  "sec-ch-viewport-width",
+  "sec-ch-viewport-height",
+  "sec-ch-device-memory",
+  "save-data",
+  "downlink",
+  "ect",
+  "rtt",
+];
+
+const MEDIA_ENV_KIND_SUMS: ReadonlyArray<readonly [string, AssetKind]> = [
+  ["cssTraces", "css"],
+  ["dark", "css-dark"],
+  ["light", "css-light"],
+  ["reducedMotion", "css-reduced-motion"],
+  ["contrastMore", "css-contrast-more"],
+  ["reducedTransparency", "css-reduced-transparency"],
+  ["forcedColors", "css-forced-colors"],
+  ["invertedColors", "css-inverted-colors"],
+  ["reducedData", "css-reduced-data"],
+  ["narrow", "css-vp-narrow"],
+  ["wide", "css-vp-wide"],
+  ["portrait", "css-portrait"],
+  ["landscape", "css-landscape"],
+  ["coarse", "css-coarse"],
+  ["fine", "css-fine"],
+  ["hover", "css-hover"],
+  ["gamutP3", "css-gamut-p3"],
+  ["hdr", "css-hdr"],
+  ["scriptingEnabled", "css-scripting-enabled"],
+  ["scriptingNone", "css-scripting-none"],
+  ["standalone", "css-standalone"],
+  ["printCss", "css-print"],
+  ["importPrint", "css-import-print"],
+  ["printBg", "css-print-bg"],
+  ["cssHas", "css-has"],
+  ["cssAnchor", "css-anchor"],
+  ["cssScrollTimeline", "css-scroll-timeline"],
+  ["mqTrap", "css-never"],
+  ["avif", "pic-avif"],
+  ["webp", "pic-webp"],
+  ["fallback", "pic-fallback"],
+  ["dpr1x", "dpr-1x"],
+  ["dpr2x", "dpr-2x"],
+  ["videoPoster", "video-poster"],
+  ["videoSrc", "video-src"],
+  ["videoTrack", "video-track"],
+  ["svgImg", "svg-img"],
+  ["redirectFollow", "redirect-target"],
+  ["ws", "ws"],
+  ["sse", "sse"],
+  ["fetchLater", "fetch-later"],
+  ["pagehide", "pagehide"],
+  ["ping", "ping"],
+  ["harness", "harness"],
+  ["webmcpApi", "webmcp-api"],
+  ["webmcpTool", "webmcp-tool"],
+  ["agentForm", "agent-form"],
+];
+
+const MEDIA_ENV_KIND_TO_ROW_FIELD: ReadonlyArray<
+  readonly [AssetKind, keyof Omit<MediaEnvironmentFamilyRow, "slug" | "label" | "traces">]
+> = [
+  ["css-dark", "dark"],
+  ["css-light", "light"],
+  ["css-vp-narrow", "narrow"],
+  ["css-vp-wide", "wide"],
+  ["css-portrait", "portrait"],
+  ["css-landscape", "landscape"],
+  ["css-coarse", "touch"],
+  ["css-fine", "fine"],
+  ["css-hover", "hover"],
+  ["css-reduced-motion", "reducedMotion"],
+  ["css-gamut-p3", "gamutP3"],
+  ["css-hdr", "hdr"],
+  ["css-scripting-enabled", "scriptingOn"],
+  ["css-scripting-none", "scriptingOff"],
+  ["pic-avif", "avif"],
+  ["pic-webp", "webp"],
+  ["pic-fallback", "fallbackImg"],
+  ["dpr-1x", "dpr1x"],
+  ["dpr-2x", "dpr2x"],
+  ["css-print", "printCss"],
+  ["css-print-bg", "printBg"],
+  ["css-has", "cssHas"],
+  ["css-anchor", "cssAnchor"],
+  ["css-scroll-timeline", "cssScrollTimeline"],
+  ["css-never", "mqTrap"],
+  ["video-poster", "videoPoster"],
+  ["video-src", "videoSrc"],
+  ["ws", "ws"],
+  ["sse", "sse"],
+  ["fetch-later", "fetchLater"],
+  ["pagehide", "pagehide"],
+  ["ping", "ping"],
+  ["harness", "harness"],
+  ["webmcp-api", "webmcpApi"],
+  ["webmcp-tool", "webmcpTool"],
+  ["agent-form", "agentForm"],
+];
+
+const MEDIA_ENV_TRACKED_KINDS = new Set<string>(MEDIA_ENV_KIND_SUMS.map(([, kind]) => kind));
+const CLIENT_HINT_TRACE_SAMPLE_LIMIT = 300;
+
+function parseHeaderRecord(raw: string | null | undefined): Record<string, string> {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === "string" && v.trim()) {
+        out[k.toLowerCase()] = v.trim();
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function emptyMediaFamilyRow(family: AgentFamilyInfo): MediaEnvironmentFamilyRow {
+  return {
+    slug: family.slug,
+    label: family.label,
+    traces: 0,
+    dark: 0,
+    light: 0,
+    narrow: 0,
+    wide: 0,
+    portrait: 0,
+    landscape: 0,
+    touch: 0,
+    fine: 0,
+    hover: 0,
+    reducedMotion: 0,
+    gamutP3: 0,
+    hdr: 0,
+    scriptingOn: 0,
+    scriptingOff: 0,
+    avif: 0,
+    webp: 0,
+    fallbackImg: 0,
+    dpr1x: 0,
+    dpr2x: 0,
+    printCss: 0,
+    printBg: 0,
+    cssHas: 0,
+    cssAnchor: 0,
+    cssScrollTimeline: 0,
+    mqTrap: 0,
+    videoPoster: 0,
+    videoSrc: 0,
+    ws: 0,
+    sse: 0,
+    fetchLater: 0,
+    pagehide: 0,
+    ping: 0,
+    harness: 0,
+    webmcpApi: 0,
+    webmcpTool: 0,
+    agentForm: 0,
+  };
+}
+
+function topHintValues(
+  map: Map<string, number>,
+  limit = 6,
+): Array<{ value: string; count: number }> {
+  return [...map.entries()]
+    .map(([value, count]) => ({ value, count }))
+    .sort((a, b) => b.count - a.count || a.value.localeCompare(b.value))
+    .slice(0, limit);
+}
+
+/**
+ * Summarize CSS media queries (L4/L5), @supports ladder, image codecs/DPR,
+ * video/protocol probes, Sec-CH-* Client Hints, and agent actuation telemetry.
+ */
+export async function mediaEnvironmentBreakdown(
+  db: D1Database,
+  opts: { sinceMs?: number; familyLimit?: number } = {},
+): Promise<MediaEnvironmentBreakdown> {
+  const hasSince = opts.sinceMs !== undefined && Number.isFinite(opts.sinceMs);
+  const whereSql = hasSince ? "WHERE ts >= ?" : "";
+  const assetWhereSql = hasSince ? "WHERE ts >= ? AND asset_count > 0" : "WHERE asset_count > 0";
+  const sinceParams = hasSince ? [opts.sinceMs] : [];
+  const familyLimit = Math.min(Math.max(1, opts.familyLimit ?? 15), 50);
+
+  const kindSelects = MEDIA_ENV_KIND_SUMS.map(
+    ([alias, kind]) =>
+      `COALESCE(SUM(CASE WHEN instr(kinds_json, '"${kind}"') > 0 THEN 1 ELSE 0 END), 0) AS ${alias}`,
+  ).join(",\n         ");
+
+  const [aggRow, famRows, hintRows] = await Promise.all([
+    db
+      .prepare(
+        `SELECT COUNT(*) AS totalTraces,\n         ${kindSelects}\n       FROM traces ${whereSql}`,
+      )
+      .bind(...sinceParams)
+      .first<Record<string, number>>(),
+    db
+      .prepare(
+        `SELECT ua, bot_name, kinds_json
+         FROM traces ${assetWhereSql}
+         ORDER BY ts DESC, id ASC
+         LIMIT ?`,
+      )
+      .bind(...sinceParams, FAMILY_BUCKET_LIMIT)
+      .all<{ ua: string; bot_name: string | null; kinds_json: string }>(),
+    db
+      .prepare(
+        `SELECT t.id AS trace_id, t.headers_json AS trace_headers, h.headers_json AS hit_headers
+         FROM (SELECT id, headers_json FROM traces ${whereSql} ORDER BY ts DESC, id ASC LIMIT ?) t
+         LEFT JOIN hits h ON h.trace_id = t.id AND h.kind IN ('css', 'img', 'js')`,
+      )
+      .bind(...sinceParams, CLIENT_HINT_TRACE_SAMPLE_LIMIT)
+      .all<{ trace_id: string; trace_headers: string; hit_headers: string | null }>(),
+  ]);
+
+  const num = (key: string) => Number(aggRow?.[key] ?? 0);
+
+  const familyBuckets = new Map<string, MediaEnvironmentFamilyRow>();
+  for (const row of famRows.results) {
+    const kinds = new Set(parseJsonArray(row.kinds_json));
+    if (![...kinds].some((k) => MEDIA_ENV_TRACKED_KINDS.has(k))) continue;
+    const fam = classifyAgentFamily(row.ua, row.bot_name);
+    let bucket = familyBuckets.get(fam.slug);
+    if (!bucket) {
+      bucket = emptyMediaFamilyRow(fam);
+      familyBuckets.set(fam.slug, bucket);
+    }
+    bucket.traces += 1;
+    for (const [kind, field] of MEDIA_ENV_KIND_TO_ROW_FIELD) {
+      if (kinds.has(kind)) bucket[field] += 1;
+    }
+  }
+  const byFamily = [...familyBuckets.values()]
+    .sort((a, b) => b.traces - a.traces || a.label.localeCompare(b.label))
+    .slice(0, familyLimit);
+
+  const mergedHintsByTrace = new Map<string, Map<string, string>>();
+  for (const row of hintRows.results) {
+    let map = mergedHintsByTrace.get(row.trace_id);
+    if (!map) {
+      map = new Map<string, string>();
+      mergedHintsByTrace.set(row.trace_id, map);
+      const tHdrs = parseHeaderRecord(row.trace_headers);
+      for (const [k, v] of Object.entries(tHdrs)) {
+        if (k.startsWith("sec-ch-") || CLIENT_HINT_HEADERS.includes(k)) {
+          map.set(k, v);
+        }
+      }
+    }
+    if (row.hit_headers) {
+      const hHdrs = parseHeaderRecord(row.hit_headers);
+      for (const [k, v] of Object.entries(hHdrs)) {
+        if ((k.startsWith("sec-ch-") || CLIENT_HINT_HEADERS.includes(k)) && !map.has(k)) {
+          map.set(k, v);
+        }
+      }
+    }
+  }
+
+  let tracesWithAnyHint = 0;
+  const headerCountsMap = new Map<string, number>();
+  const platformCounts = new Map<string, number>();
+  const archCounts = new Map<string, number>();
+  const formFactorCounts = new Map<string, number>();
+  const schemeCounts = new Map<string, number>();
+  const dprCounts = new Map<string, number>();
+  const memCounts = new Map<string, number>();
+  const ectCounts = new Map<string, number>();
+
+  for (const map of mergedHintsByTrace.values()) {
+    if (map.size > 0) tracesWithAnyHint += 1;
+    for (const [k, v] of map.entries()) {
+      headerCountsMap.set(k, (headerCountsMap.get(k) ?? 0) + 1);
+      if (k === "sec-ch-ua-platform") platformCounts.set(v, (platformCounts.get(v) ?? 0) + 1);
+      else if (k === "sec-ch-ua-arch") archCounts.set(v, (archCounts.get(v) ?? 0) + 1);
+      else if (k === "sec-ch-ua-form-factors") {
+        formFactorCounts.set(v, (formFactorCounts.get(v) ?? 0) + 1);
+      } else if (k === "sec-ch-prefers-color-scheme") {
+        schemeCounts.set(v, (schemeCounts.get(v) ?? 0) + 1);
+      } else if (k === "sec-ch-dpr") dprCounts.set(v, (dprCounts.get(v) ?? 0) + 1);
+      else if (k === "sec-ch-device-memory") memCounts.set(v, (memCounts.get(v) ?? 0) + 1);
+      else if (k === "ect") ectCounts.set(v, (ectCounts.get(v) ?? 0) + 1);
+    }
+  }
+
+  const clientHints: ClientHintSummary = {
+    sampledTraces: mergedHintsByTrace.size,
+    tracesWithAnyHint,
+    headerCounts: [...headerCountsMap.entries()]
+      .map(([header, count]) => ({ header, count }))
+      .sort((a, b) => b.count - a.count || a.header.localeCompare(b.header))
+      .slice(0, 24),
+    topPlatforms: topHintValues(platformCounts),
+    topArchs: topHintValues(archCounts),
+    topFormFactors: topHintValues(formFactorCounts),
+    topColorSchemes: topHintValues(schemeCounts),
+    topDprs: topHintValues(dprCounts),
+    topMemories: topHintValues(memCounts),
+    topEcts: topHintValues(ectCounts),
+  };
+
+  return {
+    totalTraces: num("totalTraces"),
+    cssTraces: num("cssTraces"),
+    colorScheme: { dark: num("dark"), light: num("light") },
+    preferences: {
+      reducedMotion: num("reducedMotion"),
+      contrastMore: num("contrastMore"),
+      reducedTransparency: num("reducedTransparency"),
+      forcedColors: num("forcedColors"),
+      invertedColors: num("invertedColors"),
+      reducedData: num("reducedData"),
+    },
+    viewport: {
+      narrow: num("narrow"),
+      wide: num("wide"),
+      portrait: num("portrait"),
+      landscape: num("landscape"),
+    },
+    pointer: { coarse: num("coarse"), fine: num("fine"), hover: num("hover") },
+    display: {
+      gamutP3: num("gamutP3"),
+      hdr: num("hdr"),
+      scriptingEnabled: num("scriptingEnabled"),
+      scriptingNone: num("scriptingNone"),
+      standalone: num("standalone"),
+    },
+    cssEngine: {
+      printCss: num("printCss"),
+      importPrint: num("importPrint"),
+      printBg: num("printBg"),
+      cssHas: num("cssHas"),
+      cssAnchor: num("cssAnchor"),
+      cssScrollTimeline: num("cssScrollTimeline"),
+      mqTrap: num("mqTrap"),
+    },
+    imageFormats: { avif: num("avif"), webp: num("webp"), fallback: num("fallback") },
+    dpr: { dpr1x: num("dpr1x"), dpr2x: num("dpr2x") },
+    mediaAndProto: {
+      videoPoster: num("videoPoster"),
+      videoSrc: num("videoSrc"),
+      videoTrack: num("videoTrack"),
+      svgImg: num("svgImg"),
+      redirectFollow: num("redirectFollow"),
+      ws: num("ws"),
+      sse: num("sse"),
+      fetchLater: num("fetchLater"),
+      pagehide: num("pagehide"),
+      ping: num("ping"),
+    },
+    agentActuation: {
+      harness: num("harness"),
+      webmcpApi: num("webmcpApi"),
+      webmcpTool: num("webmcpTool"),
+      agentForm: num("agentForm"),
+    },
+    clientHints,
+    byFamily,
   };
 }

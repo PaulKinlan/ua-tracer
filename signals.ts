@@ -16,6 +16,7 @@ export const ANOMALY_LABELS: Record<string, string> = {
   "sec-ch-ua-mismatch": "Sec-CH-UA disagrees with User-Agent",
   "spoofed-bot": "Claimed bot IP outside published ranges",
   "robots-disallowed-fetched": "Fetched robots.txt-disallowed probe",
+  "css-media-trap-fetched": "Fetched @media not all CSS trap probe",
 };
 
 const MAX_AGENT_CHARS = 256;

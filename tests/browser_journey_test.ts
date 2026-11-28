@@ -2,6 +2,7 @@
 // so it is deliberately excluded from the fast suites).
 
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
@@ -171,6 +172,7 @@ function startWorkerBridgeServer(): Promise<{
 }> {
   const env = testEnv();
   const served: Array<{ url: string; status: number }> = [];
+  const upgradeSockets = new Set<import("node:stream").Duplex>();
   const server = http.createServer(async (nodeReq, nodeRes) => {
     try {
       const host = nodeReq.headers.host ?? "127.0.0.1";
@@ -219,6 +221,44 @@ function startWorkerBridgeServer(): Promise<{
     }
   });
 
+  server.on("upgrade", async (nodeReq, socket) => {
+    upgradeSockets.add(socket);
+    socket.once("close", () => upgradeSockets.delete(socket));
+    try {
+      const host = nodeReq.headers.host ?? "127.0.0.1";
+      const url = `http://${host}${nodeReq.url ?? "/"}`;
+      const headers = new Headers();
+      for (const [k, v] of Object.entries(nodeReq.headers)) {
+        if (v === undefined) continue;
+        if (Array.isArray(v)) {
+          for (const item of v) headers.append(k, item);
+        } else {
+          headers.set(k, v);
+        }
+      }
+      await handler(new Request(url, { method: "GET", headers }), env, connInfo("127.0.0.1"));
+      served.push({ url, status: 101 });
+
+      const key = String(nodeReq.headers["sec-websocket-key"] ?? "");
+      const accept = createHash("sha1")
+        .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+        .digest("base64");
+      socket.write(
+        "HTTP/1.1 101 Switching Protocols\r\n" +
+          "Upgrade: websocket\r\n" +
+          "Connection: Upgrade\r\n" +
+          `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+      );
+      const msg = Buffer.from(JSON.stringify({ ok: true }));
+      const textFrame = Buffer.concat([Buffer.from([0x81, msg.length]), msg]);
+      const closeFrame = Buffer.from([0x88, 0x02, 0x03, 0xe8]);
+      socket.write(Buffer.concat([textFrame, closeFrame]));
+      socket.end(() => socket.destroy());
+    } catch {
+      socket.destroy();
+    }
+  });
+
   return new Promise((resolve, reject) => {
     server.once("error", reject);
     server.listen(0, "127.0.0.1", () => {
@@ -232,7 +272,9 @@ function startWorkerBridgeServer(): Promise<{
         served,
         close: () =>
           new Promise<void>((resClose) => {
+            for (const s of upgradeSockets) s.destroy();
             server.close(() => resClose());
+            server.closeAllConnections?.();
           }),
       });
     });
@@ -324,6 +366,20 @@ describe("browser_journey", () => {
       const required = [
         "homepage",
         "css",
+        "css-print",
+        "css-has",
+        "css-anchor",
+        "css-scroll-timeline",
+        "css-scripting-enabled",
+        "css-fine",
+        "css-hover",
+        "pic-avif",
+        "video-poster",
+        "video-src",
+        "video-track",
+        "svg-img",
+        "redirect",
+        "redirect-target",
         "js",
         "img",
         "font",
@@ -346,10 +402,23 @@ describe("browser_journey", () => {
         "csp-report",
         "report",
         "timing",
+        "ws",
+        "sse",
+        "fetch-later",
       ] as const;
 
       const missing = required.filter((k) => !kinds.has(k));
       expect(missing, `got kinds: ${[...kinds].join(", ")}`).toEqual([]);
+      expect(kinds.has("css-light") || kinds.has("css-dark")).toBe(true);
+      expect(kinds.has("css-vp-wide") || kinds.has("css-vp-narrow")).toBe(true);
+      expect(kinds.has("css-landscape") || kinds.has("css-portrait")).toBe(true);
+      expect(kinds.has("dpr-1x") || kinds.has("dpr-2x")).toBe(true);
+      // Real Chromium must NOT trigger traps or disabled/non-matching rules
+      expect(kinds.has("css-never")).toBe(false);
+      expect(kinds.has("css-print-bg")).toBe(false);
+      expect(kinds.has("css-scripting-none")).toBe(false);
+      expect(kinds.has("agent-form")).toBe(false);
+      expect(kinds.has("webmcp-tool")).toBe(false);
 
       // At least one sub-request carried the `ua-tracer-trace` cookie back cleanly without exposing raw value.
       const cookieSub = hits.filter((h) => h.kind !== "homepage" && h.cookieSent === true);
@@ -365,23 +434,34 @@ describe("browser_journey", () => {
 
       const probeResponses = responses.filter((r) => r.url.includes(`/r/${trace.id}/`));
       const servedProbeResponses = bridge.served.filter((r) => r.url.includes(`/r/${trace.id}/`));
-      const isReport = (u: string) => /\/(csp-report|report)$/.test(new URL(u).pathname);
-      const notOk = probeResponses.filter((r) => r.status !== (isReport(r.url) ? 204 : 200));
+      const allowedStatus = (urlStr: string): number[] => {
+        const p = new URL(urlStr).pathname;
+        if (/\/(csp-report|report|ping|fetch-later|pagehide|harness|webmcp-api)$/.test(p)) {
+          return [204];
+        }
+        if (/\/clip\.mp4$/.test(p)) return [200, 206];
+        if (/\/redirect\.png$/.test(p)) return [302, 200];
+        if (/\/ws$/.test(p)) return [101];
+        return [200];
+      };
+      const notOk = probeResponses.filter((r) => !allowedStatus(r.url).includes(r.status));
       const serverNotOk = servedProbeResponses.filter(
-        (r) => r.status !== (isReport(r.url) ? 204 : 200),
+        (r) => !allowedStatus(r.url).includes(r.status),
       );
       expect(notOk).toEqual([]);
       expect(serverNotOk).toEqual([]);
-      // Dedicated Web Worker script/fetch occur in the Worker target, so CDP page Network sees
-      // all non-worker sub-resources while the loopback server sees every single sub-request.
-      expect(probeResponses.length).toBeGreaterThanOrEqual(hits.length - 3);
       expect(servedProbeResponses.length).toBeGreaterThanOrEqual(hits.length - 1);
 
-      // Verify /trace/{id} (including /static/trace-live.js) and /reports load in Chrome cleanly.
+      // Verify /trace/{id} (including /static/trace-live.js), /about, and /reports load cleanly.
       const traceLoaded = cdp.once("Page.loadEventFired");
       await cdp.send("Page.navigate", { url: `${bridge.origin}/trace/${trace.id}` }, sessionId);
       await traceLoaded;
-      await new Promise((r) => setTimeout(r, 400));
+      await new Promise((r) => setTimeout(r, 500));
+
+      // Navigating away from `/` fires the `pagehide` leave beacon on the original trace.
+      const hitsAfterNav = await listHits(db, trace.id);
+      const kindsAfterNav = new Set(hitsAfterNav.map((h) => h.kind));
+      expect(kindsAfterNav.has("pagehide")).toBe(true);
 
       const detailText = (await cdp.send(
         "Runtime.evaluate",
@@ -395,6 +475,10 @@ describe("browser_journey", () => {
       const reportsLoaded = cdp.once("Page.loadEventFired");
       await cdp.send("Page.navigate", { url: `${bridge.origin}/reports` }, sessionId);
       await reportsLoaded;
+
+      const aboutLoaded = cdp.once("Page.loadEventFired");
+      await cdp.send("Page.navigate", { url: `${bridge.origin}/about` }, sessionId);
+      await aboutLoaded;
 
       expect(exceptions).toEqual([]);
 

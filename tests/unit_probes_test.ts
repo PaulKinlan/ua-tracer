@@ -5,6 +5,7 @@ import { describe, expect, test } from "vitest";
 import {
   assetBase,
   assetKind,
+  AVIF_64x64,
   cssBody,
   cssSafeSegment,
   disallowedAssetBase,
@@ -13,10 +14,14 @@ import {
   manifestBody,
   markdownAltBody,
   moduleBody,
+  MP4_TINY,
   PROBE_KIND_BY_ASSET,
   PROBE_KINDS,
+  printCssBody,
   speculationRulesBody,
   TRACE_LIVE_JS,
+  VTT_CAPTIONS,
+  WEBP_1x1,
   WOFF2_FONT,
   workerBody,
 } from "../probes.ts";
@@ -194,5 +199,130 @@ describe("unit_probes", () => {
       expect(() => speculationRulesBody(bad, "sec2")).toThrow();
       expect(() => speculationRulesBody("tr1", bad)).toThrow();
     }
+  });
+
+  test("registers all modern CSS media query, @supports, media, lifecycle, protocol, and WebMCP probes", () => {
+    const expected = [
+      ["print.css", "css-print"],
+      ["print-bg.png", "css-print-bg"],
+      ["import-print.css", "css-import-print"],
+      ["css-dark.png", "css-dark"],
+      ["css-light.png", "css-light"],
+      ["css-reduced-motion.png", "css-reduced-motion"],
+      ["css-contrast-more.png", "css-contrast-more"],
+      ["css-reduced-transparency.png", "css-reduced-transparency"],
+      ["css-forced-colors.png", "css-forced-colors"],
+      ["css-inverted-colors.png", "css-inverted-colors"],
+      ["css-reduced-data.png", "css-reduced-data"],
+      ["css-coarse.png", "css-coarse"],
+      ["css-fine.png", "css-fine"],
+      ["css-hover.png", "css-hover"],
+      ["css-vp-narrow.png", "css-vp-narrow"],
+      ["css-vp-wide.png", "css-vp-wide"],
+      ["css-portrait.png", "css-portrait"],
+      ["css-landscape.png", "css-landscape"],
+      ["css-gamut-p3.png", "css-gamut-p3"],
+      ["css-hdr.png", "css-hdr"],
+      ["css-scripting-enabled.png", "css-scripting-enabled"],
+      ["css-scripting-none.png", "css-scripting-none"],
+      ["css-standalone.png", "css-standalone"],
+      ["css-never.png", "css-never"],
+      ["css-has.png", "css-has"],
+      ["css-anchor.png", "css-anchor"],
+      ["css-scroll-timeline.png", "css-scroll-timeline"],
+      ["pic.avif", "pic-avif"],
+      ["pic.webp", "pic-webp"],
+      ["pic-fallback.png", "pic-fallback"],
+      ["dpr-1x.png", "dpr-1x"],
+      ["dpr-2x.png", "dpr-2x"],
+      ["video-poster.png", "video-poster"],
+      ["clip.mp4", "video-src"],
+      ["captions.vtt", "video-track"],
+      ["svg-img.png", "svg-img"],
+      ["ping", "ping"],
+      ["fetch-later", "fetch-later"],
+      ["pagehide", "pagehide"],
+      ["ws", "ws"],
+      ["sse", "sse"],
+      ["redirect.png", "redirect"],
+      ["redirect-target.png", "redirect-target"],
+      ["harness", "harness"],
+      ["webmcp-api", "webmcp-api"],
+      ["webmcp-tool", "webmcp-tool"],
+      ["agent-form", "agent-form"],
+    ] as const;
+
+    for (const [asset, kind] of expected) {
+      expect(PROBE_KIND_BY_ASSET[asset]).toBe(kind);
+      expect(assetKind(asset)).toBe(kind);
+      expect(PROBE_KINDS).toContain(kind);
+    }
+  });
+
+  test("cssBody, printCssBody, jsBody, and binary fixtures uphold format & safety invariants", () => {
+    const css = cssBody("tr1", "sec2");
+    for (const needle of [
+      '@import url("/r/tr1/sec2/import-print.css") print;',
+      "@media (prefers-color-scheme: dark)",
+      "@media (prefers-color-scheme: light)",
+      "@media (prefers-reduced-motion: reduce)",
+      "@media (prefers-contrast: more)",
+      "@media (prefers-reduced-transparency: reduce)",
+      "@media (forced-colors: active)",
+      "@media (inverted-colors: inverted)",
+      "@media (prefers-reduced-data: reduce)",
+      "@media (pointer: coarse)",
+      "@media (pointer: fine)",
+      "@media (hover: hover)",
+      "@media (max-width: 600px)",
+      "@media (min-width: 601px)",
+      "@media (orientation: portrait)",
+      "@media (orientation: landscape)",
+      "@media (color-gamut: p3)",
+      "@media (dynamic-range: high)",
+      "@media (scripting: enabled)",
+      "@media (scripting: none)",
+      "@media (display-mode: standalone)",
+      "@supports (selector(:has(*)))",
+      "@supports (anchor-name: --a)",
+      "@supports (animation-timeline: scroll())",
+      "@media not all",
+    ]) {
+      expect(css).toContain(needle);
+    }
+
+    const escapedPrint = printCssBody(`a"b*/c`, `s"e`);
+    expect(escapedPrint).not.toContain(`a"b*/c`);
+    expect(escapedPrint).toContain(`url("/r/a\\22 b\\2a \\2f c/s\\22 e/print-bg.png")`);
+
+    const js = jsBody("tr1", "sec2");
+    for (const needle of [
+      "fetchLater",
+      "/r/tr1/sec2/fetch-later",
+      "pagehide",
+      "/r/tr1/sec2/pagehide",
+      "WebSocket",
+      "/r/tr1/sec2/ws",
+      "EventSource",
+      "/r/tr1/sec2/sse",
+      "__playwright__binding__",
+      "/r/tr1/sec2/harness",
+      "modelContext",
+      "registerTool",
+      "report_agent_visit",
+      "/r/tr1/sec2/webmcp-api",
+      "/r/tr1/sec2/webmcp-tool",
+      "ua-agent-probe-form",
+      "agentInvoked",
+    ]) {
+      expect(js).toContain(needle);
+    }
+
+    // Valid binary magic bytes
+    expect(String.fromCharCode(...WEBP_1x1.subarray(0, 4))).toBe("RIFF");
+    expect(String.fromCharCode(...WEBP_1x1.subarray(8, 12))).toBe("WEBP");
+    expect(String.fromCharCode(...AVIF_64x64.subarray(4, 12))).toBe("ftypavif");
+    expect(String.fromCharCode(...MP4_TINY.subarray(4, 12))).toBe("ftypisom");
+    expect(VTT_CAPTIONS.startsWith("WEBVTT")).toBe(true);
   });
 });

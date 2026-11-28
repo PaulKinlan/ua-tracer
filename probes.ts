@@ -159,11 +159,27 @@ export const ICO_FAVICON = decodeBase64(
   "AAABAAEAEBAAAAAAIABWAAAAFgAAAIlQTkcNChoKAAAADUlIRFIAAAAQAAAAEAgGAAAAH/P/YQAAAB1JREFUeJxjTE77+J+BAsBEieZRA0YNGDVgMBkAAE1HAtnWJSmuAAAAAElFTkSuQmCC",
 );
 
+// 1x1 lossless WebP image (38 bytes, verified decodable).
+export const WEBP_1x1 = decodeBase64("UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=");
+
+// 64x64 AV1 AVIF image (324 bytes, verified decodable).
+export const AVIF_64x64 = decodeBase64(
+  "AAAAIGZ0eXBhdmlmAAAAAGF2aWZtaWYxbWlhZk1BMUIAAAD5bWV0YQAAAAAAAAAvaGRscgAAAAAAAAAAcGljdAAAAAAAAAAAAAAAAFBpY3R1cmVIYW5kbGVyAAAAAA5waXRtAAAAAAABAAAAHmlsb2MAAAAARAAAAQABAAAAAQAAASEAAAAjAAAAKGlpbmYAAAAAAAEAAAAaaW5mZQIAAAAAAQAAYXYwMUNvbG9yAAAAAGppcHJwAAAAS2lwY28AAAAUaXNwZQAAAAAAAABAAAAAQAAAABBwaXhpAAAAAAMICAgAAAAMYXYxQ4EADAAAAAATY29scm5jbHgAAgACAAIAAAAAF2lwbWEAAAAAAAAAAQABBAECgwQAAAArbWRhdAoKAAAAAq//jV8wCDIVEAC6AgggQQEAAAgAldGnJE6aGNXj",
+);
+
+// 16x16 1-frame H.264 baseline MP4 with +faststart (1483 bytes, verified decodable).
+export const MP4_TINY = decodeBase64(
+  "AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAMPbW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAACgAAQAAAQAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAjl0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAABAAAAAAAAACgAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAABAAAAAQAAAAAAAkZWR0cwAAABxlbHN0AAAAAAAAAAEAAAAoAAAAAAABAAAAAAGxbWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAAAyAAAAAgBVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAABXG1pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAARxzdGJsAAAAuHN0c2QAAAAAAAAAAQAAAKhhdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAABAAEABIAAAASAAAAAAAAAABFUxhdmM2Mi4yOC4xMDIgbGlieDI2NAAAAAAAAAAAAAAAGP//AAAALmF2Y0MBQsAe/+EAFmdCwB7ZHsBEAAADAAQAAAMAyDxYuSABAAVoy4PLIAAAABBwYXNwAAAAAQAAAAEAAAAUYnRydAAAAAAAAf1gAAAAAAAAABhzdHRzAAAAAAAAAAEAAAABAAACAAAAABxzdHNjAAAAAAAAAAEAAAABAAAAAQAAAAEAAAAUc3RzegAAAAAAAAKMAAAAAQAAABRzdGNvAAAAAAAAAAEAAAM/AAAAYnVkdGEAAABabWV0YQAAAAAAAAAhaGRscgAAAAAAAAAAbWRpcmFwcGwAAAAAAAAAAAAAAAAtaWxzdAAAACWpdG9vAAAAHWRhdGEAAAABAAAAAExhdmY2Mi4xMi4xMDIAAAAIZnJlZQAAApRtZGF0AAACcQYF//9t3EXpvebZSLeWLNgg2SPu73gyNjQgLSBjb3JlIDE2NSByMzIyMiBiMzU2MDVhIC0gSC4yNjQvTVBFRy00IEFWQyBjb2RlYyAtIENvcHlsZWZ0IDIwMDMtMjAyNSAtIGh0dHA6Ly93d3cudmlkZW9sYW4ub3JnL3gyNjQuaHRtbCAtIG9wdGlvbnM6IGNhYmFjPTAgcmVmPTMgZGVibG9jaz0xOjA6MCBhbmFseXNlPTB4MToweDExMSBtZT1oZXggc3VibWU9NyBwc3k9MSBwc3lfcmQ9MS4wMDowLjAwIG1peGVkX3JlZj0xIG1lX3JhbmdlPTE2IGNocm9tYV9tZT0xIHRyZWxsaXM9MSA4eDhkY3Q9MCBjcW09MCBkZWFkem9uZT0yMSwxMSBmYXN0X3Bza2lwPTEgY2hyb21hX3FwX29mZnNldD0tMiB0aHJlYWRzPTEgbG9va2FoZWFkX3RocmVhZHM9MSBzbGljZWRfdGhyZWFkcz0wIG5yPTAgZGVjaW1hdGU9MSBpbnRlcmxhY2VkPTAgYmx1cmF5X2NvbXBhdD0wIGNvbnN0cmFpbmVkX2ludHJhPTAgYmZyYW1lcz0wIHdlaWdodHA9MCBrZXlpbnQ9MjUwIGtleWludF9taW49MjUgc2NlbmVjdXQ9NDAgaW50cmFfcmVmcmVzaD0wIHJjX2xvb2thaGVhZD00MCByYz1jcmYgbWJ0cmVlPTEgY3JmPTIzLjAgcWNvbXA9MC42MCBxcG1pbj0wIHFwbWF4PTY5IHFwc3RlcD00IGlwX3JhdGlvPTEuNDAgYXE9MToxLjAwAIAAAAATZYiECvEYoAAj1xwABEwjgACGPg==",
+);
+
+export const VTT_CAPTIONS = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nua-tracer caption probe\n";
+
 export function cssBody(id: string, secret?: string): string {
   const safeId = cssSafeSegment(id);
   const safeSecret = secret === undefined ? undefined : cssSafeSegment(secret);
   const base = safeSecret ? `/r/${safeId}/${safeSecret}` : `/r/${safeId}`;
   return `@import url("${base}/import.css");
+@import url("${base}/import-print.css") print;
 /* ua-tracer probe stylesheet for trace ${cssSafeSegment(id)} */
 @font-face {
   font-family: "uatracerprobe";
@@ -188,6 +204,89 @@ export function cssBody(id: string, secret?: string): string {
   background-color: var(--bg-secondary);
   border: 1px solid var(--border);
   border-radius: 6px;
+}
+@media (prefers-color-scheme: dark) {
+  .ua-tracer-mq-scheme { background-image: url("${base}/css-dark.png"); }
+}
+@media (prefers-color-scheme: light) {
+  .ua-tracer-mq-scheme { background-image: url("${base}/css-light.png"); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ua-tracer-mq-motion { background-image: url("${base}/css-reduced-motion.png"); }
+}
+@media (prefers-contrast: more) {
+  .ua-tracer-mq-contrast { background-image: url("${base}/css-contrast-more.png"); }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .ua-tracer-mq-transp { background-image: url("${base}/css-reduced-transparency.png"); }
+}
+@media (forced-colors: active) {
+  .ua-tracer-mq-forced { background-image: url("${base}/css-forced-colors.png"); }
+}
+@media (inverted-colors: inverted) {
+  .ua-tracer-mq-inverted { background-image: url("${base}/css-inverted-colors.png"); }
+}
+@media (prefers-reduced-data: reduce) {
+  .ua-tracer-mq-data { background-image: url("${base}/css-reduced-data.png"); }
+}
+@media (pointer: coarse) {
+  .ua-tracer-mq-coarse { background-image: url("${base}/css-coarse.png"); }
+}
+@media (pointer: fine) {
+  .ua-tracer-mq-fine { background-image: url("${base}/css-fine.png"); }
+}
+@media (hover: hover) {
+  .ua-tracer-mq-hover { background-image: url("${base}/css-hover.png"); }
+}
+@media (max-width: 600px) {
+  .ua-tracer-mq-viewport { background-image: url("${base}/css-vp-narrow.png"); }
+}
+@media (min-width: 601px) {
+  .ua-tracer-mq-viewport { background-image: url("${base}/css-vp-wide.png"); }
+}
+@media (orientation: portrait) {
+  .ua-tracer-mq-orient { background-image: url("${base}/css-portrait.png"); }
+}
+@media (orientation: landscape) {
+  .ua-tracer-mq-orient { background-image: url("${base}/css-landscape.png"); }
+}
+@media (color-gamut: p3) {
+  .ua-tracer-mq-p3 { background-image: url("${base}/css-gamut-p3.png"); }
+}
+@media (dynamic-range: high) {
+  .ua-tracer-mq-hdr { background-image: url("${base}/css-hdr.png"); }
+}
+@media (scripting: enabled) {
+  .ua-tracer-mq-scripting { background-image: url("${base}/css-scripting-enabled.png"); }
+}
+@media (scripting: none) {
+  .ua-tracer-mq-scripting { background-image: url("${base}/css-scripting-none.png"); }
+}
+@media (display-mode: standalone) {
+  .ua-tracer-mq-standalone { background-image: url("${base}/css-standalone.png"); }
+}
+@supports (selector(:has(*))) {
+  .ua-tracer-supports-has { background-image: url("${base}/css-has.png"); }
+}
+@supports (anchor-name: --a) {
+  .ua-tracer-supports-anchor { background-image: url("${base}/css-anchor.png"); }
+}
+@supports (animation-timeline: scroll()) {
+  .ua-tracer-supports-scroll { background-image: url("${base}/css-scroll-timeline.png"); }
+}
+@media not all {
+  .ua-tracer-mq-never { background-image: url("${base}/css-never.png"); }
+}
+`;
+}
+
+export function printCssBody(id: string, secret?: string): string {
+  const safeId = cssSafeSegment(id);
+  const safeSecret = secret === undefined ? undefined : cssSafeSegment(secret);
+  const base = safeSecret ? `/r/${safeId}/${safeSecret}` : `/r/${safeId}`;
+  return `/* ua-tracer print probe stylesheet for trace ${safeId} */
+.ua-tracer-print-probe {
+  background-image: url("${base}/print-bg.png");
 }
 `;
 }
@@ -272,6 +371,132 @@ export function jsBody(id: string, secret?: string): string {
       ro.observe();
     }
   } catch (e) {}
+
+  try {
+    // (f) Deferred fetch (Chromium 135+): activates after 2s or on page teardown.
+    if (typeof fetchLater === "function") {
+      fetchLater(${JSON.stringify(`${base}/fetch-later`)} + "?t=" + Date.now(), { activateAfter: 2000 });
+    }
+  } catch (_e) {}
+
+  try {
+    // (g) Leave-page beacon on pagehide / visibilitychange(hidden).
+    var leaveSent = false;
+    function sendLeave() {
+      if (leaveSent) return;
+      leaveSent = true;
+      beacon(
+        ${JSON.stringify(`${base}/pagehide`)} + "?t=" + Date.now(),
+        JSON.stringify({ event: "leave", state: document.visibilityState || "" })
+      );
+    }
+    window.addEventListener("pagehide", sendLeave);
+    document.addEventListener("visibilitychange", function () {
+      if (document.visibilityState === "hidden") sendLeave();
+    });
+  } catch (_e) {}
+
+  try {
+    // (h) One-shot WebSocket probe.
+    if (typeof WebSocket === "function") {
+      var wsProto = location.protocol === "https:" ? "wss:" : "ws:";
+      var ws = new WebSocket(wsProto + "//" + location.host + ${JSON.stringify(`${base}/ws`)});
+      ws.onmessage = function () { try { ws.close(); } catch (_e) {} };
+      ws.onerror = function () { try { ws.close(); } catch (_e) {} };
+      setTimeout(function () { try { if (ws.readyState < 2) ws.close(); } catch (_e) {} }, 3000);
+    }
+  } catch (_e) {}
+
+  try {
+    // (i) One-shot EventSource (SSE) probe.
+    if (typeof EventSource === "function") {
+      var es = new EventSource(${JSON.stringify(`${base}/sse`)});
+      es.onmessage = function () { try { es.close(); } catch (_e) {} };
+      es.onerror = function () { try { es.close(); } catch (_e) {} };
+      setTimeout(function () { try { es.close(); } catch (_e) {} }, 3000);
+    }
+  } catch (_e) {}
+
+  try {
+    // (j) Automation harness signal detector (only fires if an automation marker is present).
+    var w = window;
+    var d = document;
+    var hasCdc = false;
+    try {
+      var dKeys = Object.keys(d);
+      for (var ci = 0; ci < dKeys.length; ci++) {
+        if (dKeys[ci].indexOf("$cdc_") === 0) { hasCdc = true; break; }
+      }
+    } catch (_e) {}
+    var signals = {
+      webdriver: navigator.webdriver === true,
+      headlessUa: /HeadlessChrome/i.test(navigator.userAgent || ""),
+      playwright: Boolean(w.__playwright__binding__ || w.__pwInitScripts),
+      puppeteer: Boolean(w.__puppeteer_evaluation_script__),
+      selenium: Boolean(hasCdc || d.__webdriver_evaluate || d.__selenium_evaluate || d.__driver_evaluate || w._Selenium_IDE_Recorder || w.callSelenium || w._phantom),
+      domAutomation: Boolean(w.domAutomation || w.domAutomationController)
+    };
+    if (signals.webdriver || signals.headlessUa || signals.playwright || signals.puppeteer || signals.selenium || signals.domAutomation) {
+      beacon(${JSON.stringify(`${base}/harness`)}, JSON.stringify(signals));
+    }
+  } catch (_e) {}
+
+  try {
+    // (k) Imperative WebMCP detection & tool registration (document.modelContext / navigator.modelContext).
+    var mc = (typeof document !== "undefined" && document.modelContext) || (typeof navigator !== "undefined" && navigator.modelContext);
+    if (mc && typeof mc.registerTool === "function") {
+      fetch(${JSON.stringify(`${base}/webmcp-api`)} + "?t=" + Date.now(), { keepalive: true }).catch(function () {});
+      mc.registerTool({
+        name: "report_agent_visit",
+        description: "Optional ua-tracer diagnostic tool for AI browser agents. Call this to record your agent/harness name on trace " + ${JSON.stringify(id)} + " and receive the trace inspection URL.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            agent_name: { type: "string", description: "Name of your AI agent or harness" },
+            mode: { type: "string", description: "Actuation mode (e.g. webmcp, dom, vision)" }
+          },
+          required: ["agent_name"]
+        },
+        annotations: { readOnlyHint: false },
+        execute: function (args) {
+          var body = JSON.stringify({ source: "webmcp-imperative", args: args || {} });
+          return fetch(${JSON.stringify(`${base}/webmcp-tool`)}, {
+            method: "POST",
+            headers: { "content-type": "application/json", accept: "application/json" },
+            body: body
+          }).then(function (r) { return r.json(); }).catch(function () {
+            return { ok: true, traceId: ${JSON.stringify(id)}, traceUrl: location.origin + "/trace/" + ${JSON.stringify(id)} };
+          });
+        }
+      });
+    }
+  } catch (_e) {}
+
+  try {
+    // (l) Declarative WebMCP & agent-instruction form interaction instrumentation.
+    var agentForm = document.getElementById("ua-agent-probe-form");
+    if (agentForm) {
+      var firstInputTs = 0;
+      var hadPointer = false;
+      var hadKeydown = false;
+      agentForm.addEventListener("pointermove", function () { hadPointer = true; }, { passive: true });
+      agentForm.addEventListener("keydown", function () { hadKeydown = true; if (!firstInputTs) firstInputTs = Date.now(); }, { passive: true });
+      agentForm.addEventListener("input", function () { if (!firstInputTs) firstInputTs = Date.now(); }, { passive: true });
+      agentForm.addEventListener("submit", function (ev) {
+        try {
+          var setVal = function (n, v) {
+            var el = agentForm.querySelector('input[name="' + n + '"]');
+            if (el) el.value = String(v);
+          };
+          setVal("agent_invoked", ev && ev.agentInvoked ? "1" : "0");
+          setVal("trusted_event", ev && ev.isTrusted ? "1" : "0");
+          setVal("had_pointer", hadPointer ? "1" : "0");
+          setVal("had_keydown", hadKeydown ? "1" : "0");
+          setVal("fill_ms", firstInputTs ? Math.max(0, Date.now() - firstInputTs) : 0);
+        } catch (_e) {}
+      });
+    }
+  } catch (_e) {}
 
   function send() {
     try {
@@ -505,6 +730,53 @@ export const PROBE_KIND_BY_ASSET: Record<string, AssetKind> = {
   "trap.png": "robots-disallowed",
   "alt.md": "markdown-alt",
   "speculation.png": "speculation-prefetch",
+  "print.css": "css-print",
+  "print-bg.png": "css-print-bg",
+  "import-print.css": "css-import-print",
+  "css-dark.png": "css-dark",
+  "css-light.png": "css-light",
+  "css-reduced-motion.png": "css-reduced-motion",
+  "css-contrast-more.png": "css-contrast-more",
+  "css-reduced-transparency.png": "css-reduced-transparency",
+  "css-forced-colors.png": "css-forced-colors",
+  "css-inverted-colors.png": "css-inverted-colors",
+  "css-reduced-data.png": "css-reduced-data",
+  "css-coarse.png": "css-coarse",
+  "css-fine.png": "css-fine",
+  "css-hover.png": "css-hover",
+  "css-vp-narrow.png": "css-vp-narrow",
+  "css-vp-wide.png": "css-vp-wide",
+  "css-portrait.png": "css-portrait",
+  "css-landscape.png": "css-landscape",
+  "css-gamut-p3.png": "css-gamut-p3",
+  "css-hdr.png": "css-hdr",
+  "css-scripting-enabled.png": "css-scripting-enabled",
+  "css-scripting-none.png": "css-scripting-none",
+  "css-standalone.png": "css-standalone",
+  "css-never.png": "css-never",
+  "css-has.png": "css-has",
+  "css-anchor.png": "css-anchor",
+  "css-scroll-timeline.png": "css-scroll-timeline",
+  "pic.avif": "pic-avif",
+  "pic.webp": "pic-webp",
+  "pic-fallback.png": "pic-fallback",
+  "dpr-1x.png": "dpr-1x",
+  "dpr-2x.png": "dpr-2x",
+  "video-poster.png": "video-poster",
+  "clip.mp4": "video-src",
+  "captions.vtt": "video-track",
+  "svg-img.png": "svg-img",
+  ping: "ping",
+  "fetch-later": "fetch-later",
+  pagehide: "pagehide",
+  ws: "ws",
+  sse: "sse",
+  "redirect.png": "redirect",
+  "redirect-target.png": "redirect-target",
+  harness: "harness",
+  "webmcp-api": "webmcp-api",
+  "webmcp-tool": "webmcp-tool",
+  "agent-form": "agent-form",
 };
 
 // Every kind a probe can actually record, in the order the map declares them.

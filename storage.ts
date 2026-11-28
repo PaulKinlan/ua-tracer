@@ -337,6 +337,115 @@ export interface SecurityProbeHourlyPoint {
   byCategory: Record<string, number>;
 }
 
+export interface MediaEnvironmentFamilyRow {
+  slug: string;
+  label: string;
+  traces: number;
+  dark: number;
+  light: number;
+  narrow: number;
+  wide: number;
+  portrait: number;
+  landscape: number;
+  touch: number;
+  fine: number;
+  hover: number;
+  reducedMotion: number;
+  gamutP3: number;
+  hdr: number;
+  scriptingOn: number;
+  scriptingOff: number;
+  avif: number;
+  webp: number;
+  fallbackImg: number;
+  dpr1x: number;
+  dpr2x: number;
+  printCss: number;
+  printBg: number;
+  cssHas: number;
+  cssAnchor: number;
+  cssScrollTimeline: number;
+  mqTrap: number;
+  videoPoster: number;
+  videoSrc: number;
+  ws: number;
+  sse: number;
+  fetchLater: number;
+  pagehide: number;
+  ping: number;
+  harness: number;
+  webmcpApi: number;
+  webmcpTool: number;
+  agentForm: number;
+}
+
+export interface ClientHintSummary {
+  sampledTraces: number;
+  tracesWithAnyHint: number;
+  headerCounts: Array<{ header: string; count: number }>;
+  topPlatforms: Array<{ value: string; count: number }>;
+  topArchs: Array<{ value: string; count: number }>;
+  topFormFactors: Array<{ value: string; count: number }>;
+  topColorSchemes: Array<{ value: string; count: number }>;
+  topDprs: Array<{ value: string; count: number }>;
+  topMemories: Array<{ value: string; count: number }>;
+  topEcts: Array<{ value: string; count: number }>;
+}
+
+export interface MediaEnvironmentBreakdown {
+  totalTraces: number;
+  cssTraces: number;
+  colorScheme: { dark: number; light: number };
+  preferences: {
+    reducedMotion: number;
+    contrastMore: number;
+    reducedTransparency: number;
+    forcedColors: number;
+    invertedColors: number;
+    reducedData: number;
+  };
+  viewport: { narrow: number; wide: number; portrait: number; landscape: number };
+  pointer: { coarse: number; fine: number; hover: number };
+  display: {
+    gamutP3: number;
+    hdr: number;
+    scriptingEnabled: number;
+    scriptingNone: number;
+    standalone: number;
+  };
+  cssEngine: {
+    printCss: number;
+    importPrint: number;
+    printBg: number;
+    cssHas: number;
+    cssAnchor: number;
+    cssScrollTimeline: number;
+    mqTrap: number;
+  };
+  imageFormats: { avif: number; webp: number; fallback: number };
+  dpr: { dpr1x: number; dpr2x: number };
+  mediaAndProto: {
+    videoPoster: number;
+    videoSrc: number;
+    videoTrack: number;
+    svgImg: number;
+    redirectFollow: number;
+    ws: number;
+    sse: number;
+    fetchLater: number;
+    pagehide: number;
+    ping: number;
+  };
+  agentActuation: {
+    harness: number;
+    webmcpApi: number;
+    webmcpTool: number;
+    agentForm: number;
+  };
+  clientHints: ClientHintSummary;
+  byFamily: MediaEnvironmentFamilyRow[];
+}
+
 export type AssetKind =
   | "homepage"
   | "css"
@@ -372,7 +481,54 @@ export type AssetKind =
   | "shadow-img"
   | "robots-disallowed"
   | "markdown-alt"
-  | "speculation-prefetch";
+  | "speculation-prefetch"
+  | "css-print"
+  | "css-print-bg"
+  | "css-import-print"
+  | "css-dark"
+  | "css-light"
+  | "css-reduced-motion"
+  | "css-contrast-more"
+  | "css-reduced-transparency"
+  | "css-forced-colors"
+  | "css-inverted-colors"
+  | "css-reduced-data"
+  | "css-coarse"
+  | "css-fine"
+  | "css-hover"
+  | "css-vp-narrow"
+  | "css-vp-wide"
+  | "css-portrait"
+  | "css-landscape"
+  | "css-gamut-p3"
+  | "css-hdr"
+  | "css-scripting-enabled"
+  | "css-scripting-none"
+  | "css-standalone"
+  | "css-never"
+  | "css-has"
+  | "css-anchor"
+  | "css-scroll-timeline"
+  | "pic-avif"
+  | "pic-webp"
+  | "pic-fallback"
+  | "dpr-1x"
+  | "dpr-2x"
+  | "video-poster"
+  | "video-src"
+  | "video-track"
+  | "svg-img"
+  | "ping"
+  | "fetch-later"
+  | "pagehide"
+  | "ws"
+  | "sse"
+  | "redirect"
+  | "redirect-target"
+  | "harness"
+  | "webmcp-api"
+  | "webmcp-tool"
+  | "agent-form";
 
 export interface HitRecord {
   id: string; // trace id

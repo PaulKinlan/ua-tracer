@@ -1214,4 +1214,79 @@ describe("http", () => {
       },
     ]);
   });
+
+  test("edgeCached routes survive Cloudflare Workers immutable-header cache hits without throwing", async () => {
+    const origCaches = (globalThis as Record<string, unknown>).caches;
+    const store = new Map<
+      string,
+      { status: number; statusText: string; headers: Headers; body: Uint8Array }
+    >();
+    let cacheHits = 0;
+    try {
+      (globalThis as Record<string, unknown>).caches = {
+        default: {
+          async match(key: Request) {
+            const entry = store.get(key.url);
+            if (!entry) return undefined;
+            cacheHits++;
+            const immutableHeaders = new Headers(entry.headers);
+            const fail = () => {
+              throw new TypeError("Can't modify immutable headers");
+            };
+            Object.defineProperties(immutableHeaders, {
+              set: { value: fail },
+              append: { value: fail },
+              delete: { value: fail },
+            });
+            const res = new Response(entry.body.slice(), {
+              status: entry.status,
+              statusText: entry.statusText,
+            });
+            Object.defineProperty(res, "headers", { value: immutableHeaders });
+            return res;
+          },
+          async put(key: Request, value: Response) {
+            const buf = new Uint8Array(await value.arrayBuffer());
+            store.set(key.url, {
+              status: value.status,
+              statusText: value.statusText,
+              headers: new Headers(value.headers),
+              body: buf,
+            });
+          },
+        },
+      };
+
+      const aboutMiss = await handler(req("/about"), testEnv());
+      expect(aboutMiss.status).toBe(200);
+      expect(aboutMiss.headers.get("cache-control")).toContain("public, max-age=3600");
+      expect(aboutMiss.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(await aboutMiss.text()).toContain("Paul Kinlan");
+
+      const aboutHit = await handler(req("/about"), testEnv());
+      expect(aboutHit.status).toBe(200);
+      expect(aboutHit.headers.get("cache-control")).toContain("public, max-age=3600");
+      expect(aboutHit.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(aboutHit.headers.get("content-security-policy")).toContain("default-src 'self'");
+      expect(await aboutHit.text()).toContain("Paul Kinlan");
+
+      const reportsMiss = await handler(req("/reports"), testEnv());
+      expect(reportsMiss.status).toBe(200);
+      expect(await reportsMiss.text()).toContain("Crawler capability matrix");
+
+      const reportsHit = await handler(req("/reports"), testEnv());
+      expect(reportsHit.status).toBe(200);
+      expect(reportsHit.headers.get("cache-control")).toContain("public, max-age=60");
+      expect(reportsHit.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(await reportsHit.text()).toContain("Crawler capability matrix");
+
+      expect(cacheHits).toBe(2);
+    } finally {
+      if (origCaches === undefined) {
+        delete (globalThis as Record<string, unknown>).caches;
+      } else {
+        (globalThis as Record<string, unknown>).caches = origCaches;
+      }
+    }
+  });
 });

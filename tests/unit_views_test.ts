@@ -1088,4 +1088,100 @@ describe("unit_views", () => {
     const svgMatch = cappedHtml.match(/<svg[^>]*height="(\d+)"/);
     expect(Number(svgMatch?.[1] ?? 0)).toBe(10 + 150 * 20 + 14);
   });
+
+  test("traceDetailHtml escapes tag-like badge/table labels and prevents waterfall truncation", () => {
+    const trace: TraceRecord = {
+      id: "esc-test",
+      ts: 1_000_000,
+      ip: "192.0.2.11",
+      ua: "Mozilla/5.0 Chrome/157.0.0.0",
+      method: "GET",
+      headers: {},
+    };
+    const hits: HitRecord[] = [
+      {
+        id: "esc-test",
+        kind: "pic-avif",
+        ts: 1_000_050,
+        ip: "192.0.2.11",
+        ua: "UA",
+        method: "GET",
+        headers: {},
+      },
+      {
+        id: "esc-test",
+        kind: "video-poster",
+        ts: 1_000_100,
+        ip: "192.0.2.11",
+        ua: "UA",
+        method: "GET",
+        headers: {},
+      },
+      {
+        id: "esc-test",
+        kind: "video-src",
+        ts: 1_000_120,
+        ip: "192.0.2.11",
+        ua: "UA",
+        method: "GET",
+        headers: {},
+      },
+      {
+        id: "esc-test",
+        kind: "video-track",
+        ts: 1_000_140,
+        ip: "192.0.2.11",
+        ua: "UA",
+        method: "GET",
+        headers: {},
+      },
+      {
+        id: "esc-test",
+        kind: "svg-img",
+        ts: 1_000_160,
+        ip: "192.0.2.11",
+        ua: "UA",
+        method: "GET",
+        headers: {},
+      },
+      {
+        id: "esc-test",
+        kind: "ping",
+        ts: 1_006_335,
+        ip: "192.0.2.11",
+        ua: "UA",
+        method: "POST",
+        headers: {},
+      },
+      {
+        id: "esc-test",
+        kind: "css-vp-narrow",
+        ts: 1_000_180,
+        ip: "192.0.2.11",
+        ua: "UA",
+        method: "GET",
+        headers: {},
+      },
+    ];
+    const html = traceDetailHtml(trace, hits);
+    expect(html).toContain("&lt;picture&gt; AVIF");
+    expect(html).toContain("&lt;video&gt; poster");
+    expect(html).toContain("&lt;svg&gt; &lt;image&gt;");
+    expect(html).toContain("sent &lt;a ping&gt; POST beacon");
+    expect(html).toContain("&lt;video&gt; poster image");
+    expect(html).toContain("&lt;a ping&gt; navigation beacon");
+    expect(html).toContain("Viewport &le;600px");
+
+    expect(html).not.toContain("<picture>");
+    expect(html).not.toContain("<video>");
+    expect(html).not.toContain("<svg> ");
+    expect(html).not.toContain("<image>");
+    expect(html).not.toContain("<a ping>");
+    expect(html).not.toContain("beac</text>");
+
+    expect(html).toContain('class="mono ts-cell"');
+    expect(html).toContain(
+      ".delta { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }",
+    );
+  });
 });

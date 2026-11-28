@@ -272,7 +272,13 @@ async function edgeCached(
   if (cache) {
     try {
       const hit = await cache.match(cacheKey);
-      if (hit) return hit;
+      if (hit) {
+        return new Response(hit.body, {
+          status: hit.status,
+          statusText: hit.statusText,
+          headers: new Headers(hit.headers),
+        });
+      }
     } catch {
       // Cache read is best-effort.
     }
@@ -1808,13 +1814,16 @@ export async function handler(req: Request, env: Env, ctx?: HandlerContext): Pro
     console.error("routeHandler threw:", err);
     res = new Response("Internal Server Error", { status: 500 });
   }
-  if (res.status !== 101) {
-    securityHeaders(res.headers);
+  if (res.status === 101) {
+    return res;
   }
+  const headers = new Headers(res.headers);
+  securityHeaders(headers);
   if (req.method === "HEAD") {
-    return new Response(null, { status: res.status, headers: res.headers });
+    await res.body?.cancel();
+    return new Response(null, { status: res.status, statusText: res.statusText, headers });
   }
-  return res;
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 }
 
 export default {

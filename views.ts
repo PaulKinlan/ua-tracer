@@ -268,8 +268,9 @@ tr:hover td { background: var(--bg-secondary); }
   .badge.unverifiable { background: #2a2723; color: #aaa; border-color: #3a362f; }
   .badge.sec { background: #3a2b10; color: #f0d090; border-color: #6b4e1b; }
 }
-.kinds { display: flex; gap: 0.4em; flex-wrap: wrap; }
-.delta { color: var(--muted); font-variant-numeric: tabular-nums; }
+.kinds { display: flex; gap: 0.4em; flex-wrap: wrap; align-items: center; }
+.delta { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ts-cell { white-space: nowrap; }
 .waterfall { font-family: SFMono-Regular, Consolas, Menlo, monospace; font-size: 0.8em; }
 .bar { display: inline-block; height: 0.85em; background: #1a56b0; border-radius: 2px; vertical-align: middle; min-width: 2px; }
 @media (prefers-color-scheme: dark) { .bar { background: #8ab4f8; } }
@@ -616,7 +617,9 @@ export const KIND_ORDER: readonly BadgeKind[] = Object.keys(SHORT_KIND) as Badge
 function kindBadges(kinds: AssetKind[]): string {
   const present = KIND_ORDER.filter((k) => kinds.includes(k));
   if (!present.length) return '<span class="muted">—</span>';
-  return present.map((k) => `<span class="badge kind">${SHORT_KIND[k] ?? k}</span>`).join("");
+  return present
+    .map((k) => `<span class="badge kind">${escapeHtml(SHORT_KIND[k] ?? k)}</span>`)
+    .join("");
 }
 
 function verifiedBadge(v?: BotVerification | null): string {
@@ -1362,7 +1365,7 @@ const KIND_LABEL: Record<AssetKind, string> = {
   "svg-img": "<svg> embedded <image>",
   ping: "<a ping> navigation beacon",
   "fetch-later": "fetchLater() deferred beacon",
-  pagehide: "pagehide / visibilitychange beacon",
+  pagehide: "pagehide / leave beacon",
   ws: "WebSocket upgrade probe",
   sse: "EventSource (SSE) probe",
   redirect: "302 image redirect",
@@ -1401,9 +1404,9 @@ function serverWaterfallSvg(hits: HitRecord[], t0: number): string {
   if (hits.length === 0) return "";
   const shown = hits.slice(0, MAX_WATERFALL_ROWS);
   const rowH = 20;
-  const labelW = 175;
+  const labelW = 215;
   const barAreaW = 410;
-  const width = 700;
+  const width = 740;
   const padTop = 10;
   const height = padTop + shown.length * rowH + 14;
   const deltas = shown.map((h) => Math.max(0, h.ts - t0));
@@ -1424,9 +1427,11 @@ function serverWaterfallSvg(hits: HitRecord[], t0: number): string {
       const fill = WATERFALL_GREEN_KINDS.has(h.kind) ? "#2f855a" : "#1a56b0";
       const opacity = isLate ? "0.45" : "0.85";
       const deltaLabel = isLate ? `${fmtTraceDelta(delta)} »` : fmtTraceDelta(delta);
-      const label = escapeHtml((KIND_LABEL[h.kind] ?? h.kind).slice(0, 24));
+      const rawLabel = KIND_LABEL[h.kind] ?? h.kind;
+      const label = escapeHtml(rawLabel.length > 30 ? `${rawLabel.slice(0, 29)}…` : rawLabel);
+      const fullLabel = escapeHtml(rawLabel);
       return `<g>
-  <title>${label}: +${delta}ms</title>
+  <title>${fullLabel}: +${delta}ms</title>
   <text x="4" y="${y + 13}" font-size="11" font-family="monospace" fill="currentColor">${label}</text>
   <rect x="${labelW}" y="${y + 3}" width="${barW}" height="12" rx="2" fill="${fill}" opacity="${opacity}"/>
   <text x="${labelW + barW + 6}" y="${y + 13}" font-size="10" font-family="monospace" fill="currentColor">${deltaLabel}</text>
@@ -1548,7 +1553,7 @@ export function traceDetailHtml(
   });
 
   function chk(b: boolean, label: string): string {
-    return `<span class="badge ${b ? "yes" : "no"}">${b ? "✓" : "✗"} ${label}</span>`;
+    return `<span class="badge ${b ? "yes" : "no"}">${b ? "✓" : "✗"} ${escapeHtml(label)}</span>`;
   }
 
   const cf = trace.cf;
@@ -1604,8 +1609,8 @@ export function traceDetailHtml(
       : "",
     kinds.has("css-dark") ? '<span class="badge meta pill">Dark Mode</span>' : "",
     kinds.has("css-light") ? '<span class="badge meta pill">Light Mode</span>' : "",
-    kinds.has("css-vp-narrow") ? '<span class="badge meta pill">Viewport <=600px</span>' : "",
-    kinds.has("css-vp-wide") ? '<span class="badge meta pill">Viewport >600px</span>' : "",
+    kinds.has("css-vp-narrow") ? '<span class="badge meta pill">Viewport &le;600px</span>' : "",
+    kinds.has("css-vp-wide") ? '<span class="badge meta pill">Viewport &gt;600px</span>' : "",
     kinds.has("css-portrait") ? '<span class="badge meta pill">Portrait</span>' : "",
     kinds.has("css-landscape") ? '<span class="badge meta pill">Landscape</span>' : "",
     kinds.has("css-gamut-p3") ? '<span class="badge meta pill">P3 Gamut</span>' : "",
@@ -1804,9 +1809,9 @@ export function traceDetailHtml(
           ? ' <span class="badge meta" title="Sent ua-tracer-trace cookie">cookie</span>'
           : "";
       return `<tr>
-  <td class="mono">${fmtTs(h.ts)}</td>
+  <td class="mono ts-cell">${fmtTs(h.ts)}</td>
   <td class="delta mono" title="${delta >= 0 ? `+${delta} ms` : `${delta} ms`}">${fmtTraceDelta(delta, true)}</td>
-  <td><span class="badge kind">${KIND_LABEL[h.kind]}</span>${cookiePill}</td>
+  <td><span class="badge kind">${escapeHtml(KIND_LABEL[h.kind] ?? h.kind)}</span>${cookiePill}</td>
   <td class="mono">${escapeHtml(h.method)}</td>
   <td><span class="ua" title="${escapeHtml(h.ua)}">${escapeHtml(h.ua || "—")}</span></td>
 </tr>

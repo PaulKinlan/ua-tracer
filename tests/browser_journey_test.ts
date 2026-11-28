@@ -1,28 +1,34 @@
-// Real-browser acceptance journey (FULL gate only — it launches Chrome, so it is
-// deliberately not part of the fast suites).
-//
-// Everything above this test is contract-level: it proves the server does the
-// right thing when *asked*. This test proves the mechanism works when a real
-// engine drives it: a headless Chrome loads the minted homepage, parses the
-// stylesheet, follows the CSS-linked probes, descends into the iframe, executes
-// the classic script and the ES module, and posts its resource timing — and the
-// server records each of those as a distinct hit on the same trace.
-//
-// Hermeticity: the server runs in this process against the in-memory KV, on
-// 127.0.0.1, and Chrome gets a throwaway profile. No production KV, no public
-// network, one browser, closed in a `finally`.
+// Real-browser acceptance journey (FULL gate only — launches headless Chrome,
+// so it is deliberately excluded from the fast suites).
 
-import { clearKv, testKv } from "./testenv.ts";
-import {
-  handler,
-  type HitRecord,
-  recentIndexKey,
-  type TraceRecord,
-  type TraceStats,
-} from "../server.ts";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import http from "node:http";
+import { join } from "node:path";
+import { clearDb, connInfo, testDb, testEnv } from "./testenv.ts";
+import { describe, expect, test } from "vitest";
+import { handler } from "../server.ts";
+import { getTraceStats, listHits, type TraceRecord } from "../storage.ts";
 
-const CHROME = Deno.env.get("CHROME_BIN") ?? "google-chrome";
 const UA = "ua-tracer-browser-journey/1.0";
+
+function resolveChromeBinary(): string {
+  if (process.env.CHROME_BIN) return process.env.CHROME_BIN;
+  for (const name of ["google-chrome", "chromium", "chromium-browser"]) {
+    try {
+      const p = execFileSync("which", [name], { encoding: "utf8" }).trim();
+      if (p) return p;
+    } catch {
+      // not on PATH
+    }
+  }
+  const macPath = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+  if (existsSync(macPath)) return macPath;
+  throw new Error(
+    "No headless Chrome binary found; set CHROME_BIN or install Google Chrome / Chromium",
+  );
+}
 
 interface CdpMessage {
   id?: number;
@@ -33,7 +39,6 @@ interface CdpMessage {
   sessionId?: string;
 }
 
-/** Minimal CDP client over the browser WebSocket (flattened sessions). */
 class Cdp {
   #ws: WebSocket;
   #nextId = 1;
@@ -45,7 +50,7 @@ class Cdp {
 
   private constructor(ws: WebSocket) {
     this.#ws = ws;
-    ws.onmessage = (ev) => this.#dispatch(JSON.parse(ev.data as string) as CdpMessage);
+    ws.onmessage = (ev) => this.#dispatch(JSON.parse(String(ev.data)) as CdpMessage);
   }
 
   static connect(url: string): Promise<Cdp> {
@@ -66,7 +71,6 @@ class Cdp {
       return;
     }
     const key = msg.method ?? "";
-    // Waiters are persistent; `once` removes its own after its first call.
     for (const fn of [...(this.#waiters.get(key) ?? [])]) fn(msg.params ?? {});
   }
 
@@ -85,7 +89,6 @@ class Cdp {
     return p;
   }
 
-  /** Resolve on the next occurrence of a CDP event. */
   once(method: string, timeoutMs = 20_000): Promise<Record<string, unknown>> {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(
@@ -104,7 +107,6 @@ class Cdp {
     });
   }
 
-  /** Subscribe to every future occurrence of a CDP event. */
   listen(method: string, fn: (params: Record<string, unknown>) => void) {
     const list = this.#waiters.get(method) ?? [];
     list.push(fn);
@@ -117,10 +119,12 @@ class Cdp {
 }
 
 async function launchChrome(
+  chromeBin: string,
   profileDir: string,
-): Promise<{ child: Deno.ChildProcess; wsUrl: string }> {
-  const child = new Deno.Command(CHROME, {
-    args: [
+): Promise<{ child: ChildProcess; wsUrl: string }> {
+  const child = spawn(
+    chromeBin,
+    [
       "--headless=new",
       "--no-sandbox",
       "--disable-gpu",
@@ -132,72 +136,144 @@ async function launchChrome(
       `--user-agent=${UA}`,
       "about:blank",
     ],
-    stdout: "null",
-    stderr: "piped",
-  }).spawn();
+    { stdio: ["ignore", "ignore", "pipe"] },
+  );
 
-  // Chrome prints "DevTools listening on ws://127.0.0.1:PORT/devtools/browser/…".
-  const reader = child.stderr.getReader();
-  const decoder = new TextDecoder();
-  let buffered = "";
-  const deadline = Date.now() + 30_000;
-  try {
-    while (Date.now() < deadline) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffered += decoder.decode(value, { stream: true });
+  return await new Promise((resolve, reject) => {
+    let buffered = "";
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      reject(
+        new Error(`chrome never reported a DevTools endpoint. stderr:\n${buffered.slice(-2000)}`),
+      );
+    }, 30_000);
+
+    child.stderr.on("data", (chunk: Buffer) => {
+      buffered += chunk.toString("utf8");
       const m = buffered.match(/DevTools listening on (ws:\/\/\S+)/);
-      if (m) return { child, wsUrl: m[1] };
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  try {
-    child.kill("SIGKILL");
-  } catch { /* already gone */ }
-  throw new Error(`chrome never reported a DevTools endpoint. stderr:\n${buffered.slice(-2000)}`);
+      if (m) {
+        clearTimeout(timer);
+        resolve({ child, wsUrl: m[1] });
+      }
+    });
+
+    child.once("exit", (code) => {
+      clearTimeout(timer);
+      reject(new Error(`chrome exited early (${code}). stderr:\n${buffered.slice(-2000)}`));
+    });
+  });
 }
 
-Deno.test({
-  name: "browser journey: a real engine fetch, parse, follow and execute is fully traced",
-  // One browser, one bounded run; never parallel with itself.
-  sanitizeOps: false,
-  sanitizeResources: false,
-  fn: async () => {
-    await clearKv();
-    const kv = await testKv();
+function startWorkerBridgeServer(): Promise<{
+  origin: string;
+  served: Array<{ url: string; status: number }>;
+  close: () => Promise<void>;
+}> {
+  const env = testEnv();
+  const served: Array<{ url: string; status: number }> = [];
+  const server = http.createServer(async (nodeReq, nodeRes) => {
+    try {
+      const host = nodeReq.headers.host ?? "127.0.0.1";
+      const url = `http://${host}${nodeReq.url ?? "/"}`;
+      const headers = new Headers();
+      for (const [k, v] of Object.entries(nodeReq.headers)) {
+        if (v === undefined) continue;
+        if (Array.isArray(v)) {
+          for (const item of v) headers.append(k, item);
+        } else {
+          headers.set(k, v);
+        }
+      }
+      const method = (nodeReq.method ?? "GET").toUpperCase();
+      let body: Uint8Array<ArrayBuffer> | undefined;
+      if (method !== "GET" && method !== "HEAD") {
+        const chunks: Buffer[] = [];
+        for await (const chunk of nodeReq) chunks.push(chunk as Buffer);
+        const buf = Buffer.concat(chunks);
+        body = new Uint8Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength));
+      }
 
-    const server = Deno.serve({ hostname: "127.0.0.1", port: 0, onListen: () => {} }, handler);
-    const origin = `http://127.0.0.1:${(server.addr as Deno.NetAddr).port}`;
-    const artifactDir = `artifacts/browser-journey`;
-    await Deno.mkdir(artifactDir, { recursive: true });
-    // Chrome's profile lives under the (gitignored) artifacts dir in the tree,
-    // not /tmp: an orphaned profile then cannot fill a tmpfs, and it is cleaned
-    // up next to the evidence it produced.
-    const profileDir = await Deno.makeTempDir({ dir: artifactDir, prefix: "chrome-profile-" });
+      const webReq = new Request(url, {
+        method,
+        headers,
+        body: body && body.byteLength > 0 ? body : undefined,
+      });
+      const res = await handler(webReq, env, connInfo("127.0.0.1"));
+      served.push({ url, status: res.status });
+
+      nodeRes.statusCode = res.status;
+      const setCookies = res.headers.getSetCookie?.() ?? [];
+      res.headers.forEach((value, key) => {
+        if (key.toLowerCase() !== "set-cookie") {
+          nodeRes.setHeader(key, value);
+        }
+      });
+      if (setCookies.length > 0) {
+        nodeRes.setHeader("set-cookie", setCookies);
+      }
+      const ab = await res.arrayBuffer();
+      nodeRes.end(Buffer.from(ab));
+    } catch (err) {
+      nodeRes.statusCode = 500;
+      nodeRes.end(`bridge error: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  });
+
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      if (!addr || typeof addr === "string") {
+        reject(new Error("failed to bind loopback bridge"));
+        return;
+      }
+      resolve({
+        origin: `http://127.0.0.1:${addr.port}`,
+        served,
+        close: () =>
+          new Promise<void>((resClose) => {
+            server.close(() => resClose());
+          }),
+      });
+    });
+  });
+}
+
+describe("browser_journey", () => {
+  test("a real Chromium engine fetch, parse, follow, Wasm, Worker & cookie loop is fully traced", async () => {
+    await clearDb();
+    const db = testDb();
+    const bridge = await startWorkerBridgeServer();
+    const artifactDir = "artifacts/browser-journey";
+    await mkdir(artifactDir, { recursive: true });
+    const profileDir = await mkdtemp(join(artifactDir, "chrome-profile-"));
 
     let cdp: Cdp | null = null;
-    let child: Deno.ChildProcess | null = null;
+    let child: ChildProcess | null = null;
     try {
-      const launched = await launchChrome(profileDir);
+      const chromeBin = resolveChromeBinary();
+      const launched = await launchChrome(chromeBin, profileDir);
       child = launched.child;
       cdp = await Cdp.connect(launched.wsUrl);
 
-      const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank" }) as {
+      const { targetId } = (await cdp.send("Target.createTarget", { url: "about:blank" })) as {
         targetId: string;
       };
-      const { sessionId } = await cdp.send("Target.attachToTarget", {
+      const { sessionId } = (await cdp.send("Target.attachToTarget", {
         targetId,
         flatten: true,
-      }) as { sessionId: string };
+      })) as { sessionId: string };
       await cdp.send("Page.enable", {}, sessionId);
       await cdp.send("Runtime.enable", {}, sessionId);
       await cdp.send("Network.enable", {}, sessionId);
 
-      // Every sub-resource response the engine actually received, so the journey
-      // can assert the probes were SERVED with 200 and not merely logged. Without
-      // this the suite would still pass if handleAsset 404'd every asset, because
-      // logHit records the hit before the response is chosen.
+      const exceptions: string[] = [];
+      cdp.listen("Runtime.exceptionThrown", (params) => {
+        const desc =
+          (params.exceptionDetails as { text?: string } | undefined)?.text ?? "exception";
+        exceptions.push(desc);
+      });
+
       const responses: { url: string; status: number }[] = [];
       cdp.listen("Network.responseReceived", (params) => {
         const r = params.response as { url?: string; status?: number } | undefined;
@@ -205,56 +281,46 @@ Deno.test({
       });
 
       const loaded = cdp.once("Page.loadEventFired");
-      await cdp.send("Page.navigate", { url: `${origin}/` }, sessionId);
+      await cdp.send("Page.navigate", { url: `${bridge.origin}/` }, sessionId);
       await loaded;
 
-      // main.js posts its timing waterfall 600ms after load; give the whole
-      // sub-resource set a bounded moment to settle before asserting.
+      // main.js posts performance timing 600ms after load; allow async Wasm/Worker/beacon fetches to finish.
       await new Promise((r) => setTimeout(r, 2500));
 
-      const shot = await cdp.send("Page.captureScreenshot", { format: "png" }, sessionId) as {
+      const shot = (await cdp.send("Page.captureScreenshot", { format: "png" }, sessionId)) as {
         data: string;
       };
-      await Deno.writeFile(
-        `${artifactDir}/screenshot.png`,
-        Uint8Array.from(atob(shot.data), (c) => c.charCodeAt(0)),
-      );
-      const title = await cdp.send(
+      await writeFile(join(artifactDir, "screenshot.png"), Buffer.from(shot.data, "base64"));
+
+      const title = (await cdp.send(
         "Runtime.evaluate",
         { expression: "document.title", returnByValue: true },
         sessionId,
-      ) as { result: { value: string } };
-      if (!title.result.value) throw new Error("page has no title");
+      )) as { result: { value: string } };
+      expect(title.result.value).toBeTruthy();
 
-      // The CSS-linked probe panel really rendered: css-bg.png and css-font.woff2
-      // are only fetched because it lays out as a sized box using that @font-face.
-      const panel = await cdp.send(
+      const panel = (await cdp.send(
         "Runtime.evaluate",
         { expression: "!!document.querySelector('.ua-tracer-probe')", returnByValue: true },
         sessionId,
-      ) as { result: { value: boolean } };
-      if (!panel.result.value) throw new Error("the CSS probe panel did not render");
+      )) as { result: { value: boolean } };
+      expect(panel.result.value).toBe(true);
 
-      // --- the actual acceptance assertions, read back from the server's KV ---
-      const traces: TraceRecord[] = [];
-      for await (const entry of kv.list<TraceRecord>({ prefix: ["trace"] })) {
-        traces.push(entry.value);
-      }
-      if (traces.length !== 1) throw new Error(`expected exactly one trace, got ${traces.length}`);
-      const trace = traces[0];
-      if (trace.ua !== UA) throw new Error(`trace UA ${trace.ua}`);
-      if (!trace.secret) throw new Error("trace has no secret");
+      const traceRows = await db
+        .prepare("SELECT id, ua, secret FROM traces")
+        .all<Pick<TraceRecord, "id" | "ua" | "secret">>();
+      expect(traceRows.results.length).toBe(1);
+      const trace = traceRows.results[0];
+      expect(trace.ua).toBe(UA);
+      expect(trace.secret).toBeTruthy();
 
-      const hits: HitRecord[] = [];
-      for await (const entry of kv.list<HitRecord>({ prefix: ["hit", trace.id] })) {
-        hits.push(entry.value);
-      }
+      const hits = await listHits(db, trace.id);
       const kinds = new Set(hits.map((h) => h.kind));
-      // The probe kinds a real rendering engine must produce. Deliberately
-      // excluded: `og-image` / `twitter-image` (only a social unfurler fetches
-      // those) and `manifest-icon` (Chrome fetches the manifest but not its icon
-      // until an install/icon-usage event) — a rendering engine is not expected
-      // to prove them, so asserting them here would be testing the wrong claim.
+
+      // Deliberately excluded from required on initial unscrolled load:
+      //  - og-image / twitter-image (fetched by social unfurlers)
+      //  - manifest-icon (fetched on install)
+      //  - lazy-img (positioned below the fold at 2400px so eager loaders don't fetch it)
       const required = [
         "homepage",
         "css",
@@ -267,6 +333,10 @@ Deno.test({
         "js-ran",
         "module",
         "module-ran",
+        "fetch-ran",
+        "wasm-ran",
+        "worker",
+        "worker-ran",
         "iframe",
         "iframe-img",
         "favicon",
@@ -276,79 +346,77 @@ Deno.test({
         "csp-report",
         "report",
         "timing",
-      ];
-      const missing = required.filter((k) => !kinds.has(k as HitRecord["kind"]));
-      if (missing.length) {
-        throw new Error(
-          `browser did not produce: ${missing.join(", ")} (got ${[...kinds].join(", ")})`,
-        );
-      }
+      ] as const;
 
-      const stats = (await kv.get<TraceStats>(recentIndexKey(trace.ts, trace.id))).value;
-      if (!stats) throw new Error("no stats snapshot for the browser trace");
-      if (!stats.jsRan) throw new Error("stats.jsRan is false although JS executed");
-      if (stats.assetCount !== hits.length - 1) {
-        throw new Error(`stats.assetCount ${stats.assetCount} != hits ${hits.length - 1}`);
-      }
+      const missing = required.filter((k) => !kinds.has(k));
+      expect(missing, `got kinds: ${[...kinds].join(", ")}`).toEqual([]);
+
+      // At least one sub-request carried the `ua-tracer-trace` cookie back cleanly without exposing raw value.
+      const cookieSub = hits.filter((h) => h.kind !== "homepage" && h.cookieSent === true);
+      expect(cookieSub.length).toBeGreaterThan(0);
+      expect(cookieSub[0].headers.cookie).toBe("[redacted]");
+
+      const stats = (await getTraceStats(db, trace.id))!;
+      expect(stats.jsRan).toBe(true);
+      expect(stats.assetCount).toBe(hits.length - 1);
 
       const timing = hits.find((h) => h.kind === "timing");
-      if (!timing?.timing?.length) {
-        throw new Error("no client-side resource timing entries were posted");
-      }
+      expect(timing?.timing?.length).toBeGreaterThan(0);
 
-      // Every probe request the engine made must have been SERVED, not just
-      // logged: a probe that 404'd would be recorded as a hit all the same,
-      // because logHit runs before the response is chosen. The two Reporting-API
-      // endpoints answer 204 by contract; every other probe must be 200.
       const probeResponses = responses.filter((r) => r.url.includes(`/r/${trace.id}/`));
-      const isReport = (url: string) => /\/(csp-report|report)$/.test(new URL(url).pathname);
+      const servedProbeResponses = bridge.served.filter((r) => r.url.includes(`/r/${trace.id}/`));
+      const isReport = (u: string) => /\/(csp-report|report)$/.test(new URL(u).pathname);
       const notOk = probeResponses.filter((r) => r.status !== (isReport(r.url) ? 204 : 200));
-      if (notOk.length) {
-        throw new Error(
-          `probe responses were not as expected: ${
-            notOk.map((r) => `${r.status} ${r.url}`).join(", ")
-          }`,
-        );
-      }
-      if (probeResponses.length < hits.length - 1) {
-        throw new Error(
-          `only ${probeResponses.length} probe responses for ${
-            hits.length - 1
-          } recorded sub-requests`,
-        );
+      const serverNotOk = servedProbeResponses.filter(
+        (r) => r.status !== (isReport(r.url) ? 204 : 200),
+      );
+      expect(notOk).toEqual([]);
+      expect(serverNotOk).toEqual([]);
+      // Dedicated Web Worker script/fetch occur in the Worker target, so CDP page Network sees
+      // all non-worker sub-resources while the loopback server sees every single sub-request.
+      expect(probeResponses.length).toBeGreaterThanOrEqual(hits.length - 3);
+      expect(servedProbeResponses.length).toBeGreaterThanOrEqual(hits.length - 1);
+
+      // Verify /trace/{id} (including /static/trace-live.js) and /reports load in Chrome cleanly.
+      const traceLoaded = cdp.once("Page.loadEventFired");
+      await cdp.send("Page.navigate", { url: `${bridge.origin}/trace/${trace.id}` }, sessionId);
+      await traceLoaded;
+      await new Promise((r) => setTimeout(r, 400));
+
+      const detailText = (await cdp.send(
+        "Runtime.evaluate",
+        { expression: "document.body.innerText", returnByValue: true },
+        sessionId,
+      )) as { result: { value: string } };
+      for (const label of ["ES module executed", "image inside iframe", "client timing POST"]) {
+        expect(detailText.result.value).toContain(label);
       }
 
-      const detail = await handler(new Request(`${origin}/trace/${trace.id}`));
-      const detailHtml = await detail.text();
-      for (const label of ["ES module executed", "image inside iframe", "client timing POST"]) {
-        if (!detailHtml.includes(label)) throw new Error(`trace page missing "${label}"`);
-      }
+      const reportsLoaded = cdp.once("Page.loadEventFired");
+      await cdp.send("Page.navigate", { url: `${bridge.origin}/reports` }, sessionId);
+      await reportsLoaded;
+
+      expect(exceptions).toEqual([]);
 
       const evidence = {
         ua: trace.ua,
         traceId: trace.id,
-        origin,
+        origin: bridge.origin,
         hits: hits.length,
         assetCount: stats.assetCount,
         probeResponses: probeResponses.length,
         kinds: [...kinds].sort(),
-        timingEntries: timing.timing.length,
-        timingFirstEntry: timing.timing[0],
+        timingEntries: timing!.timing!.length,
+        cookieSentSubHits: cookieSub.length,
       };
-      await Deno.writeTextFile(`${artifactDir}/summary.json`, JSON.stringify(evidence, null, 2));
-      console.log(
-        `[browser-journey] evidence: ${artifactDir}/summary.json ${JSON.stringify(evidence)}`,
-      );
+      await writeFile(join(artifactDir, "summary.json"), JSON.stringify(evidence, null, 2));
     } finally {
       cdp?.close();
-      if (child) {
-        try {
-          child.kill("SIGKILL");
-          await child.status;
-        } catch { /* already gone */ }
+      if (child && !child.killed) {
+        child.kill("SIGKILL");
       }
-      await server.shutdown();
-      await Deno.remove(profileDir, { recursive: true }).catch(() => {});
+      await bridge.close();
+      await rm(profileDir, { recursive: true, force: true }).catch(() => {});
     }
-  },
+  }, 30_000);
 });

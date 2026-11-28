@@ -1,0 +1,40 @@
+{
+  "name": "ua-tracer",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:migrate:local": "wrangler d1 migrations apply ua-tracer-db --local",
+    "db:migrate:remote": "wrangler d1 migrations apply ua-tracer-db --remote",
+    "backfill": "node tools/run-backfill.ts",
+    "backfill-verify": "node tools/run-backfill-verified.ts",
+    "deploy:check": "node deploy-check.ts",
+    "migrate:export-deno": "deno run --allow-net --allow-env --allow-write --unstable-kv tools/export-deno-kv.ts",
+    "migrate:build-sql": "node tools/deno-kv-to-d1.ts",
+    "migrate:import": "node tools/import-d1.ts",
+    "migrate:verify": "node tools/verify-migration.ts",
+    "fmt:check": "biome format .",
+    "fmt": "biome format --write .",
+    "lint:check": "biome lint .",
+    "typecheck": "tsc --noEmit",
+    "check:all": "npm run fmt:check && npm run lint:check && npm run typecheck",
+    "test:file": "vitest run",
+    "test:guards": "vitest run tests/gate_mapping_test.ts tests/gate_config_test.ts",
+    "test:fast": "bash tools/fast-gate.sh",
+    "test:full": "bash tools/full-gate.sh",
+    "test:browser": "vitest run tests/browser_journey_test.ts",
+    "check": "bash tools/full-gate.sh",
+    "check:fast": "bash tools/fast-gate.sh",
+    "test": "bash tools/full-gate.sh"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.0.6",
+    "@cloudflare/workers-types": "^4.20250702.0",
+    "@types/node": "^24.0.9",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.4",
+    "wrangler": "^4.23.0"
+  }
+}

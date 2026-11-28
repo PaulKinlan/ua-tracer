@@ -2,22 +2,17 @@
 # Fast gate for ua-tracer: formatting + lint + typecheck, plus ONLY the test
 # suites a change actually affects.
 #
-# The full gate (`deno task test:full`) runs every suite, whatever the delta, and
+# The full gate (`npm run test:full`) runs every suite, whatever the delta, and
 # is the merger's once-per-landing job. Implementers run `fleet-check --fast`,
 # which invokes this script through CHECK_FAST_CMD.
 #
-# It is deterministic, hermetic for the code suites (no --allow-net, so an
-# accidental live fetch fails closed) and never silently skips work: a changed
-# path that maps to no suite exits non-zero and names the file, and the browser
-# journey runs whenever the delta touches it.
+# It is deterministic, hermetic for the code suites (globalThis.fetch is blocked
+# in tests/testenv.ts so accidental live fetches fail closed) and never silently
+# skips work: a changed path that maps to no suite exits non-zero and names the
+# file, and the browser journey runs whenever the delta touches it.
 #
 # ONE DELIBERATE EXCEPTION (ua-tracer-09q): an EMPTY delta - a clean tree with no
 # commits ahead of the base - runs every FAST suite but not the browser journey.
-# No browser file can have changed in an empty delta, so a headless Chrome there
-# buys cost, not signal (measured ~5 s in-test, 7-11 s wall, on a path that used
-# to pay it on every clean branch). A changed browser file still maps to itself via
-# map_one, and `--all-suites` (what the full tier runs) still includes it
-# unconditionally.
 #
 # USAGE
 #   tools/fast-gate.sh                  # affected suites for the current delta
@@ -35,44 +30,34 @@ set -euo pipefail
 
 readonly SELF="fast-gate"
 
-# NO COLOUR IN THE GATE LOG. ~/fleet/remote/check-coverage.py parses this output to record
-# which suites ran and which changed files it could not attribute, and ANSI escapes break
-# that matching: with colour, a captured suite name is `tests/http_test.ts\x1b[0m`, which
-# compares unequal to `tests/http_test.ts`, so every changed file was published as
-# "unmapped" and every suite as "omitted" in the cached verdict (measured 2026-10-12 on
-# f564d6a). A reviewer reads that record, so it has to be plain text.
-# f564d6a). A reviewer reads that record, so it has to be plain text. (The one escape left
-# in the log is Deno's own `Task …` banner, which `fleet-check` prints before this script
-# runs and which carries no suite names, so the parser is unaffected.)
+# NO COLOUR IN THE GATE LOG. ~/fleet/remote/check-coverage.py parses this output.
 export NO_COLOR=1
 
-# Hermetic suites: `deno task test:file` (--unstable-kv --allow-env, and
-# deliberately NOT --allow-net). Fixed order so two runs of the same delta are
-# comparable.
+# Hermetic suites run via Vitest against in-memory SQLite D1 (`tests/testenv.ts`).
+# Fixed order so two runs of the same delta are comparable.
 FAST_SUITES=(
   tests/unit_format_test.ts
   tests/unit_keys_test.ts
   tests/unit_bot_test.ts
+  tests/signals_test.ts
   tests/unit_views_test.ts
   tests/unit_probes_test.ts
-  tests/kv_behaviour_test.ts
+  tests/storage_behaviour_test.ts
+  tests/security_probes_test.ts
+  tests/reports_test.ts
   tests/backfill_test.ts
   tests/backfill_verified_test.ts
   tests/cron_test.ts
   tests/http_test.ts
+  tests/scale_and_profiles_test.ts
   tests/deploy_check_test.ts
+  tests/migration_test.ts
 )
 
-# Suites that need Chrome and a live localhost server, so they run through their
-# own deno task. They are NOT part of every fast run: a change to server.ts is
-# verified by the code suites here and by the browser journey in the full gate.
+# Real-browser suite (headless Chrome over a loopback bridge).
 BROWSER_SUITES=(tests/browser_journey_test.ts)
 
-# Runs on every invocation, whatever the delta: the guards for the gate itself -
-# the mapping (every tracked file is mapped; an unknown path fails closed) and the
-# tracked check.conf (the two commands the deployed gate runs, and that --install writes
-# exactly those). They need --allow-run/--allow-read/--allow-write, so they are their own
-# deno task.
+# Always run on every invocation, whatever the delta.
 ALWAYS_SUITES=(tests/gate_mapping_test.ts tests/gate_config_test.ts)
 
 ALL_SUITES=("${FAST_SUITES[@]}" "${BROWSER_SUITES[@]}")
@@ -111,61 +96,109 @@ is_always_suite() {
 map_one() {
   local f="$1"
   case "$f" in
-    # The entrypoint wires every contract; testenv is shared by all suites.
-    # Browser journeys remain in the full gate unless their own file changes.
     server.ts | tests/testenv.ts)
       printf '%s\n' "${FAST_SUITES[@]}"
       ;;
     storage.ts)
-      printf '%s\n' tests/unit_keys_test.ts tests/kv_behaviour_test.ts tests/backfill_test.ts tests/backfill_verified_test.ts tests/http_test.ts
+      printf '%s\n' \
+        tests/unit_keys_test.ts \
+        tests/storage_behaviour_test.ts \
+        tests/signals_test.ts \
+        tests/backfill_test.ts \
+        tests/backfill_verified_test.ts \
+        tests/reports_test.ts \
+        tests/http_test.ts
+      ;;
+    d1-client.ts)
+      printf '%s\n' \
+        tests/unit_keys_test.ts \
+        tests/storage_behaviour_test.ts \
+        tests/migration_test.ts
       ;;
     bot-verification.ts)
-      printf '%s\n' tests/unit_bot_test.ts tests/unit_format_test.ts tests/backfill_verified_test.ts tests/http_test.ts
+      printf '%s\n' \
+        tests/unit_bot_test.ts \
+        tests/signals_test.ts \
+        tests/unit_format_test.ts \
+        tests/backfill_verified_test.ts \
+        tests/http_test.ts
+      ;;
+    signals.ts)
+      printf '%s\n' \
+        tests/signals_test.ts \
+        tests/http_test.ts \
+        tests/scale_and_profiles_test.ts
       ;;
     probes.ts)
-      printf '%s\n' tests/unit_probes_test.ts tests/http_test.ts tests/kv_behaviour_test.ts
+      printf '%s\n' \
+        tests/unit_probes_test.ts \
+        tests/http_test.ts \
+        tests/storage_behaviour_test.ts
+      ;;
+    security-probes.ts)
+      printf '%s\n' \
+        tests/security_probes_test.ts \
+        tests/reports_test.ts \
+        tests/cron_test.ts \
+        tests/http_test.ts
+      ;;
+    reports.ts)
+      printf '%s\n' \
+        tests/reports_test.ts \
+        tests/http_test.ts \
+        tests/scale_and_profiles_test.ts
       ;;
     views.ts)
-      printf '%s\n' tests/unit_views_test.ts tests/unit_format_test.ts tests/http_test.ts
+      printf '%s\n' \
+        tests/unit_views_test.ts \
+        tests/unit_format_test.ts \
+        tests/reports_test.ts \
+        tests/http_test.ts
       ;;
     backfill.ts)
       printf '%s\n' tests/backfill_test.ts
       ;;
-    # Schedules the snapshot repair pass. It is imported by the entrypoint and its
-    # registration is what /api/health reports on, so both suites apply.
     crons.ts)
       printf '%s\n' tests/cron_test.ts tests/http_test.ts tests/gate_mapping_test.ts
       ;;
-    # Re-tags traces using classifyBot and rewrites the index snapshots, so both
-    # the bot contract and the backfill contract apply.
     backfill-verified.ts)
       printf '%s\n' tests/backfill_verified_test.ts tests/unit_bot_test.ts
       ;;
-    # A standalone deploy check (ua-tracer-ajc): nothing imports it, so only its own
-    # suite is affected. Its fetch is injected, so the suite stays hermetic.
     deploy-check.ts)
       printf '%s\n' tests/deploy_check_test.ts
       ;;
-    # A changed test runs itself (the browser suite included: a change to it is
-    # exactly when the browser run is worth paying for).
-    tests/*.ts)
-      printf '%s\n' "$f"
+    migrations/*)
+      printf '%s\n' \
+        tests/unit_keys_test.ts \
+        tests/storage_behaviour_test.ts \
+        tests/security_probes_test.ts \
+        tests/reports_test.ts \
+        tests/migration_test.ts
       ;;
-    # Config, tooling and documentation are not code, but they are still input to
-    # this gate: the mapping guard is the bounded subset that proves the dispatcher
-    # still maps and still fails closed (and the config guard runs on every
-    # invocation regardless).
-    #
-    # tools/prod-probe-loop.ts is named explicitly, ahead of the tools/* arm, because
-    # it is the one tracked file here that must NEVER run in a tier: it drives a real
-    # headless Chrome against the LIVE site (public network, real traces in production
-    # KV). A change to it is verified by the guards that own the gate contract, and
-    # tests/gate_mapping_test.ts asserts no tier selects it (ua-tracer-grg).
-    tools/prod-probe-loop.ts)
+    tools/migration-lib.ts | tools/deno-kv-to-d1.ts | tools/import-d1.ts | tools/verify-migration.ts)
+      printf '%s\n' tests/migration_test.ts
+      ;;
+    tools/run-backfill.ts)
+      printf '%s\n' tests/backfill_test.ts
+      ;;
+    tools/run-backfill-verified.ts)
+      printf '%s\n' tests/backfill_verified_test.ts
+      ;;
+    tests/*.ts)
+      if [[ -f "$f" ]]; then
+        printf '%s\n' "$f"
+      else
+        printf '%s\n' tests/gate_mapping_test.ts
+      fi
+      ;;
+    # Explicit arms ahead of tools/* for scripts that run ONLY on-demand (live targets),
+    # never inside any automated gate tier.
+    tools/prod-probe-loop.ts | tools/export-deno-kv.ts)
       printf '%s\n' tests/gate_mapping_test.ts
       ;;
-    deno.json | .gitignore | LICENSE | README.md | AGENTS.md | THREAT_MODEL.md | docs/* | tools/* | \
-      .github/*)
+    package.json | package-lock.json | tsconfig.json | biome.json | vitest.config.ts | \
+      wrangler.jsonc | deno.json | .gitignore | LICENSE | README.md | AGENTS.md | \
+      THREAT_MODEL.md | docs/* | tools/* | .github/*)
       printf '%s\n' tests/gate_mapping_test.ts
       ;;
     *)
@@ -174,8 +207,6 @@ map_one() {
   esac
 }
 
-# changed_files: the committed delta vs the merge-base, plus working-tree changes
-# (so the gate is usable before you commit). One path per line.
 changed_files() {
   local base="${GIT_BASE:-origin/main}"
   if ! git rev-parse --verify --quiet "${base}^{commit}" >/dev/null; then
@@ -191,20 +222,16 @@ changed_files() {
   } | sort -u
 }
 
-# resolve_delta: print the suite set the delta affects (one per line).
 resolve_delta() {
-  local files_out
-  # `cmd || return $?` rather than `if ! cmd; then return $?`: under `if !`, `$?`
-  # is the status of the negation (always 0), so a bad base ref would silently
-  # resolve to "nothing to verify" instead of failing the gate.
+  local files_out line
   files_out="$(changed_files)" || return $?
   local -a files=()
-  if [[ -n "$files_out" ]]; then mapfile -t files <<<"$files_out"; fi
+  if [[ -n "$files_out" ]]; then
+    while IFS= read -r line; do
+      [[ -n "$line" ]] && files+=("$line")
+    done <<<"$files_out"
+  fi
   if [[ ${#files[@]} -eq 0 ]]; then
-    # Nothing changed, so nothing can have changed in the browser tier either: run
-    # every fast suite, and leave the headless Chrome out of it (ua-tracer-09q).
-    # "Nothing changed" must still never mean "nothing verified" - the whole fast
-    # set runs; `--all-suites` is the tier that runs the browser unconditionally.
     echo "$SELF: empty delta vs $(git rev-parse --short HEAD); running every fast suite (browser journey excluded: no browser file changed - use --all-suites for it)" >&2
     printf '%s\n' "${FAST_SUITES[@]}"
     return 0
@@ -213,13 +240,9 @@ resolve_delta() {
   local -a resolved=() unknown=()
   local f out rc
   for f in "${files[@]}"; do
-    # `|| rc=$?` rather than an if/else: the exit status of a false `if` with no
-    # else branch is 0, so reading `$?` after it turns every failure into
-    # "mapped" and the fail-closed arms below never fire.
     rc=0
     out="$(map_one "$f")" || rc=$?
     if [[ $rc -eq 0 ]]; then
-      local line
       while IFS= read -r line; do [[ -n "$line" ]] && resolved+=("$line"); done <<<"$out"
       continue
     fi
@@ -233,15 +256,14 @@ resolve_delta() {
   done
 
   if [[ ${#unknown[@]} -gt 0 ]]; then
-    # The `fast-gate: unmapped:` form is a CONTRACT with the fleet's log parser
-    # (~/fleet/remote/check-coverage.py matches exactly this marker and publishes the list
-    # with the cached verdict). The human-readable lines below are for the lane reading it.
     echo "$SELF: unmapped: ${unknown[*]}" >&2
     echo "$SELF: UNMAPPED changed path(s): ${unknown[*]}" >&2
     echo "$SELF: add an arm to map_one() in $0 for each path above." >&2
     return 2
   fi
-  printf '%s\n' "${resolved[@]}" | sort -u
+  if [[ ${#resolved[@]} -gt 0 ]]; then
+    printf '%s\n' "${resolved[@]}" | sort -u
+  fi
 }
 
 run_suites() {
@@ -252,30 +274,27 @@ run_suites() {
       browser+=("$s")
       continue
     fi
-    # The mapping guard needs different permissions and already ran above.
     if is_always_suite "$s"; then continue; fi
     fast+=("$s")
   done
 
   echo "$SELF: check:all (fmt + lint + typecheck)" >&2
-  deno task check:all
+  npm run check:all
   echo "$SELF: gate guards (mapping + tracked check.conf)" >&2
-  deno task test:guards
+  npm run test:guards
 
   local start=$SECONDS
   if [[ ${#fast[@]} -gt 0 ]]; then
-    # Same contract as `unmapped:` above: this marker is how the fleet's parser learns the
-    # exact suite names that ran, in a form it can match without guessing at runner output.
     echo "$SELF: ran: ${fast[*]}" >&2
     echo "$SELF: fast suites: ${fast[*]}" >&2
-    deno task test:file "${fast[@]}"
+    npm run test:file -- "${fast[@]}"
     echo "$SELF: ${#fast[@]} fast suite(s) in $((SECONDS - start))s" >&2
   fi
   if [[ ${#browser[@]} -gt 0 ]]; then
     local browser_start=$SECONDS
     echo "$SELF: ran: ${browser[*]}" >&2
     echo "$SELF: browser suites (headless Chrome): ${browser[*]}" >&2
-    deno task test:browser
+    npm run test:browser
     echo "$SELF: browser suite in $((SECONDS - browser_start))s" >&2
   fi
   if [[ ${#fast[@]} -eq 0 && ${#browser[@]} -eq 0 ]]; then
@@ -330,11 +349,15 @@ fi
 
 resolved_out="$(resolve_delta)" || exit $?
 affected=()
-if [[ -n "$resolved_out" ]]; then mapfile -t affected <<<"$resolved_out"; fi
+if [[ -n "$resolved_out" ]]; then
+  while IFS= read -r line; do
+    [[ -n "$line" ]] && affected+=("$line")
+  done <<<"$resolved_out"
+fi
 
 if ((dry_run)); then
-  printf '%s\n' "${ALWAYS_SUITES[@]}" "${affected[@]}" | sort -u
+  printf '%s\n' "${ALWAYS_SUITES[@]}" ${affected[@]+"${affected[@]}"} | sort -u
   exit 0
 fi
 
-run_suites "${ALWAYS_SUITES[@]}" "${affected[@]}"
+run_suites "${ALWAYS_SUITES[@]}" ${affected[@]+"${affected[@]}"}

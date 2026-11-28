@@ -1,0 +1,1034 @@
+// Reports, analytics queries, CSV export & formula neutralization, and read-only /api/* routes.
+
+import { beforeEach, describe, expect, test } from "vitest";
+import {
+  agentProfileReport,
+  asnSpoofingBreakdown,
+  botSpoofingReport,
+  cohortDailySeries,
+  compareAgentsReport,
+  crawlerCapabilityMatrix,
+  dailyActivitySeries,
+  MATRIX_STAGES,
+  MATRIX_TIER_DEFS,
+  protocolAndNetworkBreakdown,
+  queryTraces,
+  refreshDailyRollups,
+  traceBaselineComparison,
+  tracesToCsv,
+} from "../reports.ts";
+import { classifySecurityProbe, logSecurityProbe } from "../security-probes.ts";
+import { handler } from "../server.ts";
+import { logHit, logProbe, seedTrace } from "../storage.ts";
+import {
+  clearDb,
+  connInfo,
+  req,
+  seedBotRanges,
+  testDb,
+  testEnv,
+  traceBaseFromHtml,
+} from "./testenv.ts";
+
+describe("reports", () => {
+  beforeEach(async () => {
+    await clearDb();
+    await seedBotRanges({ Googlebot: ["66.249.64.0/19"] });
+  });
+
+  async function seedCorpus() {
+    const db = testDb();
+    const baseTs = Date.now() - 2 * 3_600_000;
+
+    // 1. Verified Googlebot that ran JS + fetch
+    await seedTrace(
+      db,
+      {
+        id: "t-gbot",
+        ts: baseTs,
+        ua: "Mozilla/5.0 (compatible; Googlebot/2.1)",
+        ip: "66.249.66.1",
+        ipSource: "peer",
+        method: "GET",
+        headers: { authorization: "Bearer should-redact", "x-safe": "ok" },
+        secret: "top-secret-never-leak",
+        verified: { bot: "Googlebot", status: "verified", note: "IP in Googlebot published range" },
+        cf: {
+          asn: 15169,
+          asOrg: "Google LLC",
+          country: "US",
+          colo: "IAD",
+          httpProtocol: "HTTP/2",
+          tlsVersion: "TLSv1.3",
+          rttMs: 4,
+        },
+      },
+      {
+        id: "t-gbot",
+        ts: baseTs,
+        ua: "Mozilla/5.0 (compatible; Googlebot/2.1)",
+        ip: "66.249.66.1",
+        assetCount: 0,
+        jsRan: false,
+        kinds: [],
+        verified: { bot: "Googlebot", status: "verified", note: "IP in Googlebot published range" },
+        cf: {
+          asn: 15169,
+          asOrg: "Google LLC",
+          country: "US",
+          colo: "IAD",
+          httpProtocol: "HTTP/2",
+          tlsVersion: "TLSv1.3",
+          rttMs: 4,
+        },
+      },
+    );
+    await logHit(db, {
+      id: "t-gbot",
+      kind: "css",
+      ts: baseTs + 10,
+      ua: "Mozilla/5.0 (compatible; Googlebot/2.1)",
+      ip: "66.249.66.1",
+      method: "GET",
+      headers: { cookie: "ua-tracer-trace=t-gbot" },
+      cookieSent: true,
+    });
+    await logHit(db, {
+      id: "t-gbot",
+      kind: "js-ran",
+      ts: baseTs + 20,
+      ua: "Mozilla/5.0 (compatible; Googlebot/2.1)",
+      ip: "66.249.66.1",
+      method: "GET",
+      headers: {},
+    });
+    await logHit(db, {
+      id: "t-gbot",
+      kind: "fetch-ran",
+      ts: baseTs + 30,
+      ua: "Mozilla/5.0 (compatible; Googlebot/2.1)",
+      ip: "66.249.66.1",
+      method: "GET",
+      headers: {},
+    });
+
+    // 2. Spoofed Googlebot from another ASN & country, no JS
+    await seedTrace(
+      db,
+      {
+        id: "t-spoof",
+        ts: baseTs + 1000,
+        ua: "Mozilla/5.0 (compatible; Googlebot/2.1)",
+        ip: "203.0.113.99",
+        ipSource: "peer",
+        method: "GET",
+        headers: {},
+        verified: {
+          bot: "Googlebot",
+          status: "unverified",
+          note: "UA claims Googlebot but IP not in published range",
+        },
+        cf: {
+          asn: 14061,
+          asOrg: "DigitalOcean",
+          country: "DE",
+          colo: "FRA",
+          httpProtocol: "HTTP/1.1",
+          tlsVersion: "TLSv1.2",
+        },
+      },
+      {
+        id: "t-spoof",
+        ts: baseTs + 1000,
+        ua: "Mozilla/5.0 (compatible; Googlebot/2.1)",
+        ip: "203.0.113.99",
+        assetCount: 0,
+        jsRan: false,
+        kinds: [],
+        verified: {
+          bot: "Googlebot",
+          status: "unverified",
+          note: "UA claims Googlebot but IP not in published range",
+        },
+        cf: {
+          asn: 14061,
+          asOrg: "DigitalOcean",
+          country: "DE",
+          colo: "FRA",
+          httpProtocol: "HTTP/1.1",
+          tlsVersion: "TLSv1.2",
+        },
+      },
+    );
+
+    // 3. Formula-injection UA for CSV test
+    await seedTrace(
+      db,
+      {
+        id: "t-formula",
+        ts: baseTs + 2000,
+        ua: '=CMD("calc")',
+        ip: "198.51.100.10",
+        ipSource: "peer",
+        method: "GET",
+        headers: {},
+        cf: { asn: 64512, asOrg: "+EvilOrg", country: "GB", httpProtocol: "HTTP/3" },
+      },
+      {
+        id: "t-formula",
+        ts: baseTs + 2000,
+        ua: '=CMD("calc")',
+        ip: "198.51.100.10",
+        assetCount: 0,
+        jsRan: false,
+        kinds: [],
+        cf: { asn: 64512, asOrg: "+EvilOrg", country: "GB", httpProtocol: "HTTP/3" },
+      },
+    );
+
+    await logProbe(db, "/robots.txt", req("/robots.txt"), "66.249.66.1");
+    await logSecurityProbe(
+      db,
+      req("/.env", { headers: { "user-agent": "curl/8.0" } }),
+      "203.0.113.99",
+      { asn: 14061, asOrg: "DigitalOcean", country: "DE", httpProtocol: "HTTP/1.1" },
+      classifySecurityProbe("/.env", "")!,
+      baseTs + 3000,
+    );
+  }
+
+  test("queryTraces supports multi-dimensional SQL filters and pagination", async () => {
+    await seedCorpus();
+    const db = testDb();
+
+    const byVerified = await queryTraces(db, { verified: "verified" });
+    expect(byVerified.traces.map((t) => t.id)).toEqual(["t-gbot"]);
+
+    const bySpoofAndCountry = await queryTraces(db, { verified: "unverified", country: "de" });
+    expect(bySpoofAndCountry.traces.map((t) => t.id)).toEqual(["t-spoof"]);
+
+    const byAsn = await queryTraces(db, { asn: 15169 });
+    expect(byAsn.traces.map((t) => t.id)).toEqual(["t-gbot"]);
+
+    const byKind = await queryTraces(db, { kind: "fetch-ran" });
+    expect(byKind.traces.map((t) => t.id)).toEqual(["t-gbot"]);
+
+    const byProto = await queryTraces(db, { proto: "HTTP/3" });
+    expect(byProto.traces.map((t) => t.id)).toEqual(["t-formula"]);
+
+    const paged = await queryTraces(db, { limit: 1, offset: 1 });
+    expect(paged.total).toBe(3);
+    expect(paged.traces.length).toBe(1);
+    expect(paged.traces[0].id).toBe("t-spoof");
+  });
+
+  test("analytics aggregations summarize matrix, spoofing, daily series, and network telemetry", async () => {
+    await seedCorpus();
+    const db = testDb();
+
+    const matrix = await crawlerCapabilityMatrix(db);
+    const gRow = matrix.find((r) => r.normUa?.includes("googlebot/2.1"));
+    expect(gRow?.total).toBe(2);
+    expect(gRow?.counts["js-ran"]).toBe(1);
+    expect(gRow?.counts["fetch-ran"]).toBe(1);
+
+    const spoofing = await botSpoofingReport(db);
+    expect(spoofing.bots[0]).toEqual({
+      bot: "Googlebot",
+      verified: 1,
+      unverified: 1,
+      unverifiable: 0,
+      total: 2,
+    });
+    expect(spoofing.topSpoofingAsns[0]?.asn).toBe(14061);
+
+    const series = await dailyActivitySeries(db, { days: 7 });
+    expect(series.length).toBeGreaterThanOrEqual(1);
+    const tot = series.reduce((a, b) => a + b.traces, 0);
+    expect(tot).toBe(3);
+
+    const net = await protocolAndNetworkBreakdown(db);
+    expect(net.byProtocol.some((p) => p.protocol === "HTTP/2" && p.count === 1)).toBe(true);
+    expect(net.topCountries.some((c) => c.country === "DE")).toBe(true);
+  });
+
+  test("tracesToCsv neutralizes spreadsheet formula-injection prefixes and escapes quotes", () => {
+    const csv = tracesToCsv([
+      {
+        id: "c1",
+        ts: 1_700_000_000_000,
+        ua: '=CMD("calc")',
+        ip: "198.51.100.1",
+        assetCount: 2,
+        jsRan: true,
+        kinds: ["css", "js-ran"],
+        cf: { asn: 64512, asOrg: "@Org, Inc.", country: "US" },
+      },
+      {
+        id: "c2",
+        ts: 1_700_000_001_000,
+        ua: "+1+2",
+        ip: "-10",
+        assetCount: 0,
+        jsRan: false,
+        kinds: [],
+      },
+    ]);
+    const lines = csv.trim().split("\n");
+    expect(lines[0]).toContain("id,ts,iso,ua,ip");
+    expect(lines[1]).toContain(`"'=CMD(""calc"")"`);
+    expect(lines[1]).toContain(`"'@Org, Inc."`);
+    expect(lines[2]).toContain("'+1+2");
+    expect(lines[2]).toContain("'-10");
+  });
+
+  test("HTTP /reports and /api/* endpoints serve complete read-only telemetry without secrets", async () => {
+    await seedCorpus();
+
+    const reportsRes = await handler(req("/reports?window=30d"), testEnv());
+    expect(reportsRes.status).toBe(200);
+    const reportsHtml = await reportsRes.text();
+    expect(reportsHtml).toContain("Crawler capability matrix");
+    expect(reportsHtml).toContain("DigitalOcean");
+
+    const apiTracesJson = await handler(req("/api/traces?verified=verified"), testEnv());
+    expect(apiTracesJson.status).toBe(200);
+    const tracesData = (await apiTracesJson.json()) as {
+      total: number;
+      traces: Array<{ id: string; secret?: string }>;
+    };
+    expect(tracesData.total).toBe(1);
+    expect(tracesData.traces[0].id).toBe("t-gbot");
+    expect("secret" in tracesData.traces[0]).toBe(false);
+
+    const apiTracesCsv = await handler(req("/api/traces?format=csv"), testEnv());
+    expect(apiTracesCsv.status).toBe(200);
+    expect(apiTracesCsv.headers.get("content-type")).toBe("text/csv; charset=utf-8");
+    expect(apiTracesCsv.headers.get("content-disposition")).toContain("ua-tracer-traces.csv");
+    const csvText = await apiTracesCsv.text();
+    expect(csvText).toContain(`"'=CMD(""calc"")"`);
+
+    // /api/trace/{id} omits secret and redacts headers.
+    const apiTrace = await handler(req("/api/trace/t-gbot"), testEnv());
+    expect(apiTrace.status).toBe(200);
+    const rawJson = await apiTrace.text();
+    expect(rawJson).not.toContain("top-secret-never-leak");
+    const parsedTrace = JSON.parse(rawJson) as {
+      trace: { id: string; secret?: string; headers: Record<string, string> };
+      hits: Array<{ cookieSent?: boolean; headers: Record<string, string> }>;
+    };
+    expect(parsedTrace.trace.secret).toBeUndefined();
+    expect(parsedTrace.trace.headers.authorization).toBe("[redacted]");
+    expect(parsedTrace.hits[0].cookieSent).toBe(true);
+    expect(parsedTrace.hits[0].headers.cookie).toBe("[redacted]");
+
+    // Minted trace via homepage also hides secret in /api/trace/{id}.
+    const home = await handler(
+      req("/", { headers: { "user-agent": "ApiTestBot/1" } }),
+      testEnv(),
+      connInfo("203.0.113.5"),
+    );
+    const { id: mintedId, secret: mintedSecret } = traceBaseFromHtml(await home.text());
+    const mintedApi = await (await handler(req(`/api/trace/${mintedId}`), testEnv())).text();
+    expect(mintedApi).not.toContain(mintedSecret);
+
+    expect((await handler(req("/api/trace/doesnotexist"), testEnv())).status).toBe(404);
+    expect((await handler(req(`/api/trace/${"a".repeat(200)}`), testEnv())).status).toBe(404);
+
+    const statsRes = await handler(req("/api/stats?window=7d"), testEnv());
+    expect(statsRes.status).toBe(200);
+    const statsJson = (await statsRes.json()) as {
+      totalTraces: number;
+      matrix: unknown[];
+      security: { totalHits: number };
+    };
+    expect(statsJson.totalTraces).toBe(4);
+    expect(statsJson.security.totalHits).toBe(1);
+
+    const secApi = await handler(req("/api/security-probes?category=secrets"), testEnv());
+    expect(secApi.status).toBe(200);
+    const secJson = (await secApi.json()) as {
+      summary: { totalHits: number };
+      probes: Array<{ path: string }>;
+    };
+    expect(secJson.summary.totalHits).toBe(1);
+    expect(secJson.probes[0].path).toBe("/.env");
+  });
+
+  test("MATRIX_STAGES and MATRIX_TIER_DEFS cover all 22 stages across the 4 capability tiers", () => {
+    expect(MATRIX_TIER_DEFS.map((t) => t.tier)).toEqual([
+      "HTML / Meta",
+      "Subresources",
+      "JS & Execution",
+      "Advanced & Trap",
+    ]);
+    const flattened = MATRIX_TIER_DEFS.flatMap((t) => t.stages);
+    expect(flattened).toEqual(MATRIX_STAGES);
+
+    const kinds = MATRIX_STAGES.map((s) => s.kind);
+    expect(new Set(kinds).size).toBe(kinds.length);
+    for (const required of [
+      "css",
+      "css-bg",
+      "css-font",
+      "css-import",
+      "manifest",
+      "iframe",
+      "iframe-img",
+      "js",
+      "js-ran",
+      "module",
+      "module-ran",
+      "fetch-ran",
+      "wasm-ran",
+      "worker-ran",
+      "csp-report",
+      "timing",
+      "noscript-img",
+      "markdown-alt",
+      "shadow-img",
+      "speculation-prefetch",
+      "js-delayed",
+      "robots-disallowed",
+    ]) {
+      expect(kinds).toContain(required);
+    }
+  });
+
+  test("crawlerCapabilityMatrix supports groupBy=family, cohort filters, and hideEmpty", async () => {
+    const db = testDb();
+    const now = Date.now();
+
+    await seedTrace(
+      db,
+      {
+        id: "m-g1",
+        ts: now - 5000,
+        ua: "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+        ip: "66.249.66.1",
+        ipSource: "peer",
+        method: "GET",
+        headers: {},
+        verified: { bot: "Googlebot", status: "verified", note: "ok" },
+        cf: { asn: 15169, asOrg: "Google LLC" },
+      },
+      {
+        id: "m-g1",
+        ts: now - 5000,
+        ua: "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+        ip: "66.249.66.1",
+        assetCount: 3,
+        jsRan: true,
+        kinds: ["css", "js-ran", "js-delayed"],
+      },
+    );
+
+    await seedTrace(
+      db,
+      {
+        id: "m-g2",
+        ts: now - 4000,
+        ua: "Googlebot-Image/1.0",
+        ip: "198.51.100.7",
+        ipSource: "peer",
+        method: "GET",
+        headers: {},
+        verified: { bot: "Googlebot", status: "unverified", note: "spoofed" },
+        cf: { asn: 14061, asOrg: "DigitalOcean" },
+      },
+      {
+        id: "m-g2",
+        ts: now - 4000,
+        ua: "Googlebot-Image/1.0",
+        ip: "198.51.100.7",
+        assetCount: 1,
+        jsRan: false,
+        kinds: ["robots-disallowed"],
+      },
+    );
+
+    await seedTrace(
+      db,
+      {
+        id: "m-gpt",
+        ts: now - 3000,
+        ua: "GPTBot/1.0",
+        ip: "203.0.113.20",
+        ipSource: "peer",
+        method: "GET",
+        headers: {},
+      },
+      {
+        id: "m-gpt",
+        ts: now - 3000,
+        ua: "GPTBot/1.0",
+        ip: "203.0.113.20",
+        assetCount: 2,
+        jsRan: false,
+        kinds: ["noscript-img", "markdown-alt"],
+      },
+    );
+
+    await seedTrace(
+      db,
+      {
+        id: "m-dc",
+        ts: now - 2000,
+        ua: "Mozilla/5.0 Chrome/120.0.0.0 Safari/537.36",
+        ip: "203.0.113.30",
+        ipSource: "peer",
+        method: "GET",
+        headers: {},
+        anomalyFlags: ["datacenter-browser"],
+        cf: { asn: 14061, asOrg: "DigitalOcean" },
+      },
+      {
+        id: "m-dc",
+        ts: now - 2000,
+        ua: "Mozilla/5.0 Chrome/120.0.0.0 Safari/537.36",
+        ip: "203.0.113.30",
+        assetCount: 4,
+        jsRan: true,
+        kinds: ["css", "js-ran", "shadow-img", "speculation-prefetch"],
+      },
+    );
+
+    await seedTrace(
+      db,
+      {
+        id: "m-curl",
+        ts: now - 1000,
+        ua: "curl/8.4.0",
+        ip: "203.0.113.40",
+        ipSource: "peer",
+        method: "GET",
+        headers: {},
+      },
+      {
+        id: "m-curl",
+        ts: now - 1000,
+        ua: "curl/8.4.0",
+        ip: "203.0.113.40",
+        assetCount: 0,
+        jsRan: false,
+        kinds: [],
+      },
+    );
+
+    const familyAll = await crawlerCapabilityMatrix(db, { groupBy: "family" });
+    const gFam = familyAll.find((r) => r.slug === "googlebot");
+    expect(gFam).toMatchObject({
+      label: "Googlebot",
+      normUa: null,
+      slug: "googlebot",
+      category: "verified-crawler",
+      total: 2,
+      jsRanCount: 1,
+      verifiedCount: 1,
+      unverifiedCount: 1,
+      rawUaCount: 2,
+    });
+    expect(gFam?.counts["js-delayed"]).toBe(1);
+    expect(gFam?.counts["robots-disallowed"]).toBe(1);
+
+    const botsOnly = await crawlerCapabilityMatrix(db, { groupBy: "family", filter: "bots" });
+    expect(botsOnly.map((r) => r.slug).sort()).toEqual(["googlebot", "gptbot"]);
+
+    const jsOnly = await crawlerCapabilityMatrix(db, { groupBy: "family", filter: "js" });
+    expect(jsOnly.map((r) => r.slug).sort()).toEqual(["chrome", "googlebot"]);
+    expect(jsOnly.find((r) => r.slug === "googlebot")?.total).toBe(1);
+
+    const spoofedOnly = await crawlerCapabilityMatrix(db, { groupBy: "family", filter: "spoofed" });
+    expect(spoofedOnly.map((r) => r.slug)).toEqual(["googlebot"]);
+    expect(spoofedOnly[0].total).toBe(1);
+    expect(spoofedOnly[0].counts["robots-disallowed"]).toBe(1);
+
+    const dcOnly = await crawlerCapabilityMatrix(db, { groupBy: "family", filter: "datacenter" });
+    expect(dcOnly.map((r) => r.slug)).toEqual(["chrome"]);
+
+    const nonEmptyRaw = await crawlerCapabilityMatrix(db, { groupBy: "raw", hideEmpty: true });
+    expect(nonEmptyRaw.some((r) => r.label === "curl/8.4.0")).toBe(false);
+    expect(nonEmptyRaw.some((r) => r.label === "GPTBot/1.0")).toBe(true);
+
+    const nonEmptyFam = await crawlerCapabilityMatrix(db, { groupBy: "family", hideEmpty: true });
+    expect(nonEmptyFam.some((r) => r.slug === "cli-fetchers")).toBe(false);
+  });
+
+  test("agentProfileReport and compareAgentsReport compute family metrics, anomalies, and deltas", async () => {
+    const db = testDb();
+    const now = Date.now();
+
+    expect(await agentProfileReport(db, "does-not-exist")).toBeNull();
+
+    const emptyBing = await agentProfileReport(db, "bingbot");
+    expect(emptyBing).not.toBeNull();
+    expect(emptyBing?.total).toBe(0);
+    expect(emptyBing?.avgAssets).toBe(0);
+    expect(emptyBing?.recentTraces).toEqual([]);
+
+    // Old trace outside sinceMs window
+    await seedTrace(
+      db,
+      {
+        id: "p-old",
+        ts: now - 10 * 86_400_000,
+        ua: "Mozilla/5.0 (compatible; Googlebot/2.1)",
+        ip: "66.249.66.1",
+        method: "GET",
+        headers: {},
+        verified: { bot: "Googlebot", status: "verified", note: "ok" },
+      },
+      {
+        id: "p-old",
+        ts: now - 10 * 86_400_000,
+        ua: "Mozilla/5.0 (compatible; Googlebot/2.1)",
+        ip: "66.249.66.1",
+        assetCount: 10,
+        jsRan: true,
+        kinds: ["css", "js-ran"],
+      },
+    );
+
+    await seedTrace(
+      db,
+      {
+        id: "p-g1",
+        ts: now - 2000,
+        ua: "Mozilla/5.0 (compatible; Googlebot/2.1)",
+        ip: "66.249.66.1",
+        method: "GET",
+        headers: {},
+        verified: { bot: "Googlebot", status: "verified", note: "ok" },
+        cf: { asn: 15169, asOrg: "Google LLC", httpProtocol: "HTTP/2" },
+        webBotAuth: {
+          present: true,
+          label: "sig1",
+          agent: "googlebot",
+          keyId: "k1",
+          tag: null,
+          coveredComponents: ["@authority"],
+          created: null,
+          expires: null,
+          verified: true,
+          verifyNote: "verified",
+        },
+        anomalyFlags: ["fast-burst"],
+      },
+      {
+        id: "p-g1",
+        ts: now - 2000,
+        ua: "Mozilla/5.0 (compatible; Googlebot/2.1)",
+        ip: "66.249.66.1",
+        assetCount: 5,
+        jsRan: true,
+        kinds: ["css", "js-ran", "module-ran", "wasm-ran", "worker-ran"],
+      },
+    );
+
+    await seedTrace(
+      db,
+      {
+        id: "p-g2",
+        ts: now - 1000,
+        ua: "Googlebot-News",
+        ip: "203.0.113.88",
+        method: "GET",
+        headers: {},
+        verified: { bot: "Googlebot", status: "unverified", note: "spoofed" },
+        cf: { asn: 14061, asOrg: "DigitalOcean", httpProtocol: "HTTP/1.1" },
+        anomalyFlags: ["robots-violation"],
+      },
+      {
+        id: "p-g2",
+        ts: now - 1000,
+        ua: "Googlebot-News",
+        ip: "203.0.113.88",
+        assetCount: 1,
+        jsRan: false,
+        kinds: ["robots-disallowed"],
+      },
+    );
+
+    await seedTrace(
+      db,
+      {
+        id: "p-gpt",
+        ts: now - 500,
+        ua: "GPTBot/1.0",
+        ip: "203.0.113.99",
+        method: "GET",
+        headers: {},
+        verified: { bot: "GPTBot", status: "unverifiable", note: "no range" },
+        cf: { asn: 8075, asOrg: "Microsoft", httpProtocol: "HTTP/2" },
+      },
+      {
+        id: "p-gpt",
+        ts: now - 500,
+        ua: "GPTBot/1.0",
+        ip: "203.0.113.99",
+        assetCount: 1,
+        jsRan: false,
+        kinds: ["css"],
+      },
+    );
+
+    const sinceMs = now - 86_400_000;
+    const gProfile = await agentProfileReport(db, "googlebot", { sinceMs });
+    expect(gProfile).not.toBeNull();
+    expect(gProfile?.total).toBe(2);
+    expect(gProfile?.jsRan).toBe(1);
+    expect(gProfile?.avgAssets).toBe(3);
+    expect(gProfile?.verified).toBe(1);
+    expect(gProfile?.unverified).toBe(1);
+    expect(gProfile?.unverifiable).toBe(0);
+    expect(gProfile?.webBotAuthCount).toBe(1);
+    expect(gProfile?.robotsViolations).toBe(1);
+    expect(gProfile?.kindCounts.css).toBe(1);
+    expect(gProfile?.kindCounts["wasm-ran"]).toBe(1);
+    expect(gProfile?.topAsns).toHaveLength(2);
+    expect(gProfile?.protocols.map((p) => p.protocol).sort()).toEqual(["HTTP/1.1", "HTTP/2"]);
+    expect(gProfile?.anomalyCounts).toEqual([
+      { flag: "fast-burst", count: 1 },
+      { flag: "robots-violation", count: 1 },
+    ]);
+    expect(gProfile?.rawUas).toHaveLength(2);
+    expect(gProfile?.recentTraces.map((t) => t.id)).toEqual(["p-g2", "p-g1"]);
+
+    expect(await compareAgentsReport(db, "googlebot", "missing")).toBeNull();
+    const cmp = await compareAgentsReport(db, "googlebot", "gptbot", { sinceMs });
+    expect(cmp).not.toBeNull();
+    const byMetric = new Map(cmp!.deltas.map((d) => [d.metric, d]));
+    expect(byMetric.get("jsRatePct")).toMatchObject({ aValue: 50, bValue: 0, unit: "pct" });
+    expect(byMetric.get("avgAssets")).toMatchObject({ aValue: 3, bValue: 1, unit: "num" });
+    expect(byMetric.get("verifiedPct")).toMatchObject({ aValue: 50, bValue: 0, unit: "pct" });
+    expect(byMetric.get("cssPct")).toMatchObject({ aValue: 50, bValue: 100, unit: "pct" });
+    expect(byMetric.get("modulePct")).toMatchObject({ aValue: 50, bValue: 0, unit: "pct" });
+    expect(byMetric.get("wasmPct")).toMatchObject({ aValue: 50, bValue: 0, unit: "pct" });
+    expect(byMetric.get("workerPct")).toMatchObject({ aValue: 50, bValue: 0, unit: "pct" });
+    expect(byMetric.get("webBotAuthPct")).toMatchObject({ aValue: 50, bValue: 0, unit: "pct" });
+    expect(byMetric.get("robotsViolationPct")).toMatchObject({
+      aValue: 50,
+      bValue: 0,
+      unit: "pct",
+    });
+  });
+
+  test("traceBaselineComparison handles known families, norm_ua generic fallback, and empty baselines", async () => {
+    const db = testDb();
+    const now = Date.now();
+
+    const empty = await traceBaselineComparison(db, {
+      ua: "Mozilla/5.0 (compatible; Googlebot/2.1)",
+      botName: "Googlebot",
+      assetCount: 2,
+      jsRan: false,
+    });
+    expect(empty).toBeNull();
+
+    await seedTrace(
+      db,
+      {
+        id: "b-1",
+        ts: now - 3000,
+        ua: "Mozilla/5.0 (compatible; Googlebot/2.1)",
+        ip: "66.249.66.1",
+        method: "GET",
+        headers: {},
+        verified: { bot: "Googlebot", status: "verified", note: "ok" },
+      },
+      {
+        id: "b-1",
+        ts: now - 3000,
+        ua: "Mozilla/5.0 (compatible; Googlebot/2.1)",
+        ip: "66.249.66.1",
+        assetCount: 4,
+        jsRan: true,
+        kinds: ["css", "js-ran"],
+      },
+    );
+    await seedTrace(
+      db,
+      {
+        id: "b-2",
+        ts: now - 2000,
+        ua: "Googlebot-Image/1.0",
+        ip: "66.249.66.2",
+        method: "GET",
+        headers: {},
+        verified: { bot: "Googlebot", status: "verified", note: "ok" },
+      },
+      {
+        id: "b-2",
+        ts: now - 2000,
+        ua: "Googlebot-Image/1.0",
+        ip: "66.249.66.2",
+        assetCount: 2,
+        jsRan: false,
+        kinds: [],
+      },
+    );
+    await seedTrace(
+      db,
+      {
+        id: "b-other-1",
+        ts: now - 1500,
+        ua: "CustomScraper/1.0",
+        ip: "198.51.100.1",
+        method: "GET",
+        headers: {},
+      },
+      {
+        id: "b-other-1",
+        ts: now - 1500,
+        ua: "CustomScraper/1.0",
+        ip: "198.51.100.1",
+        assetCount: 1,
+        jsRan: false,
+        kinds: [],
+      },
+    );
+    await seedTrace(
+      db,
+      {
+        id: "b-other-2",
+        ts: now - 1000,
+        ua: "DifferentTool/2.0",
+        ip: "198.51.100.2",
+        method: "GET",
+        headers: {},
+      },
+      {
+        id: "b-other-2",
+        ts: now - 1000,
+        ua: "DifferentTool/2.0",
+        ip: "198.51.100.2",
+        assetCount: 9,
+        jsRan: true,
+        kinds: ["js-ran"],
+      },
+    );
+
+    const gBaseline = await traceBaselineComparison(db, {
+      ua: "Mozilla/5.0 (compatible; Googlebot/2.1)",
+      botName: "Googlebot",
+      assetCount: 1,
+      jsRan: false,
+    });
+    expect(gBaseline).not.toBeNull();
+    expect(gBaseline?.family.slug).toBe("googlebot");
+    expect(gBaseline?.sampleSize).toBe(2);
+    expect(gBaseline?.avgAssets).toBe(3);
+    expect(gBaseline?.jsRatePct).toBe(50);
+    expect(gBaseline?.summary).toContain("Googlebot");
+    expect(gBaseline?.summary).toContain("below avg");
+
+    // Generic bucket uses norm_ua so CustomScraper/1.0 does not blend with DifferentTool/2.0
+    const customBaseline = await traceBaselineComparison(db, {
+      ua: "CustomScraper/1.0",
+      assetCount: 1,
+      jsRan: false,
+    });
+    expect(customBaseline?.family.slug).toBe("other");
+    expect(customBaseline?.sampleSize).toBe(1);
+    expect(customBaseline?.avgAssets).toBe(1);
+    expect(customBaseline?.jsRatePct).toBe(0);
+    expect(customBaseline?.summary).toContain("at avg");
+  });
+
+  test("cohortDailySeries, asnSpoofingBreakdown, and refreshDailyRollups accurately aggregate cohorts & rollups", async () => {
+    const db = testDb();
+    const day1 = Date.UTC(2026, 10, 26, 12, 0, 0);
+    const day2 = Date.UTC(2026, 10, 27, 12, 0, 0);
+
+    // Day 1: 1 verified bot, 1 spoofed bot, 1 real browser
+    await seedTrace(
+      db,
+      {
+        id: "c-v1",
+        ts: day1,
+        ua: "Mozilla/5.0 (compatible; Googlebot/2.1)",
+        ip: "66.249.66.1",
+        method: "GET",
+        headers: {},
+        verified: { bot: "Googlebot", status: "verified", note: "ok" },
+        cf: { asn: 15169, asOrg: "Google LLC" },
+      },
+      {
+        id: "c-v1",
+        ts: day1,
+        ua: "Mozilla/5.0 (compatible; Googlebot/2.1)",
+        ip: "66.249.66.1",
+        assetCount: 3,
+        jsRan: true,
+        kinds: ["css", "js-ran"],
+      },
+    );
+    await seedTrace(
+      db,
+      {
+        id: "c-s1",
+        ts: day1 + 1000,
+        ua: "Mozilla/5.0 (compatible; Googlebot/2.1)",
+        ip: "203.0.113.10",
+        method: "GET",
+        headers: {},
+        verified: { bot: "Googlebot", status: "unverified", note: "spoof" },
+        cf: { asn: 14061, asOrg: "DigitalOcean" },
+      },
+      {
+        id: "c-s1",
+        ts: day1 + 1000,
+        ua: "Mozilla/5.0 (compatible; Googlebot/2.1)",
+        ip: "203.0.113.10",
+        assetCount: 0,
+        jsRan: false,
+        kinds: [],
+      },
+    );
+    await seedTrace(
+      db,
+      {
+        id: "c-b1",
+        ts: day1 + 2000,
+        ua: "Mozilla/5.0 Chrome/124.0.0.0 Safari/537.36",
+        ip: "198.51.100.5",
+        method: "GET",
+        headers: {},
+        cf: { asn: 7922, asOrg: "Comcast" },
+      },
+      {
+        id: "c-b1",
+        ts: day1 + 2000,
+        ua: "Mozilla/5.0 Chrome/124.0.0.0 Safari/537.36",
+        ip: "198.51.100.5",
+        assetCount: 6,
+        jsRan: true,
+        kinds: ["css", "js-ran"],
+      },
+    );
+
+    // Day 2: 1 datacenter browser (counted as cliAndScrapers) + 1 curl CLI
+    await seedTrace(
+      db,
+      {
+        id: "c-dc",
+        ts: day2,
+        ua: "Mozilla/5.0 Chrome/124.0.0.0 Safari/537.36",
+        ip: "203.0.113.11",
+        method: "GET",
+        headers: {},
+        anomalyFlags: ["datacenter-browser"],
+        cf: { asn: 14061, asOrg: "DigitalOcean" },
+      },
+      {
+        id: "c-dc",
+        ts: day2,
+        ua: "Mozilla/5.0 Chrome/124.0.0.0 Safari/537.36",
+        ip: "203.0.113.11",
+        assetCount: 2,
+        jsRan: true,
+        kinds: ["js-ran"],
+      },
+    );
+    await seedTrace(
+      db,
+      {
+        id: "c-cli",
+        ts: day2 + 1000,
+        ua: "curl/8.5.0",
+        ip: "203.0.113.12",
+        method: "GET",
+        headers: {},
+        cf: { asn: 14061, asOrg: "DigitalOcean" },
+      },
+      {
+        id: "c-cli",
+        ts: day2 + 1000,
+        ua: "curl/8.5.0",
+        ip: "203.0.113.12",
+        assetCount: 0,
+        jsRan: false,
+        kinds: [],
+      },
+    );
+
+    await logSecurityProbe(
+      db,
+      req("/.env", { headers: { "user-agent": "zgrab/0.x" } }),
+      "203.0.113.10",
+      { asn: 14061, asOrg: "DigitalOcean" },
+      classifySecurityProbe("/.env", "")!,
+      day2 + 2000,
+    );
+
+    const cohorts = await cohortDailySeries(db, { days: 7, now: day2 + 3600_000 });
+    expect(cohorts).toEqual([
+      {
+        day: "2026-11-26",
+        verifiedBots: 1,
+        spoofedBots: 1,
+        realBrowsers: 1,
+        cliAndScrapers: 0,
+        total: 3,
+      },
+      {
+        day: "2026-11-27",
+        verifiedBots: 0,
+        spoofedBots: 0,
+        realBrowsers: 0,
+        cliAndScrapers: 2,
+        total: 2,
+      },
+    ]);
+
+    const asns = await asnSpoofingBreakdown(db);
+    expect(asns[0]).toEqual({
+      asn: 14061,
+      asOrg: "DigitalOcean",
+      total: 3,
+      verifiedBots: 0,
+      spoofedBots: 1,
+      datacenterBrowsers: 1,
+      jsRan: 1,
+    });
+    expect(asns.find((a) => a.asn === 15169)).toMatchObject({
+      verifiedBots: 1,
+      spoofedBots: 0,
+      jsRan: 1,
+    });
+
+    // Seed an older historical security rollup day to verify refresh preserves old days
+    await db
+      .prepare(
+        `INSERT INTO daily_security_rollups (day, category, hits, unique_events)
+         VALUES ('2025-01-01', 'secrets', 9, 4)`,
+      )
+      .run();
+
+    const rollups = await refreshDailyRollups(db, day2 + 3600_000);
+    expect(rollups).toEqual({ traceRollupRows: 5, securityRollupRows: 1 });
+
+    // Re-running is idempotent and clears stale buckets if verified_status changes
+    await db.prepare("UPDATE traces SET verified_status = 'verified' WHERE id = 'c-s1'").run();
+    const rollupsAfter = await refreshDailyRollups(db, day2 + 3600_000);
+    expect(rollupsAfter).toEqual({ traceRollupRows: 4, securityRollupRows: 1 });
+
+    const gDay1 = await db
+      .prepare(
+        `SELECT verified_bucket, traces, js_ran, total_assets
+         FROM daily_trace_rollups
+         WHERE day = '2026-11-26' AND family = 'googlebot'`,
+      )
+      .all<{ verified_bucket: string; traces: number; js_ran: number; total_assets: number }>();
+    expect(gDay1.results).toEqual([
+      { verified_bucket: "verified", traces: 2, js_ran: 1, total_assets: 3 },
+    ]);
+
+    const oldSec = await db
+      .prepare(
+        "SELECT hits, unique_events FROM daily_security_rollups WHERE day = '2025-01-01' AND category = 'secrets'",
+      )
+      .first<{ hits: number; unique_events: number }>();
+    expect(oldSec).toEqual({ hits: 9, unique_events: 4 });
+  });
+});

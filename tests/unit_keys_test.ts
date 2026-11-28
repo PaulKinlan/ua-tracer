@@ -1,101 +1,134 @@
-// KV index-key contracts. The browse pages, the search and the per-UA
-// leaderboard are all `kv.list({prefix})` scans, so the *shape and ordering* of
-// these keys is the query contract — a key change silently reorders or hides
-// data without any type error. These tests pin the shape and, behaviourally, the
-// newest-first ordering that the pages assume.
+// D1 key/normalization contracts and EXPLAIN QUERY PLAN index regression guards.
 
-import { clearKv, testKv } from "./testenv.ts";
+import { clearDb, connInfo, req, testDb, testEnv } from "./testenv.ts";
+import { beforeEach, describe, expect, test } from "vitest";
+import { handler } from "../server.ts";
 import {
+  hitIdFor,
   MAX_TRACE_UA_CHARS,
   normUa,
-  recentIndexKey,
-  type TraceStats,
-  uaAggKey,
-  uaIndexKey,
+  recentTraces,
+  searchTracesByUa,
+  seedTrace,
 } from "../storage.ts";
 
-Deno.test("normUa lowercases, trims, and buckets an empty UA", () => {
-  if (normUa("  Mozilla/5.0  ") !== "mozilla/5.0") throw new Error(normUa("  Mozilla/5.0  "));
-  if (normUa("") !== "(no user-agent)") throw new Error(normUa(""));
-  if (normUa("   ") !== "(no user-agent)") throw new Error(normUa("   "));
-});
+async function queryPlanDetails(sql: string, params: unknown[] = []): Promise<string[]> {
+  const res = await testDb()
+    .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+    .bind(...params)
+    .all<{
+      detail: string;
+    }>();
+  return res.results.map((r) => r.detail);
+}
 
-// ua-tracer-72c: normUa mints a KV key segment, and readers (searchTracesByUa
-// via ?ua=) feed it client-supplied strings. The segment must be capped at the
-// same bound the write side applies, or an oversized filter makes kv.get throw
-// "Key too large". Mutation check: drop the slice in normUa and the oversized
-// assertion fails.
-Deno.test("normUa caps the key segment at MAX_TRACE_UA_CHARS", () => {
-  const capped = normUa("A".repeat(5000));
-  if (capped !== "a".repeat(MAX_TRACE_UA_CHARS)) {
-    throw new Error(`normUa segment length ${capped.length}, want ${MAX_TRACE_UA_CHARS}`);
-  }
-  if (uaAggKey("A".repeat(5000))[1] !== capped) throw new Error("uaAggKey did not inherit the cap");
-  // A stored-length UA is untouched by the cap.
-  const normal = "x".repeat(MAX_TRACE_UA_CHARS);
-  if (normUa(normal) !== normal) throw new Error("normUa truncated a within-bounds UA");
-});
-
-Deno.test("index keys carry their reverse-timestamp segment in a fixed width", () => {
-  const r = recentIndexKey(1700000000000, "abc");
-  if (r[0] !== "recent" || r[2] !== "abc") throw new Error(JSON.stringify(r));
-  if (r[1].length !== 20) throw new Error(`reverse key width ${r[1].length}`);
-
-  const u = uaIndexKey("MyBot/1", 1700000000000, "abc");
-  if (u[0] !== "ua" || u[1] !== "mybot/1" || u[3] !== "abc") throw new Error(JSON.stringify(u));
-
-  const a = uaAggKey("MyBot/1");
-  if (a[0] !== "ua-agg" || a[1] !== "mybot/1") throw new Error(JSON.stringify(a));
-});
-
-Deno.test("a newer trace sorts before an older one under the same prefix", () => {
-  const older = recentIndexKey(1000, "a").join("|");
-  const newer = recentIndexKey(2000, "b").join("|");
-  if (!(newer < older)) throw new Error(`reverse keys not newest-first: ${newer} !< ${older}`);
-
-  const uaOlder = uaIndexKey("U", 1000, "a").join("|");
-  const uaNewer = uaIndexKey("U", 2000, "b").join("|");
-  if (!(uaNewer < uaOlder)) throw new Error(`ua index not newest-first: ${uaNewer} !< ${uaOlder}`);
-});
-
-Deno.test("kv.list over the recent index yields traces newest-first", async () => {
-  await clearKv();
-  const kv = await testKv();
-  const stats = (id: string, ts: number): TraceStats => ({
-    id,
-    ts,
-    ua: "OrderBot/1",
-    ip: "1.1.1.1",
-    assetCount: 0,
-    jsRan: false,
-    kinds: [],
+describe("unit_keys", () => {
+  beforeEach(async () => {
+    await clearDb();
   });
-  for (const [id, ts] of [["old", 1000], ["mid", 2000], ["new", 3000]] as const) {
-    await kv.set(recentIndexKey(ts, id), stats(id, ts));
-  }
-  const seen: string[] = [];
-  for await (const entry of kv.list<TraceStats>({ prefix: ["recent"] })) {
-    seen.push(entry.value.id);
-  }
-  if (seen.join(",") !== "new,mid,old") throw new Error(`recent order: ${seen.join(",")}`);
-});
 
-Deno.test("UA buckets are case-insensitive, so a filter finds every casing", async () => {
-  await clearKv();
-  const kv = await testKv();
-  for (const [i, ua] of ["CaseBot/1", "casebot/1", "CASEBOT/1"].entries()) {
-    const s: TraceStats = {
-      id: `c${i}`,
-      ts: 1000 + i,
-      ua,
-      ip: "1.1.1.1",
-      assetCount: 0,
-      jsRan: false,
-      kinds: [],
-    };
-    await kv.set(uaIndexKey(ua, s.ts, s.id), s);
-  }
-  let n = 0;
-  for await (const _entry of kv.list({ prefix: ["ua", normUa("CaseBot/1")] })) n++;
-  if (n !== 3) throw new Error(`expected 3 traces in one bucket, got ${n}`);
+  test("normUa lowercases, trims, buckets an empty UA, and caps at MAX_TRACE_UA_CHARS", () => {
+    expect(normUa("  Mozilla/5.0  ")).toBe("mozilla/5.0");
+    expect(normUa("")).toBe("(no user-agent)");
+    expect(normUa("   ")).toBe("(no user-agent)");
+    const capped = normUa("A".repeat(5000));
+    expect(capped).toBe("a".repeat(MAX_TRACE_UA_CHARS));
+    const normal = "x".repeat(MAX_TRACE_UA_CHARS);
+    expect(normUa(normal)).toBe(normal);
+  });
+
+  test("hitIdFor pads nanosecond timestamps to fixed width and adds uniqueness suffix", () => {
+    const older = hitIdFor("trace1", 1_700_000_000_000n * 1_000_000n);
+    const newer = hitIdFor("trace1", 1_700_000_001_000n * 1_000_000n);
+    const dup = hitIdFor("trace1", 1_700_000_001_000n * 1_000_000n);
+    expect(older.startsWith("trace1:0000001700000000000000000:")).toBe(true);
+    expect(older < newer).toBe(true);
+    expect(newer).not.toBe(dup);
+  });
+
+  test("recentTraces yields traces newest-first regardless of insert order", async () => {
+    const db = testDb();
+    for (const [id, ts] of [
+      ["old", 1000],
+      ["new", 3000],
+      ["mid", 2000],
+    ] as const) {
+      await seedTrace(
+        db,
+        { id, ts, ua: "OrderBot/1", ip: "1.1.1.1", method: "GET", headers: {} },
+        { id, ts, ua: "OrderBot/1", ip: "1.1.1.1", assetCount: 0, jsRan: false, kinds: [] },
+      );
+    }
+    const recent = await recentTraces(db, 10);
+    expect(recent.map((r) => r.id)).toEqual(["new", "mid", "old"]);
+  });
+
+  test("searchTracesByUa matches UA buckets case-insensitively", async () => {
+    const env = testEnv();
+    for (const ua of ["CaseBot/1", "casebot/1", "CASEBOT/1"]) {
+      await handler(req("/", { headers: { "user-agent": ua } }), env, connInfo("198.51.100.5"));
+    }
+    const res = await searchTracesByUa(env.DB, "CaseBot/1");
+    expect(res.traces.length).toBe(3);
+  });
+
+  test("EXPLAIN QUERY PLAN confirms primary read/prune paths use explicit D1 indexes", async () => {
+    const cases: Array<{ name: string; sql: string; params: unknown[]; expectedIndex: string }> = [
+      {
+        name: "recentTraces",
+        sql: "SELECT id, ts, ua, ip, verified_json, asset_count, js_ran, kinds_json FROM traces ORDER BY ts DESC, id ASC LIMIT ?",
+        params: [100],
+        expectedIndex: "idx_traces_ts_id",
+      },
+      {
+        name: "queryTraces exact norm_ua",
+        sql: "SELECT id, ts FROM traces WHERE norm_ua = ? ORDER BY ts DESC, id ASC LIMIT ?",
+        params: ["googlebot/2.1", 50],
+        expectedIndex: "idx_traces_norm_ua_ts_id",
+      },
+      {
+        name: "listHits",
+        sql: "SELECT hit_id, trace_id, kind, ts, ua, ip, method, headers_json, timing_json, cookie_sent FROM hits WHERE trace_id = ? ORDER BY ts ASC, hit_id ASC",
+        params: ["trace1"],
+        expectedIndex: "idx_hits_trace_ts",
+      },
+      {
+        name: "recentProbes",
+        sql: "SELECT id, path, ts, ua, ip, method FROM probes WHERE expires_at > ? ORDER BY ts DESC, id ASC LIMIT ?",
+        params: [1000, 200],
+        expectedIndex: "idx_probes_ts",
+      },
+      {
+        name: "pruneExpiredProbes",
+        sql: "DELETE FROM probes WHERE expires_at <= ?",
+        params: [1000],
+        expectedIndex: "idx_probes_expires_at",
+      },
+      {
+        name: "recentSecurityProbes",
+        sql: "SELECT id, path, last_ts FROM security_probes WHERE expires_at > ? ORDER BY last_ts DESC, id ASC LIMIT ?",
+        params: [1000, 100],
+        expectedIndex: "idx_sec_probes_last_ts",
+      },
+      {
+        name: "pruneExpiredSecurityProbes",
+        sql: "DELETE FROM security_probes WHERE expires_at <= ?",
+        params: [1000],
+        expectedIndex: "idx_sec_probes_expires",
+      },
+    ];
+
+    for (const c of cases) {
+      const details = await queryPlanDetails(c.sql, c.params);
+      expect(details.length, c.name).toBeGreaterThan(0);
+      expect(
+        details.some((d) => d.includes(c.expectedIndex) && /USING (?:COVERING )?INDEX/.test(d)),
+        `${c.name} plan was ${JSON.stringify(details)}`,
+      ).toBe(true);
+      expect(
+        details.some((d) => /^SCAN (?:traces|hits|probes|security_probes)$/.test(d.trim())),
+        `${c.name} performed an unindexed full table scan: ${JSON.stringify(details)}`,
+      ).toBe(false);
+    }
+  });
 });

@@ -1,8 +1,11 @@
-# Deno
-.deno/
+# Node / Cloudflare / Wrangler
+node_modules/
+.wrangler/
+dist/
+migration-data/
 *.local
 
-# Local KV store
+# Local SQLite / DB
 *.sqlite
 *.sqlite-*
 kv.db*

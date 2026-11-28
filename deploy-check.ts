@@ -1,32 +1,12 @@
 // Deploy verification: is production serving a revision that carries the build field?
-// (ua-tracer-ajc; the build field itself is ua-tracer-xk5, the deployment that would not roll is
-// ua-tracer-3m1.)
 //
-// WHY: nothing outside Deno Deploy can list revisions, and no project VM holds deployment
-// credentials, so "did my landing reach production?" was answerable only by a human refreshing
-// /api/health and reading the `build` key by eye. That is five minutes of hand-sampling every time
-// someone asks, and it produced the one-night blindness of ua-tracer-3m1: ten landings, no roll, and
-// no way to say so in a repeatable sentence.
+// Reads `/api/health` (`build`, populated on Cloudflare Workers from `CF_VERSION_METADATA.id`)
+// to confirm from outside without credentials whether a newer deployment is serving.
 //
-// WHAT IT ANSWERS, AND WHAT IT DOES NOT: `/api/health` reports `build` straight from the platform's
-// DENO_DEPLOY_BUILD_ID, and every revision merged since ua-tracer-xk5 emits it. So a present key
-// proves a revision NEWER than the last one without it is answering - it does NOT name the git
-// commit, and this tool never claims it does (mapping a build id to a commit happens in the Deno
-// Deploy console). An absent or null key on a readable payload means the revision answering predates
-// the field, or the platform has stopped setting it. UNKNOWN is reported as UNKNOWN rather than
-// guessed at.
-//
-// BOUNDED AND CREDENTIAL-FREE: N samples over T seconds (defaults 5 over 20s), each with a 5s
-// fetch timeout, and a hard ceiling of 300s of total waiting; the endpoint is public, so no token,
-// cookie or console access is involved. Exit codes: 0 a build key is present (CHANGED when --expect
-// was given and it differs), 1 not confirmed (UNCHANGED / NOT-ROLLED / UNKNOWN), 2 usage error.
-//
-// TESTED WITHOUT NETWORK: readHealth, verdict, formatSample and parseArgs are pure, and `check`
-// takes its fetch, clock, sleep and log as arguments, so tests/deploy_check_test.ts drives the whole
-// sampling loop through an injected fetch - the hermetic suites never open a socket.
-//
-//   deno run --allow-net deploy-check.ts
-//   deno run --allow-net deploy-check.ts --samples 10 --interval 6 --expect <build-id>
+//   node deploy-check.ts
+//   node deploy-check.ts --samples 10 --interval 6 --expect <version-id>
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const DEFAULT_URL = "https://uatracer.com/api/health";
 const FETCH_TIMEOUT_MS = 5000;
@@ -35,12 +15,13 @@ const MAX_INTERVAL_SECONDS = 60;
 /** The total wait stays inside the fleet's R1 bound even at the maximums. */
 const MAX_TOTAL_WAIT_MS = 300_000;
 
-export const NOTE = "NOTE: a present build key proves the platform is serving a revision that " +
-  "emits one; it does NOT name the git commit (map the build id to a commit in the Deno Deploy " +
-  "console). An absent or null key means the revision answering predates the build field, or " +
-  "DENO_DEPLOY_BUILD_ID is unset for it.";
+export const NOTE =
+  "NOTE: a present build key proves the platform is serving a revision that " +
+  "emits one; it does NOT name the git commit (map the version id to a commit in the Cloudflare " +
+  "dashboard). An absent or null key means the revision answering predates the build field, or " +
+  "CF_VERSION_METADATA is unset for it.";
 
-export const USAGE = `usage: deno run --allow-net deploy-check.ts [options]
+export const USAGE = `usage: node deploy-check.ts [options]
 
   --samples N     how many times to sample /api/health (1-${MAX_SAMPLES}, default 5)
   --interval S    seconds between samples (0-${MAX_INTERVAL_SECONDS}, default 5)
@@ -50,29 +31,22 @@ export const USAGE = `usage: deno run --allow-net deploy-check.ts [options]
 
 exit: 0 a build key is present  1 not confirmed (UNCHANGED / NOT-ROLLED / UNKNOWN)  2 usage`;
 
-/** How one sample read the payload. `absent` and `null` are both "no build id", and are kept apart
- *  because they mean different things in the response the platform sends. */
 export type SampleReading = "present" | "null" | "absent" | "unreadable";
 
 export type Sample = {
   at: string;
-  /** HTTP status, or 0 when the request itself failed. */
   status: number;
   build: string | null;
   reading: SampleReading;
-  /** Why the reading is what it is, for the evidence line. */
   note?: string;
 };
 
 export type CheckVerdict = {
-  /** The process exit code: 0 only when a build key is present. */
   code: number;
   label: "CHANGED" | "UNCHANGED" | "PRESENT" | "NOT-ROLLED" | "UNKNOWN";
   reason: string;
 };
 
-/** Read one response for what it is. Never throws: a payload this tool cannot parse is `unreadable`,
- *  which is a different answer from "the old revision answered". */
 export function readHealth(status: number, body: string, at: string): Sample {
   if (status !== 200) {
     return { at, status, build: null, reading: "unreadable", note: `http ${status}` };
@@ -118,7 +92,6 @@ export function readHealth(status: number, body: string, at: string): Sample {
   return { at, status, build, reading: "present" };
 }
 
-/** One pasteable line per sample: when, which sample, the status, and what the payload said. */
 export function formatSample(sample: Sample, index: number, total: number): string {
   const status = sample.status === 0 ? "no-response" : `http ${sample.status}`;
   const build = sample.reading === "present" ? `build=${sample.build}` : `build=${sample.reading}`;
@@ -126,8 +99,6 @@ export function formatSample(sample: Sample, index: number, total: number): stri
   return `[${sample.at}] sample ${index}/${total} ${status} ${build}${detail}`;
 }
 
-/** The final answer, from the samples taken. A build key present at any point is what a roll looks
- *  like; with --expect the newest present value is what decides CHANGED from UNCHANGED. */
 export function verdict(samples: Sample[], expected: string | null): CheckVerdict {
   const present = samples.filter((s) => s.reading === "present");
   const latest = present[present.length - 1];
@@ -136,7 +107,8 @@ export function verdict(samples: Sample[], expected: string | null): CheckVerdic
       return {
         code: 0,
         label: "PRESENT",
-        reason: `a build key is present (build=${latest.build}); pass --expect <build> to tell ` +
+        reason:
+          `a build key is present (build=${latest.build}); pass --expect <build> to tell ` +
           `CHANGED from UNCHANGED`,
       };
     }
@@ -153,21 +125,23 @@ export function verdict(samples: Sample[], expected: string | null): CheckVerdic
       reason: `build=${latest.build}, which differs from --expect ${expected}`,
     };
   }
-  const readable =
-    samples.filter((s) => s.reading === "absent" || s.reading === "null" || s.reading === "present")
-      .length;
+  const readable = samples.filter(
+    (s) => s.reading === "absent" || s.reading === "null" || s.reading === "present",
+  ).length;
   if (readable === 0) {
     return {
       code: 1,
       label: "UNKNOWN",
-      reason: `none of the ${samples.length} sample(s) could be read - check the URL and the ` +
+      reason:
+        `none of the ${samples.length} sample(s) could be read - check the URL and the ` +
         `network; this is not evidence of an old revision`,
     };
   }
   return {
     code: 1,
     label: "NOT-ROLLED",
-    reason: `${readable} of ${samples.length} sample(s) were readable and none carried a build ` +
+    reason:
+      `${readable} of ${samples.length} sample(s) were readable and none carried a build ` +
       `key - the revision answering emits no build field, or the platform stopped setting it`,
   };
 }
@@ -181,7 +155,6 @@ export type ParsedArgs = {
 
 export type Parsed = { args: ParsedArgs } | { error: string };
 
-/** Pure, so the bounds are testable: the loop is bounded by construction, not by the caller. */
 export function parseArgs(argv: string[]): Parsed {
   const args: ParsedArgs = {
     url: DEFAULT_URL,
@@ -236,8 +209,9 @@ export function parseArgs(argv: string[]): Parsed {
   }
   if (args.intervalMs * (args.samples - 1) > MAX_TOTAL_WAIT_MS) {
     return {
-      error: `--samples ${args.samples} with --interval ${args.intervalMs / 1000} would wait ` +
-        `${args.intervalMs * (args.samples - 1) / 1000}s, over the ${MAX_TOTAL_WAIT_MS / 1000}s ` +
+      error:
+        `--samples ${args.samples} with --interval ${args.intervalMs / 1000} would wait ` +
+        `${(args.intervalMs * (args.samples - 1)) / 1000}s, over the ${MAX_TOTAL_WAIT_MS / 1000}s ` +
         `ceiling`,
     };
   }
@@ -245,15 +219,12 @@ export function parseArgs(argv: string[]): Parsed {
 }
 
 export type CheckOptions = ParsedArgs & {
-  /** Narrower than `typeof fetch` so a fake needs only the two arguments this call passes. */
   fetchImpl: (url: string, init: RequestInit) => Promise<Response>;
   sleep: (ms: number) => Promise<void>;
   now: () => Date;
   log: (line: string) => void;
 };
 
-/** Sample, report one line per sample, and return the verdict. Everything it touches outside its
- *  arguments is injected, which is what lets the test drive it with no network. */
 export async function check(opts: CheckOptions): Promise<CheckVerdict> {
   const samples: Sample[] = [];
   for (let i = 1; i <= opts.samples; i++) {
@@ -284,20 +255,26 @@ export async function check(opts: CheckOptions): Promise<CheckVerdict> {
   return result;
 }
 
-if (import.meta.main) {
-  const parsed = parseArgs(Deno.args);
+const isMainModule =
+  typeof process !== "undefined" &&
+  Array.isArray(process.argv) &&
+  Boolean(process.argv[1]) &&
+  resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isMainModule) {
+  const parsed = parseArgs(process.argv.slice(2));
   if ("error" in parsed) {
     console.error(`deploy-check: ${parsed.error}`);
     console.error(USAGE);
-    Deno.exitCode = 2;
+    process.exitCode = 2;
   } else {
     const result = await check({
       ...parsed.args,
       fetchImpl: fetch,
-      sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+      sleep: (ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms)),
       now: () => new Date(),
       log: (line) => console.log(line),
     });
-    Deno.exitCode = result.code;
+    process.exitCode = result.code;
   }
 }

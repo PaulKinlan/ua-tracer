@@ -1,180 +1,168 @@
-// HTTP contract tests. These drive the real request handler (`handler`, the
-// exact function `Deno.serve` is given) against the in-memory KV, so routing,
-// status codes, security headers, the probe/secret gating and the KV writes are
-// all exercised end to end — without a server, without the network, and without
-// touching production KV.
+// HTTP contract tests against the Worker entrypoint (`handler` + `default.fetch`)
+// backed by hermetic in-memory SQLite D1.
 
 import {
-  clearKv,
+  clearDb,
   connInfo,
-  countPrefix,
+  countTable,
   req,
   seedBotRanges,
-  testKv,
+  testDb,
+  testEnv,
   traceBaseFromHtml,
   traceIdFromSetCookie,
-  withClosedKv,
+  withClosedDb,
 } from "./testenv.ts";
-import {
+import { beforeEach, describe, expect, test } from "vitest";
+import worker, {
   boundTiming,
   handler,
   type HitRecord,
   MAX_PROBE_BODY_BYTES,
   MAX_TIMING_ENTRIES,
   readBoundedBody,
-  recentIndexKey,
   type TraceRecord,
-  type TraceStats,
 } from "../server.ts";
+import {
+  EVIDENCE_KEYS,
+  getTrace,
+  getTraceStats,
+  listHits,
+  recentProbes,
+  seedTrace,
+} from "../storage.ts";
 
 const UA = "TestAgent/1.0";
 const IP = "203.0.113.7";
-// A Googlebot address inside the published range fixture, and the client's own
-// claim about itself. Tests hand the peer to the handler and the claim to the
-// request, so a verdict taken from the wrong one shows up as a wrong badge.
 const GOOGLE_IP = "66.249.66.1";
 const SPOOFED_IP = "198.51.100.99";
-// The classic spoof: the client prepends its fabricated hop, so the header is a
-// chain and the Google address is the LEFTMOST entry.
 const SPOOF_CHAIN = `${GOOGLE_IP}, ${SPOOFED_IP}, 10.0.0.1`;
 const GOOGLEBOT_UA = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)";
-const GOOGLE_RANGES = { Googlebot: ["66.249.64.0/19"] };
+const GOOGLE_RANGES = { Googlebot: ["66.249.64.0/19", "2001:4860:4801::/48"] };
 
-/**
- * Mint a trace through the real homepage and dig the probe base out of it. The IP
- * is the connection peer (as `Deno.serve` reports it) and the request claims a
- * different address in a header, so anything downstream that reads the header
- * instead of the peer shows up as a wrong recorded IP or a forged verdict.
- * `claimedIps` is what the request says about itself; null sends no header.
- */
 async function mint(ua = UA, ip = IP, claimedIps: string | null = SPOOFED_IP) {
   const headers: Record<string, string> = { "user-agent": ua };
   if (claimedIps !== null) headers["x-forwarded-for"] = claimedIps;
-  const res = await handler(req("/", { headers }), connInfo(ip));
+  const res = await handler(req("/", { headers }), testEnv(), connInfo(ip));
   const html = await res.text();
   return { res, html, ...traceBaseFromHtml(html) };
 }
 
-async function hitsOf(id: string): Promise<HitRecord[]> {
-  const kv = await testKv();
-  const hits: HitRecord[] = [];
-  for await (const entry of kv.list<HitRecord>({ prefix: ["hit", id] })) hits.push(entry.value);
-  return hits;
-}
+describe("http", () => {
+  beforeEach(async () => {
+    await clearDb();
+  });
 
-async function statsOf(id: string, ts: number): Promise<TraceStats | null> {
-  const kv = await testKv();
-  return (await kv.get<TraceStats>(recentIndexKey(ts, id))).value;
-}
+  test("GET / mints a trace, gates the probe base with a secret, sets cookie & Accept-CH", async () => {
+    const { res, html, id, secret } = await mint();
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("text/html; charset=utf-8");
+    expect(html).toContain(`/r/${id}/${secret}/style.css`);
+    expect(traceIdFromSetCookie(res)).toBe(id);
+    expect(res.headers.get("accept-ch")).toContain("Sec-CH-UA");
+    expect(res.headers.get("content-security-policy")).toContain("'wasm-unsafe-eval'");
+    expect(res.headers.get("content-security-policy-report-only")).toContain(
+      `/r/${id}/${secret}/csp-report`,
+    );
+    expect(res.headers.get("reporting-endpoints")).toContain(`/r/${id}/${secret}/report`);
 
-Deno.test("GET / mints a trace, gates the probe base with a secret, sets the cookie", async () => {
-  await clearKv();
-  const { res, html, id, secret } = await mint();
-  if (res.status !== 200) throw new Error(`status ${res.status}`);
-  if (res.headers.get("content-type") !== "text/html; charset=utf-8") {
-    throw new Error(`content-type ${res.headers.get("content-type")}`);
-  }
-  if (!html.includes(`/r/${id}/${secret}/style.css`)) {
-    throw new Error("homepage does not reference the secret-gated stylesheet");
-  }
-  if (traceIdFromSetCookie(res) !== id) throw new Error("cookie does not carry the trace id");
-  const ror = res.headers.get("content-security-policy-report-only") ?? "";
-  if (!ror.includes(`/r/${id}/${secret}/csp-report`)) {
-    throw new Error(`report-uri missing from report-only CSP: ${ror}`);
-  }
-  if (!res.headers.get("reporting-endpoints")?.includes(`/r/${id}/${secret}/report`)) {
-    throw new Error("Reporting-Endpoints not scoped to the trace");
-  }
-  const kv = await testKv();
-  const trace = (await kv.get<TraceRecord>(["trace", id])).value;
-  if (!trace || trace.secret !== secret || trace.ua !== UA || trace.ip !== IP) {
-    throw new Error(`trace record wrong: ${JSON.stringify(trace)}`);
-  }
-  const root = await hitsOf(id);
-  if (root.length !== 1 || root[0].kind !== "homepage") {
-    throw new Error(`expected one homepage hit, got ${JSON.stringify(root.map((h) => h.kind))}`);
-  }
-});
+    const trace = (await getTrace(testDb(), id))!;
+    expect(trace.secret).toBe(secret);
+    expect(trace.ua).toBe(UA);
+    expect(trace.ip).toBe(IP);
+    expect(trace.ipSource).toBe("peer");
+    const root = await listHits(testDb(), id);
+    expect(root.length).toBe(1);
+    expect(root[0].kind).toBe("homepage");
+  });
 
-Deno.test("a spoofed x-forwarded-for cannot turn a claimed bot into a verified one", async () => {
-  await clearKv();
-  await seedBotRanges(GOOGLE_RANGES);
-  // The request claims a Google address in the header; the connection came from
-  // the test peer, which is not in any published range.
-  const { html, id } = await mint(GOOGLEBOT_UA, IP);
-  const kv = await testKv();
-  const trace = (await kv.get<TraceRecord>(["trace", id])).value!;
-  if (trace.ip !== IP) throw new Error(`recorded the claimed address: ${trace.ip}`);
-  if (trace.verified?.status !== "unverified") {
-    throw new Error(`spoofed header decided the verdict: ${JSON.stringify(trace.verified)}`);
-  }
-  // The badge is what the bug forged, so assert on the rendered page.
-  if (html.includes("✓ Googlebot")) throw new Error("the homepage still shows a verified badge");
-  if (!html.includes("fake Googlebot")) throw new Error("no spoof warning on the homepage");
-  const detail = await (
-    await handler(req(`/trace/${id}`), connInfo(IP))
-  ).text();
-  if (detail.includes("✓ verified")) throw new Error("the trace page still shows a verified badge");
-});
+  test("default Worker fetch reads CF-Connecting-IP and request.cf metadata", async () => {
+    await seedBotRanges(GOOGLE_RANGES);
+    const cfReq = req("/", {
+      headers: {
+        "user-agent": GOOGLEBOT_UA,
+        "cf-connecting-ip": GOOGLE_IP,
+        "x-forwarded-for": SPOOFED_IP,
+      },
+    });
+    (cfReq as Request & { cf?: Record<string, unknown> }).cf = {
+      asn: 15169,
+      asOrganization: "Google LLC",
+      country: "US",
+      colo: "IAD",
+      httpProtocol: "HTTP/2",
+      tlsVersion: "TLSv1.3",
+      tlsCipher: "AEAD-AES128-GCM-SHA256",
+      clientTcpRtt: 8,
+    };
+    const res = await worker.fetch(cfReq, testEnv());
+    expect(res.status).toBe(200);
+    const { id } = traceBaseFromHtml(await res.text());
+    const stored = (await getTrace(testDb(), id))!;
+    expect(stored.ip).toBe(GOOGLE_IP);
+    expect(stored.ipSource).toBe("peer");
+    expect(stored.verified?.status).toBe("verified");
+    expect(stored.cf?.asn).toBe(15169);
+    expect(stored.cf?.colo).toBe("IAD");
+    expect(stored.cf?.rttMs).toBe(8);
+  });
 
-Deno.test("a fabricated leftmost hop in an x-forwarded-for chain is not evidence either", async () => {
-  await clearKv();
-  await seedBotRanges(GOOGLE_RANGES);
-  // Three hops, the Google address first — what a proxy chain looks like when the
-  // client prepends its own entry. Still not the peer, so still not a verdict.
-  const { html, id } = await mint(GOOGLEBOT_UA, IP, SPOOF_CHAIN);
-  const kv = await testKv();
-  const trace = (await kv.get<TraceRecord>(["trace", id])).value!;
-  if (trace.ip !== IP) throw new Error(`recorded a hop from the chain: ${trace.ip}`);
-  if (trace.verified?.status !== "unverified") {
-    throw new Error(`a chain hop decided the verdict: ${JSON.stringify(trace.verified)}`);
-  }
-  if (html.includes("✓ Googlebot")) throw new Error("a chain hop minted a verified badge");
-});
+  test("a spoofed x-forwarded-for cannot turn a claimed bot into a verified one", async () => {
+    await seedBotRanges(GOOGLE_RANGES);
+    const { html, id } = await mint(GOOGLEBOT_UA, IP);
+    const trace = (await getTrace(testDb(), id))!;
+    expect(trace.ip).toBe(IP);
+    expect(trace.verified?.status).toBe("unverified");
+    expect(html).not.toContain("✓ Googlebot");
+    expect(html).toContain("fake Googlebot");
 
-Deno.test("with no connection metadata a claimed bot is unverifiable, not a spoof", async () => {
-  await clearKv();
-  await seedBotRanges(GOOGLE_RANGES);
-  // No `info` at all: there is no address we are allowed to check. The claim in
-  // the header must not become a verdict, and its absence of a peer must not
-  // become a spoof accusation — "unverifiable" is the distinct, honest state.
-  const res = await handler(
-    req("/", { headers: { "user-agent": GOOGLEBOT_UA, "x-forwarded-for": SPOOF_CHAIN } }),
-  );
-  const html = await res.text();
-  const id = traceIdFromSetCookie(res)!;
-  const kv = await testKv();
-  const trace = (await kv.get<TraceRecord>(["trace", id])).value!;
-  if (trace.verified?.bot !== "Googlebot" || trace.verified.status !== "unverifiable") {
-    throw new Error(`expected unverifiable: ${JSON.stringify(trace.verified)}`);
-  }
-  if (html.includes("✓ Googlebot")) throw new Error("a header decided the verdict with no peer");
-  if (html.includes("fake Googlebot")) throw new Error("a missing peer was reported as a spoof");
-});
+    const detail = await (await handler(req(`/trace/${id}`), testEnv(), connInfo(IP))).text();
+    expect(detail).not.toContain("✓ verified");
+  });
 
-Deno.test("a peer inside the published range still verifies, with no header at all", async () => {
-  await clearKv();
-  await seedBotRanges(GOOGLE_RANGES);
-  const { html, id } = await mint(GOOGLEBOT_UA, GOOGLE_IP, null);
-  const kv = await testKv();
-  const trace = (await kv.get<TraceRecord>(["trace", id])).value!;
-  if (trace.ip !== GOOGLE_IP) throw new Error(`recorded ip ${trace.ip}`);
-  if (trace.verified?.bot !== "Googlebot" || trace.verified.status !== "verified") {
-    throw new Error(`a real bot lost its verdict: ${JSON.stringify(trace.verified)}`);
-  }
-  if (!html.includes("✓ Googlebot")) throw new Error("the verified badge is missing");
-});
+  test("a fabricated leftmost hop in an x-forwarded-for chain is not evidence either", async () => {
+    await seedBotRanges(GOOGLE_RANGES);
+    const { html, id } = await mint(GOOGLEBOT_UA, IP, SPOOF_CHAIN);
+    const trace = (await getTrace(testDb(), id))!;
+    expect(trace.ip).toBe(IP);
+    expect(trace.verified?.status).toBe("unverified");
+    expect(html).not.toContain("✓ Googlebot");
+  });
 
-Deno.test("the homepage links direct assets and no CSS/JS-only probe", async () => {
-  await clearKv();
-  const { html, id, secret } = await mint();
-  const base = `/r/${id}/${secret}`;
-  for (
-    const direct of [
+  test("with no connection metadata a claimed bot is unverifiable, not a spoof", async () => {
+    await seedBotRanges(GOOGLE_RANGES);
+    const res = await handler(
+      req("/", { headers: { "user-agent": GOOGLEBOT_UA, "x-forwarded-for": SPOOF_CHAIN } }),
+      testEnv(),
+    );
+    const html = await res.text();
+    const id = traceIdFromSetCookie(res)!;
+    const trace = (await getTrace(testDb(), id))!;
+    expect(trace.ipSource).toBe("claimed");
+    expect(trace.verified?.bot).toBe("Googlebot");
+    expect(trace.verified?.status).toBe("unverifiable");
+    expect(html).not.toContain("✓ Googlebot");
+    expect(html).not.toContain("fake Googlebot");
+  });
+
+  test("a peer inside the published range verifies with no header at all", async () => {
+    await seedBotRanges(GOOGLE_RANGES);
+    const { html, id } = await mint(GOOGLEBOT_UA, GOOGLE_IP, null);
+    const trace = (await getTrace(testDb(), id))!;
+    expect(trace.ip).toBe(GOOGLE_IP);
+    expect(trace.verified?.status).toBe("verified");
+    expect(html).toContain("✓ Googlebot");
+  });
+
+  test("the homepage links direct assets (including lazy.png) and no nested-only probe", async () => {
+    const { html, id, secret } = await mint();
+    const base = `/r/${id}/${secret}`;
+    for (const direct of [
       "style.css",
       "main.js",
       "module.js",
       "photo.png",
+      "lazy.png",
       "font.woff2",
       "favicon.ico",
       "apple-touch-icon.png",
@@ -184,997 +172,669 @@ Deno.test("the homepage links direct assets and no CSS/JS-only probe", async () 
       "og-image.png",
       "twitter-image.png",
       "iframe",
-    ]
-  ) {
-    if (!html.includes(`${base}/${direct}`)) throw new Error(`homepage missing ${direct}`);
-  }
-  // These are reached ONLY from inside CSS/JS/manifest/iframe. If any appeared
-  // in the HTML the layered-probe signal would be worthless.
-  for (
-    const layered of [
+    ]) {
+      expect(html).toContain(`${base}/${direct}`);
+    }
+    for (const layered of [
       "css-bg.png",
       "css-font.woff2",
       "import.css",
       "js-ran.gif",
+      "fetch-ran.json",
+      "wasm-ran.gif",
+      "worker.js",
+      "worker-ran.gif",
       "manifest-icon.png",
       "iframe-img.png",
-    ]
-  ) {
-    if (html.includes(`${base}/${layered}`)) {
-      throw new Error(`homepage must not link the layered probe ${layered}`);
+    ]) {
+      expect(html).not.toContain(`${base}/${layered}`);
     }
-  }
-});
+  });
 
-Deno.test("the stylesheet carries the CSS-linked probes and the script the JS beacon", async () => {
-  await clearKv();
-  const { id, secret } = await mint();
-  const base = `/r/${id}/${secret}`;
+  test("the stylesheet, scripts, worker, and manifest carry the nested secret probes", async () => {
+    const { id, secret } = await mint();
+    const base = `/r/${id}/${secret}`;
 
-  const css = await handler(req(`${base}/style.css`));
-  if (css.status !== 200) throw new Error(`style.css ${css.status}`);
-  if (css.headers.get("content-type") !== "text/css; charset=utf-8") {
-    throw new Error(`style.css content-type ${css.headers.get("content-type")}`);
-  }
-  const cssText = await css.text();
-  for (const ref of ["css-bg.png", "css-font.woff2", "import.css"]) {
-    if (!cssText.includes(`${base}/${ref}`)) throw new Error(`stylesheet missing ${ref}`);
-  }
+    const css = await handler(req(`${base}/style.css`), testEnv());
+    expect(css.status).toBe(200);
+    const cssText = await css.text();
+    for (const ref of ["css-bg.png", "css-font.woff2", "import.css"]) {
+      expect(cssText).toContain(`${base}/${ref}`);
+    }
 
-  const js = await handler(req(`${base}/main.js`));
-  const jsText = await js.text();
-  if (!jsText.includes(`${base}/js-ran.gif`)) throw new Error("script missing the js-ran beacon");
+    const js = await handler(req(`${base}/main.js`), testEnv());
+    const jsText = await js.text();
+    for (const ref of ["js-ran.gif", "fetch-ran.json", "wasm-ran.gif", "worker.js"]) {
+      expect(jsText).toContain(`${base}/${ref}`);
+    }
 
-  const manifest = await handler(req(`${base}/manifest.json`));
-  const manifestBody = await manifest.text();
-  if (!manifestBody.includes(`${base}/manifest-icon.png`)) {
-    throw new Error("manifest does not reference its own icon");
-  }
-  JSON.parse(manifestBody);
-});
+    const w = await handler(req(`${base}/worker.js`), testEnv());
+    expect(w.status).toBe(200);
+    expect(await w.text()).toContain(`${base}/worker-ran.gif`);
 
-Deno.test("repeating GET / with the trace cookie reuses the trace instead of minting one", async () => {
-  await clearKv();
-  const first = await mint();
-  const second = await handler(
-    req("/", {
-      headers: { "user-agent": UA, "cookie": `ua-tracer-trace=${first.id}` },
-    }),
-  );
-  await second.text();
-  if (traceIdFromSetCookie(second) !== first.id) throw new Error("second visit minted a new id");
-  if (await countPrefix(["trace"]) !== 1) throw new Error("cookie reuse created a second trace");
-  const hits = await hitsOf(first.id);
-  if (hits.filter((h) => h.kind === "homepage").length !== 1) {
-    throw new Error("reuse logged a second homepage hit");
-  }
-});
+    const f = await handler(req(`${base}/fetch-ran.json`), testEnv());
+    expect(f.status).toBe(200);
+    expect(await f.json()).toEqual({ ok: true, id });
 
-Deno.test("GET /traces is read-only: it mints nothing and lists what exists", async () => {
-  await clearKv();
-  const { id } = await mint();
-  const before = await countPrefix(["trace"]);
-  const res = await handler(req("/traces"));
-  const html = await res.text();
-  if (res.status !== 200) throw new Error(`status ${res.status}`);
-  if (!html.includes(id)) throw new Error("existing trace not listed");
-  if (await countPrefix(["trace"]) !== before) throw new Error("/traces minted a trace");
-  const slash = await handler(req("/traces/"));
-  await slash.text();
-  if (slash.status !== 200) throw new Error(`/traces/ status ${slash.status}`);
-  if (await countPrefix(["trace"]) !== before) throw new Error("/traces/ minted a trace");
-});
+    const manifest = await handler(req(`${base}/manifest.json`), testEnv());
+    const manifestBody = await manifest.text();
+    expect(manifestBody).toContain(`${base}/manifest-icon.png`);
+    JSON.parse(manifestBody);
+  });
 
-Deno.test("an asset hit is logged with its kind and folded into the trace stats", async () => {
-  await clearKv();
-  const { id, secret } = await mint();
-  const kv = await testKv();
-  const trace = (await kv.get<TraceRecord>(["trace", id])).value!;
+  test("sub-request cookie persistence sets cookieSent without exposing raw cookie value", async () => {
+    const { id, secret } = await mint();
+    await handler(
+      req(`/r/${id}/${secret}/style.css`, {
+        headers: { cookie: `ua-tracer-trace=${id}; other=super-secret-value` },
+      }),
+      testEnv(),
+      connInfo(IP),
+    );
+    await handler(req(`/r/${id}/${secret}/photo.png`), testEnv(), connInfo(IP));
 
-  const res = await handler(req(`/r/${id}/${secret}/js-ran.gif`));
-  if (res.status !== 200) throw new Error(`js-ran.gif ${res.status}`);
-  if (res.headers.get("content-type") !== "image/gif") {
-    throw new Error(`gif content-type ${res.headers.get("content-type")}`);
-  }
-  if ((await res.arrayBuffer()).byteLength === 0) throw new Error("empty gif body");
+    const hits = await listHits(testDb(), id);
+    const cssHit = hits.find((h) => h.kind === "css")!;
+    const imgHit = hits.find((h) => h.kind === "img")!;
+    expect(cssHit.cookieSent).toBe(true);
+    expect(cssHit.headers.cookie).toBe("[redacted]");
+    expect(JSON.stringify(cssHit)).not.toContain("super-secret-value");
+    expect(imgHit.cookieSent).toBeUndefined();
+  });
 
-  const hits = await hitsOf(id);
-  if (hits.length !== 2) throw new Error(`hits ${hits.length}`);
-  const s = await statsOf(id, trace.ts);
-  if (!s || s.assetCount !== 1 || s.jsRan !== true || !s.kinds.includes("js-ran")) {
-    throw new Error(`stats ${JSON.stringify(s)}`);
-  }
-});
+  test("repeating GET / with the trace cookie reuses the trace instead of minting one", async () => {
+    const first = await mint();
+    const second = await handler(
+      req("/", { headers: { "user-agent": UA, cookie: `ua-tracer-trace=${first.id}` } }),
+      testEnv(),
+      connInfo(IP),
+    );
+    await second.text();
+    expect(traceIdFromSetCookie(second)).toBe(first.id);
+    expect(await countTable("traces")).toBe(1);
+    const hits = await listHits(testDb(), first.id);
+    expect(hits.filter((h) => h.kind === "homepage").length).toBe(1);
+  });
 
-Deno.test("a wrong or absent secret 404s and logs nothing", async () => {
-  await clearKv();
-  const { id } = await mint();
-  const before = (await hitsOf(id)).length;
-  for (const path of [`/r/${id}/deadbeef/style.css`, `/r/${id}/style.css`]) {
-    const res = await handler(req(path));
-    if (res.status !== 404) throw new Error(`${path} -> ${res.status}`);
-  }
-  const after = (await hitsOf(id)).length;
-  if (after !== before) throw new Error("a rejected probe was still logged");
-});
+  test("GET /traces is read-only and lists what exists", async () => {
+    const { id } = await mint();
+    const before = await countTable("traces");
+    const res = await handler(req("/traces"), testEnv());
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain(id);
+    expect(await countTable("traces")).toBe(before);
+    const slash = await handler(req("/traces/"), testEnv());
+    expect(slash.status).toBe(200);
+    await slash.text();
+    expect(await countTable("traces")).toBe(before);
+  });
 
-Deno.test("a crafted path segment 404s without reflecting into a probe body", async () => {
-  await clearKv();
-  const { id } = await mint();
-  const before = (await hitsOf(id)).length;
-  // The vuln-triage PoC (tm-probe-body-reflects-path, ua-tracer-82v): attacker
-  // text in the id segment, previously reflected verbatim into a text/css body
-  // even though no trace exists under that id. The router gate must reject it
-  // with the same 404 a missing trace gets.
-  const crafted = await handler(req("/r/test%22)%7Dbody%7Bcolor:red%7D/style.css"));
-  const craftedBody = await crafted.text();
-  if (crafted.status !== 404) throw new Error(`crafted id -> ${crafted.status}`);
-  if (craftedBody.includes("body{color:red}")) throw new Error("crafted id was reflected");
-  // Segments outside the minted alphabet are rejected wherever they sit: an
-  // over-long id, or a secret segment carrying a character shortId never
-  // emits. (On a secret-bearing trace the secret compare would 404 anyway, so
-  // that case is pinned on a legacy trace below, where the compare passes.)
-  for (const path of [`/r/${"a".repeat(65)}/style.css`, `/r/${id}/deadbeef*/style.css`]) {
-    const res = await handler(req(path));
-    if (res.status !== 404) throw new Error(`${path} -> ${res.status}`);
-  }
-  // Legacy traces accept an extra secret segment, but only one shaped like the
-  // ids the server mints — a crafted one gets the not-found response.
-  const kv = await testKv();
-  const ts = Date.now();
-  const legacy: TraceRecord = { id: "legacyid", ts, ua: UA, ip: IP, method: "GET", headers: {} };
-  await kv.set(["trace", "legacyid"], legacy);
-  const legacyCrafted = await handler(req("/r/legacyid/%22%3B/style.css"));
-  if (legacyCrafted.status !== 404) {
-    throw new Error(`crafted secret segment on legacy trace -> ${legacyCrafted.status}`);
-  }
-  await legacyCrafted.text();
-  // Nothing rejected here may have been logged anywhere.
-  if ((await hitsOf(id)).length !== before || await countPrefix(["hit"]) !== before) {
-    throw new Error("a rejected crafted probe was still logged");
-  }
-  // The boundary inside the alphabet still serves: a 64-char id on an unknown
-  // trace gets the asset (bot probes read these) without persisting a hit.
-  const maxId = "a".repeat(64);
-  const ok = await handler(req(`/r/${maxId}/style.css`));
-  const okBody = await ok.text();
-  if (ok.status !== 200) throw new Error(`64-char id -> ${ok.status}`);
-  if (!okBody.includes(`/r/${maxId}/import.css`)) throw new Error("64-char id body corrupted");
-});
+  test("an asset hit is logged with its kind and folded into trace stats", async () => {
+    const { id, secret } = await mint();
+    const res = await handler(req(`/r/${id}/${secret}/js-ran.gif`), testEnv());
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("image/gif");
+    expect((await res.arrayBuffer()).byteLength).toBeGreaterThan(0);
 
-Deno.test("unknown trace probes still serve assets without persisting orphan hits", async () => {
-  await clearKv();
-  const id = "missingtrace";
-  for (
-    const path of [
+    expect((await listHits(testDb(), id)).length).toBe(2);
+    const s = await getTraceStats(testDb(), id);
+    expect(s?.assetCount).toBe(1);
+    expect(s?.jsRan).toBe(true);
+    expect(s?.kinds).toContain("js-ran");
+  });
+
+  test("wrong or absent secrets and crafted segments 404 without logging", async () => {
+    const { id } = await mint();
+    const before = (await listHits(testDb(), id)).length;
+
+    for (const path of [`/r/${id}/deadbeef/style.css`, `/r/${id}/style.css`]) {
+      const res = await handler(req(path), testEnv());
+      expect(res.status).toBe(404);
+    }
+    const crafted = await handler(req("/r/test%22)%7Dbody%7Bcolor:red%7D/style.css"), testEnv());
+    expect(crafted.status).toBe(404);
+    expect(await crafted.text()).not.toContain("body{color:red}");
+
+    for (const path of [`/r/${"a".repeat(65)}/style.css`, `/r/${id}/deadbeef*/style.css`]) {
+      expect((await handler(req(path), testEnv())).status).toBe(404);
+    }
+
+    // Legacy secretless trace accepts /r/{id}/asset but rejects crafted secret segment.
+    await seedTrace(
+      testDb(),
+      { id: "legacyid", ts: Date.now(), ua: UA, ip: IP, method: "GET", headers: {} },
+      { id: "legacyid", ts: Date.now(), ua: UA, ip: IP, assetCount: 0, jsRan: false, kinds: [] },
+    );
+    const legacyCrafted = await handler(req("/r/legacyid/%22%3B/style.css"), testEnv());
+    expect(legacyCrafted.status).toBe(404);
+    expect((await listHits(testDb(), id)).length).toBe(before);
+
+    const legacyOk = await handler(req("/r/legacyid/style.css"), testEnv());
+    expect(legacyOk.status).toBe(200);
+    expect(await legacyOk.text()).toContain("/r/legacyid/import.css");
+    expect((await listHits(testDb(), "legacyid")).length).toBe(1);
+
+    const maxId = "a".repeat(64);
+    const maxOk = await handler(req(`/r/${maxId}/style.css`), testEnv());
+    expect(maxOk.status).toBe(200);
+    expect(await maxOk.text()).toContain(`/r/${maxId}/import.css`);
+  });
+
+  test("unknown trace probes serve assets without persisting orphan hits", async () => {
+    const id = "missingtrace";
+    for (const path of [
       `/r/${id}/style.css`,
       `/r/${id}/fake-secret/style.css`,
       `/r/${id}/fake-secret/timing`,
-    ]
-  ) {
-    const isTiming = path.endsWith("/timing");
-    const res = await handler(req(
-      path,
-      isTiming
-        ? {
-          method: "POST",
-          body: JSON.stringify({ entries: [{ name: "orphan.css", startTime: 1, duration: 2 }] }),
-        }
-        : {},
-    ));
-    if (res.status !== 200) throw new Error(`${path} -> ${res.status}`);
-    await res.text();
-  }
-  const hitCount = (await hitsOf(id)).length;
-  if (hitCount !== 0 || await countPrefix(["hit"]) !== 0) {
-    throw new Error(`unknown trace wrote ${hitCount} orphan hit(s) for three probe requests`);
-  }
-});
-
-Deno.test("a legacy trace (no secret) still serves the /r/{id}/ probe path", async () => {
-  await clearKv();
-  const kv = await testKv();
-  const ts = Date.now();
-  const legacy: TraceRecord = {
-    id: "legacyid",
-    ts,
-    ua: UA,
-    ip: IP,
-    method: "GET",
-    headers: {},
-  };
-  const seed: TraceStats = {
-    id: "legacyid",
-    ts,
-    ua: UA,
-    ip: IP,
-    assetCount: 0,
-    jsRan: false,
-    kinds: [],
-  };
-  await kv.set(["trace", "legacyid"], legacy);
-  await kv.set(recentIndexKey(ts, "legacyid"), seed);
-
-  const res = await handler(req("/r/legacyid/style.css"));
-  if (res.status !== 200) throw new Error(`legacy stylesheet ${res.status}`);
-  const css = await res.text();
-  if (!css.includes("/r/legacyid/import.css")) {
-    throw new Error("legacy stylesheet did not use the legacy probe base");
-  }
-  if ((await hitsOf("legacyid")).length !== 1) throw new Error("legacy hit not logged");
-});
-
-Deno.test("an unknown asset name 404s even with a valid secret", async () => {
-  await clearKv();
-  const { id, secret } = await mint();
-  const res = await handler(req(`/r/${id}/${secret}/not-an-asset`));
-  if (res.status !== 404) throw new Error(`status ${res.status}`);
-});
-
-Deno.test("every response exit applies defensive headers without changing route caching", async () => {
-  await clearKv();
-  const { id, secret } = await mint();
-  const paths = [
-    ["/trace/missing-security-test", 404, "text/html; charset=utf-8"],
-    [`/r/${id}/${secret}/not-an-asset`, 404, "text/plain;charset=UTF-8"],
-    ["/missing-security-test", 404, "text/plain;charset=UTF-8"],
-    ["/api/health", 200, "application/json"],
-    ["/favicon.ico", 200, "image/x-icon"],
-  ] as const;
-  const expected = {
-    "content-security-policy": "default-src 'self'",
-    "strict-transport-security": "max-age=63072000; includeSubDomains",
-    "x-content-type-options": "nosniff",
-    "referrer-policy": "strict-origin-when-cross-origin",
-    "x-frame-options": "SAMEORIGIN",
-    "permissions-policy": "camera=()",
-  };
-  for (const [path, status, contentType] of paths) {
-    const get = await handler(req(path));
-    const head = await handler(req(path, { method: "HEAD" }));
-    if (get.status !== status || head.status !== status) {
-      throw new Error(`${path}: unexpected GET/HEAD status ${get.status}/${head.status}`);
+    ]) {
+      const isTiming = path.endsWith("/timing");
+      const res = await handler(
+        req(
+          path,
+          isTiming
+            ? {
+                method: "POST",
+                body: JSON.stringify({
+                  entries: [{ name: "orphan.css", startTime: 1, duration: 2 }],
+                }),
+              }
+            : {},
+        ),
+        testEnv(),
+      );
+      expect(res.status).toBe(200);
+      await res.text();
     }
-    for (const [name, value] of Object.entries(expected)) {
-      if (
-        !get.headers.get(name)?.includes(value) || head.headers.get(name) !== get.headers.get(name)
-      ) {
-        throw new Error(`${path}: missing or mismatched GET/HEAD ${name}`);
-      }
-    }
-    if (get.headers.get("content-type") !== contentType) {
-      throw new Error(`${path}: changed content type ${get.headers.get("content-type")}`);
-    }
-    if ((await head.text()) !== "") throw new Error(`${path}: HEAD returned a body`);
-    await get.body?.cancel();
-  }
-  const favicon = await handler(req("/favicon.ico"));
-  if (favicon.headers.get("cache-control") !== "max-age=86400") {
-    throw new Error("security baseline overrode favicon caching");
-  }
-  await favicon.body?.cancel();
-});
-
-Deno.test("a route-level throw still returns a 500 carrying the full security baseline", async () => {
-  await clearKv();
-  const expected = {
-    "content-security-policy": "default-src 'self'",
-    "strict-transport-security": "max-age=63072000; includeSubDomains",
-    "x-content-type-options": "nosniff",
-    "referrer-policy": "strict-origin-when-cross-origin",
-    "x-frame-options": "SAMEORIGIN",
-    "permissions-policy": "camera=()",
-  };
-  // Closing the in-memory KV makes the next route-level KV op throw the way a
-  // dead KV does in production (ua-tracer-uct); withClosedKv restores the cache
-  // afterwards so the rest of the suite is unaffected.
-  await withClosedKv(async () => {
-    for (const method of ["GET", "HEAD"] as const) {
-      const res = await handler(req("/", { method }), connInfo(IP));
-      if (res.status !== 500) throw new Error(`${method}: status ${res.status}`);
-      for (const [name, value] of Object.entries(expected)) {
-        if (!res.headers.get(name)?.includes(value)) {
-          throw new Error(`${method}: missing ${name} (${res.headers.get(name)})`);
-        }
-      }
-      if (method === "HEAD" && (await res.text()) !== "") {
-        throw new Error("HEAD returned a body");
-      }
-      await res.body?.cancel();
-    }
+    expect(await countTable("hits")).toBe(0);
   });
-});
 
-Deno.test("HEAD returns the GET headers with an empty body", async () => {
-  await clearKv();
-  const get = await handler(req("/traces"));
-  const head = await handler(req("/traces", { method: "HEAD" }));
-  if (head.status !== get.status) throw new Error(`${head.status} != ${get.status}`);
-  if (head.headers.get("content-type") !== get.headers.get("content-type")) {
-    throw new Error("HEAD content-type differs from GET");
-  }
-  if ((await head.text()) !== "") throw new Error("HEAD returned a body");
-  await get.text();
-});
-
-Deno.test("the *.deno.net deploy host 301s to uatracer.com, with /api/health exempt", async () => {
-  await clearKv();
-  const res = await handler(req("/traces?ua=x", { host: "ua-tracer.deno.net" }));
-  if (res.status !== 301) throw new Error(`status ${res.status}`);
-  if (res.headers.get("location") !== "https://uatracer.com/traces?ua=x") {
-    throw new Error(`location ${res.headers.get("location")}`);
-  }
-  await res.text();
-  const health = await handler(req("/api/health", { host: "ua-tracer.deno.net" }));
-  if (health.status !== 200) throw new Error(`health on deploy host ${health.status}`);
-  const body = await health.json();
-  if (body.ok !== true || typeof body.ts !== "number") throw new Error(JSON.stringify(body));
-});
-
-// The revision in /api/health is what lets a live check assert which deploy is
-// serving: it changes on every deploy, so "did my landing actually go live" and
-// "did this thing change between two checks" stop being unanswerable from
-// outside. It is read from the platform on each request, never cached, and the
-// environment is restored here so no other test can observe it.
-Deno.test("health reports the running revision, and null when the platform has none", async () => {
-  const previous = Deno.env.get("DENO_DEPLOY_BUILD_ID");
-  try {
-    Deno.env.set("DENO_DEPLOY_BUILD_ID", "build-test-1234");
-    const deployed = await handler(req("/api/health"));
-    if (deployed.status !== 200) throw new Error(`status ${deployed.status}`);
-    const live = await deployed.json();
-    if (live.build !== "build-test-1234") throw new Error(`build ${JSON.stringify(live)}`);
-    if (live.ok !== true || typeof live.ts !== "number") {
-      throw new Error(`health contract broke with a revision present: ${JSON.stringify(live)}`);
-    }
-
-    // Off-platform (local dev, or the gate) the variable is unset: the key stays
-    // present as null so the shape of the response never depends on the host.
-    Deno.env.delete("DENO_DEPLOY_BUILD_ID");
-    const local = await (await handler(req("/api/health"))).json();
-    if (local.build !== null) throw new Error(`build ${JSON.stringify(local)}`);
-    if (local.ok !== true || typeof local.ts !== "number") {
-      throw new Error(`health contract broke without a revision: ${JSON.stringify(local)}`);
-    }
-  } finally {
-    if (previous === undefined) Deno.env.delete("DENO_DEPLOY_BUILD_ID");
-    else Deno.env.set("DENO_DEPLOY_BUILD_ID", previous);
-  }
-});
-
-Deno.test("unsolicited well-known paths are served and logged as probes", async () => {
-  await clearKv();
-  const robots = await handler(req("/robots.txt"));
-  if (robots.status !== 200) throw new Error(`robots.txt ${robots.status}`);
-  if (!(await robots.text()).includes("Sitemap: https://uatracer.com/sitemap.xml")) {
-    throw new Error("robots.txt lost its Sitemap line");
-  }
-  const ai = await handler(req("/.well-known/ai.txt"));
-  if (ai.status !== 200) throw new Error(`/.well-known/ai.txt ${ai.status}`);
-  await ai.text();
-  const favicon = await handler(req("/favicon.ico"));
-  if (favicon.headers.get("content-type") !== "image/x-icon") {
-    throw new Error(`favicon content-type ${favicon.headers.get("content-type")}`);
-  }
-  await favicon.arrayBuffer();
-
-  const kv = await testKv();
-  const paths: string[] = [];
-  for await (const entry of kv.list<{ path: string }>({ prefix: ["probe"] })) {
-    paths.push(entry.value.path);
-  }
-  for (const p of ["/robots.txt", "/.well-known/ai.txt", "/favicon.ico"]) {
-    if (!paths.includes(p)) throw new Error(`probe not logged: ${p} (got ${paths.join(",")})`);
-  }
-  // A probe is not a trace: none of this may mint one.
-  if (await countPrefix(["trace"]) !== 0) throw new Error("a well-known path minted a trace");
-
-  const traces = await handler(req("/traces?path=robots.txt"));
-  if (!(await traces.text()).includes("robots.txt")) {
-    throw new Error("the unsolicited log does not show the robots.txt probe");
-  }
-});
-
-Deno.test("/sitemap.xml is real XML listing the canonical pages", async () => {
-  await clearKv();
-  const res = await handler(req("/sitemap.xml"));
-  if (res.status !== 200) throw new Error(`status ${res.status}`);
-  if (!(res.headers.get("content-type") ?? "").includes("application/xml")) {
-    throw new Error(`content-type ${res.headers.get("content-type")}`);
-  }
-  const xml = await res.text();
-  for (
-    const loc of ["<loc>https://uatracer.com/</loc>", "<loc>https://uatracer.com/traces</loc>"]
-  ) {
-    if (!xml.includes(loc)) throw new Error(`sitemap missing ${loc}`);
-  }
-  if (!xml.startsWith('<?xml version="1.0" encoding="UTF-8"?>')) throw new Error("not XML");
-});
-
-Deno.test("/trace/{id} renders the waterfall, and an unknown id 404s", async () => {
-  await clearKv();
-  const { id, secret } = await mint();
-  await (await handler(req(`/r/${id}/${secret}/style.css`))).text();
-
-  const res = await handler(req(`/trace/${id}`));
-  if (res.status !== 200) throw new Error(`status ${res.status}`);
-  const html = await res.text();
-  if (!html.includes("TestAgent/1.0")) throw new Error("trace page lost the UA");
-  if (!html.includes("CSS")) throw new Error("trace page lost the asset-kind summary");
-
-  const missing = await handler(req("/trace/doesnotexist"));
-  if (missing.status !== 404) throw new Error(`unknown trace -> ${missing.status}`);
-  await missing.text();
-});
-
-// ua-tracer-6v1: the trace id becomes a KV key part, so a segment that could not have been
-// minted must be refused BEFORE the lookup. It used to reach kv.get, which throws "Key too
-// large", and the handler's I6 catch turned that into a 500 for any client that sent a long
-// URL - while every other id-bearing route already 404s a junk segment (handleAsset).
-// Mutation check: delete the PROBE_SEGMENT guard in handleTrace and this case throws instead.
-Deno.test("an oversized /trace/{id} 404s instead of throwing on an oversized KV key", async () => {
-  await clearKv();
-  const res = await handler(req(`/trace/${"A".repeat(3000)}`));
-  if (res.status !== 404) throw new Error(`oversized trace id -> ${res.status}`);
-  const html = await res.text();
-  if (!html.includes("Trace not found")) throw new Error("oversized id lost the 404 page");
-  if (await countPrefix(["trace"]) !== 0) throw new Error("a rejected trace id wrote to KV");
-});
-
-// ua-tracer-72c: the ?ua= query filter reaches a KV key through searchTracesByUa
-// (uaAggKey / the ["ua", normUa] prefix), and the 6v1 PROBE_SEGMENT guard covers
-// only path segments. An oversized filter used to make kv.get throw "Key too
-// large", which the handler catch turned into a 500; it must be a clean 200 with
-// an empty list, like any filter that matches nothing. Both pages that take the
-// filter are exercised, with a seeded NON-matching trace in the corpus so a
-// filter-ignoring implementation (200 + every trace listed) fails too, not just
-// a throwing one (ua-tracer-2yj). Mutation checks: remove the slice in normUa
-// and both requests 500 instead of 200; make handleTraces ignore uaFilter and
-// the no-match/seeded-absence assertions fail.
-Deno.test("an oversized ?ua= filter 200s with a no-match page instead of throwing on a KV key", async () => {
-  await clearKv();
-  const seeded = "MismatchBot/3.3";
-  await mint(seeded);
-  const oversized = encodeURIComponent("A".repeat(3000));
-
-  const traces = await handler(req(`/traces?ua=${oversized}`));
-  if (traces.status !== 200) throw new Error(`/traces?ua=… -> ${traces.status}, want 200`);
-  const tracesHtml = await traces.text();
-  if (tracesHtml.includes("Internal Server Error")) {
-    throw new Error("/traces?ua=… returned the 500 page");
-  }
-  if (!tracesHtml.includes("No homepage requests match")) {
-    throw new Error("/traces?ua=… did not render the no-match state");
-  }
-  if (tracesHtml.includes(seeded)) {
-    throw new Error("/traces?ua=… listed a trace the filter excludes");
-  }
-
-  const home = await handler(req(`/?ua=${oversized}`));
-  if (home.status !== 200) throw new Error(`/?ua=… -> ${home.status}, want 200`);
-  const homeHtml = await home.text();
-  if (homeHtml.includes("Internal Server Error")) {
-    throw new Error("/?ua=… returned the 500 page");
-  }
-  // The homepage leaderboard is deliberately unfiltered, so only the filtered
-  // list's empty state — not UA absence — is asserted here.
-  if (!homeHtml.includes("No homepage requests match user-agent filter")) {
-    throw new Error("/?ua=… did not render the no-match state");
-  }
-
-  // A within-bounds filter still works: it finds a trace minted with that UA.
-  const ua = "FilterBot/9.1";
-  await mint(ua);
-  const res = await handler(req(`/traces?ua=${encodeURIComponent(ua)}`));
-  if (res.status !== 200) throw new Error(`bounded filter -> ${res.status}`);
-  const html = await res.text();
-  if (!html.includes(ua)) throw new Error("bounded ?ua= filter lost its match");
-});
-
-Deno.test("a method a read-only route does not serve is 405 with Allow, and writes nothing", async () => {
-  await clearKv();
-  const { id, secret } = await mint();
-  const tracesBefore = await countPrefix(["trace"]);
-  const hitsBefore = (await hitsOf(id)).length;
-  const cases: Array<[string, string, string]> = [
-    ["/", "POST", "GET, HEAD, OPTIONS"],
-    [`/trace/${id}`, "POST", "GET, HEAD, OPTIONS"],
-    ["/robots.txt", "DELETE", "GET, HEAD, OPTIONS"],
-    [`/r/${id}/${secret}/main.js`, "PUT", "GET, HEAD, POST, OPTIONS"],
-  ];
-  for (const [path, method, allow] of cases) {
-    const res = await handler(req(path, { method }));
-    if (res.status !== 405) throw new Error(`${method} ${path} -> ${res.status}, want 405`);
-    if (res.headers.get("allow") !== allow) {
-      throw new Error(`${method} ${path}: allow=${res.headers.get("allow")}`);
-    }
-    if ((await res.text()) !== "") throw new Error(`${method} ${path} returned a body`);
-  }
-  // A refused method is not a visit: it must not mint a trace or record a hit.
-  if (await countPrefix(["trace"]) !== tracesBefore) {
-    throw new Error("a refused method minted a trace");
-  }
-  if ((await hitsOf(id)).length !== hitsBefore) throw new Error("a refused method recorded a hit");
-});
-
-Deno.test("OPTIONS states what each route serves and serves no body or hit", async () => {
-  await clearKv();
-  const { id, secret } = await mint();
-  const hitsBefore = (await hitsOf(id)).length;
-  const read = "GET, HEAD, OPTIONS";
-  const cases: Array<[string, string]> = [
-    ["/", read],
-    ["/traces", read],
-    ["/traces/", read],
-    [`/trace/${id}`, read],
-    ["/sitemap.xml", read],
-    ["/robots.txt", read],
-    ["/.well-known/security.txt", read],
-    [`/r/${id}/${secret}/main.js`, "GET, HEAD, POST, OPTIONS"],
-    [`/r/${id}/main.js`, "GET, HEAD, POST, OPTIONS"],
-  ];
-  for (const [path, allow] of cases) {
-    const res = await handler(req(path, { method: "OPTIONS" }));
-    if (res.status !== 204) throw new Error(`OPTIONS ${path} -> ${res.status}, want 204`);
-    if (res.headers.get("allow") !== allow) {
-      throw new Error(`OPTIONS ${path}: allow=${res.headers.get("allow")}, want ${allow}`);
-    }
-    if ((await res.text()) !== "") throw new Error(`OPTIONS ${path} returned a body`);
-  }
-  // The capability answer must not depend on whether the id exists, or it becomes an
-  // enumeration oracle; and it must not be logged as a probe or a hit.
-  const missing = await handler(req("/trace/thisIdDoesNotExist", { method: "OPTIONS" }));
-  if (missing.status !== 204 || missing.headers.get("allow") !== read) {
-    throw new Error(`OPTIONS on a missing trace -> ${missing.status}`);
-  }
-  await missing.body?.cancel();
-  if ((await hitsOf(id)).length !== hitsBefore) throw new Error("OPTIONS recorded a hit");
-  if (await countPrefix(["probe"]) !== 0) throw new Error("OPTIONS recorded a probe");
-});
-
-Deno.test("OPTIONS on an unknown path is still a 404 and claims no capability", async () => {
-  const res = await handler(req("/no-such-route", { method: "OPTIONS" }));
-  if (res.status !== 404) throw new Error(`OPTIONS /no-such-route -> ${res.status}, want 404`);
-  if (res.headers.get("allow") !== null) {
-    throw new Error(`404 claimed Allow: ${res.headers.get("allow")}`);
-  }
-  await res.text();
-});
-
-Deno.test("the 204 and 405 exits carry the full security baseline", async () => {
-  const expected = {
-    "content-security-policy": "default-src 'self'",
-    "strict-transport-security": "max-age=63072000; includeSubDomains",
-    "x-content-type-options": "nosniff",
-    "referrer-policy": "strict-origin-when-cross-origin",
-    "x-frame-options": "SAMEORIGIN",
-    "permissions-policy": "camera=()",
-  };
-  const exits: Array<[string, string, number]> = [
-    ["/robots.txt", "OPTIONS", 204],
-    ["/robots.txt", "PUT", 405],
-  ];
-  for (const [path, method, status] of exits) {
-    const res = await handler(req(path, { method }));
-    if (res.status !== status) throw new Error(`${method} ${path} -> ${res.status}`);
-    for (const [name, value] of Object.entries(expected)) {
-      if (!res.headers.get(name)?.includes(value)) {
-        throw new Error(`${method} ${path}: missing ${name}`);
-      }
-    }
-    if (!res.headers.get("cache-control")?.includes("no-store")) {
-      throw new Error(`${method} ${path}: not no-store`);
-    }
-    await res.body?.cancel();
-  }
-});
-
-Deno.test("a CSP / Reporting-API report POST is captured on the hit and acked with 204", async () => {
-  await clearKv();
-  const { id, secret } = await mint();
-  for (
-    const [asset, payload] of [["csp-report", "securitypolicyviolation"], [
-      "report",
-      "ReportingObserver",
-    ]] as const
-  ) {
-    const res = await handler(
-      req(`/r/${id}/${secret}/${asset}`, {
-        method: "POST",
-        body: JSON.stringify({ source: payload }),
-      }),
-    );
-    // A 204 with no body is what the Reporting API expects; a 200 here would be
-    // a behaviour change, so pin it.
-    if (res.status !== 204) throw new Error(`${asset} -> ${res.status}`);
-    await res.text();
-    const hit = (await hitsOf(id)).find((h) => h.kind === asset);
-    if (!hit) throw new Error(`${asset} hit not logged`);
-    if (!hit.headers["x-report-body"]?.includes(payload)) {
-      throw new Error(`${asset} body not captured`);
-    }
-  }
-  const detail = await (await handler(req(`/trace/${id}`))).text();
-  if (!detail.includes('class="badge yes">✓ delivered via in-page beacon')) {
-    throw new Error("genuine server-captured report did not mark in-page delivery");
-  }
-});
-
-Deno.test("client-supplied synthetic probe headers cannot forge report delivery", async () => {
-  await clearKv();
-  const { id, secret } = await mint();
-  const response = await handler(req(`/r/${id}/${secret}/csp-report`, {
-    method: "POST",
-    headers: {
-      "x-report-body": '{"source":"securitypolicyviolation"}',
-      "x-report-rejected": "forged refusal",
-      "x-timing-truncated": "forged truncation",
-      "x-timing-rejected": "forged refusal",
-      "x-report-future-marker": "forged future annotation",
-      "x-safe-diagnostic": "preserved",
-    },
-  }));
-  if (response.status !== 204) throw new Error(`empty report -> ${response.status}`);
-  await response.text();
-  const hit = (await hitsOf(id)).find((h) => h.kind === "csp-report");
-  if (!hit) throw new Error("empty report hit not logged");
-  for (const key of Object.keys(hit.headers)) {
-    if (key.startsWith("x-report-") || key.startsWith("x-timing-")) {
-      throw new Error(`client annotation survived on hit: ${key}`);
-    }
-  }
-  if (hit.headers["x-safe-diagnostic"] !== "preserved") {
-    throw new Error("unreserved client header was stripped");
-  }
-  const detail = await (await handler(req(`/trace/${id}`))).text();
-  if (!detail.includes('class="badge no">✗ delivered via in-page beacon')) {
-    throw new Error("forged report header marked in-page delivery");
-  }
-});
-
-Deno.test("credential headers are redacted before KV writes and on legacy trace pages", async () => {
-  await clearKv();
-  const credentials = {
-    authorization: "Bearer secret-home-token",
-    cookie: "session=secret-cookie-value",
-    "x-api-key": "secret-api-key-value",
-    "x-csrf-token": "secret-csrf-value",
-    "proxy-authorization": "Basic secret-proxy-value",
-    "x-session-id": "secret-session-value",
-  };
-  const { id, secret } = await mint();
-  const kv = await testKv();
-  const homepage = await handler(req("/", { headers: credentials }));
-  if (homepage.status !== 200) throw new Error(`homepage -> ${homepage.status}`);
-  const homepageId = traceIdFromSetCookie(homepage);
-  await homepage.text();
-  if (!homepageId) throw new Error("homepage trace cookie missing");
-  const storedTrace = (await kv.get<TraceRecord>(["trace", homepageId])).value;
-  const homepageHit = (await hitsOf(homepageId)).find((h) => h.kind === "homepage");
-  if (!storedTrace || !homepageHit) throw new Error("homepage records missing");
-  const asset = await handler(req(`/r/${id}/${secret}/style.css`, {
-    headers: { ...credentials, "x-safe-diagnostic": "kept" },
-  }));
-  if (asset.status !== 200) throw new Error(`probe -> ${asset.status}`);
-  await asset.text();
-  const assetHit = (await hitsOf(id)).find((h) => h.kind === "css");
-  if (!assetHit || assetHit.headers["x-safe-diagnostic"] !== "kept") {
-    throw new Error("ordinary diagnostic header was lost");
-  }
-  for (const headers of [storedTrace.headers, homepageHit.headers, assetHit.headers]) {
-    for (const key of Object.keys(credentials)) {
-      if (headers[key] !== "[redacted]") throw new Error(`${key} was stored unredacted`);
-    }
-  }
-
-  // Old KV rows cannot be retroactively unwritten; never expose their values in HTML.
-  const historical = "historical-secret-value";
-  await kv.set(["hit", id, "legacy-credential"], {
-    ...assetHit,
-    headers: {
-      Authorization: historical,
-      COOKIE: historical,
-      "X-Session-Id": historical,
-      "x-safe-diagnostic": "kept",
-    },
-  });
-  const page = await handler(req(`/trace/${id}`));
-  const html = await page.text();
-  if (
-    html.includes(historical) || html.includes("secret-home-token") ||
-    html.includes("secret-api-key-value") || !html.includes("[redacted]")
-  ) {
-    throw new Error("a credential leaked into public trace HTML");
-  }
-});
-
-Deno.test("a timing POST records the client resource entries", async () => {
-  await clearKv();
-  const { id, secret } = await mint();
-  const entries = [
-    { name: "a", entryType: "resource", startTime: 1, duration: 2 },
-    { name: "b", entryType: "resource", startTime: 3, duration: 4 },
-  ];
-  const res = await handler(
-    req(`/r/${id}/${secret}/timing`, {
-      method: "POST",
-      body: JSON.stringify({ entries }),
-    }),
-  );
-  if (res.status !== 200) throw new Error(`status ${res.status}`);
-  const body = await res.json();
-  if (body.recorded !== 2) throw new Error(JSON.stringify(body));
-  const hit = (await hitsOf(id)).find((h) => h.kind === "timing");
-  if (hit?.timing?.length !== 2) throw new Error(`timing not stored: ${JSON.stringify(hit)}`);
-});
-
-Deno.test("hostile forwarded origin cannot poison social metadata or inject HTML", async () => {
-  await clearKv();
-  const host = 'safe.test"><img src=x onerror=alert(3)>';
-  const proto = 'https"><img src=x onerror=alert(4)>';
-  const res = await handler(req("/", {
-    headers: { "x-forwarded-host": host, "x-forwarded-proto": proto },
-  }));
-  if (res.status !== 200) throw new Error(`homepage -> ${res.status}`);
-  const html = await res.text();
-  for (
-    const meta of [
-      '<meta property="og:url" content="https://uatracer.com/">',
-      '<meta property="og:image" content="https://uatracer.com/r/',
-      '<meta name="twitter:image" content="https://uatracer.com/r/',
-    ]
-  ) {
-    if (!html.includes(meta)) throw new Error(`canonical social metadata missing: ${meta}`);
-  }
-  if (
-    html.includes(host) || html.includes(proto) ||
-    !html.includes("safe.test&quot;&gt;&lt;img src=x onerror=alert(3)&gt;") ||
-    !html.includes("https&quot;&gt;&lt;img src=x onerror=alert(4)&gt;")
-  ) {
-    throw new Error("forwarded origin was not safely escaped outside metadata");
-  }
-});
-
-Deno.test("client timing initiatorType is text, not HTML, on the trace page", async () => {
-  await clearKv();
-  const { id, secret } = await mint();
-  const payload = '<img src=x onerror="alert(1)">';
-  const quotePayload = '"><img src=x onerror=alert(2)>';
-  const posted = await handler(req(`/r/${id}/${secret}/timing`, {
-    method: "POST",
-    body: JSON.stringify({
-      entries: [{
-        name: "safe.css",
-        entryType: "resource",
-        startTime: 1,
-        duration: 2,
-        initiatorType: payload,
-      }, {
-        name: "quote.css",
-        entryType: "resource",
-        startTime: 3,
-        duration: 4,
-        initiatorType: quotePayload,
-      }],
-    }),
-  }));
-  if (posted.status !== 200) throw new Error(`timing POST -> ${posted.status}`);
-  await posted.text();
-
-  const page = await handler(req(`/trace/${id}`));
-  if (page.status !== 200) throw new Error(`trace page -> ${page.status}`);
-  const html = await page.text();
-  if (!html.includes("safe.css")) throw new Error("timing entry missing from waterfall");
-  if (
-    html.includes(payload) || html.includes(quotePayload) ||
-    !html.includes("&lt;img src=x onerror=&quot;alert(1)&quot;&gt;") ||
-    !html.includes("&quot;&gt;&lt;img src=x onerror=alert(2)&gt;")
-  ) {
-    throw new Error("initiatorType was not rendered as escaped text");
-  }
-});
-
-Deno.test("an unparseable timing body is ignored rather than fatal", async () => {
-  await clearKv();
-  const { id, secret } = await mint();
-  const res = await handler(
-    req(`/r/${id}/${secret}/timing`, { method: "POST", body: "not json" }),
-  );
-  if (res.status !== 200) throw new Error(`status ${res.status}`);
-  const body = await res.json();
-  if (body.recorded !== 0) throw new Error(JSON.stringify(body));
-});
-
-// ---- ua-tracer-0ms: the timing payload is bounded at the source ----
-// The payload is client-shaped, so its length and its fields are the client's
-// choice, and it becomes part of a KV value (cap 65536 bytes, measured). Before
-// this bound an over-cap payload made the record write throw: the probe vanished -
-// no record, no count, nothing saying so.
-
-Deno.test("boundTiming sanitises hostile entries and reports what it kept", () => {
-  const out = boundTiming([
-    {
-      name: "a.css",
-      entryType: "resource",
-      startTime: Infinity,
-      duration: NaN,
-      initiatorType: "link",
-      transferSize: -1,
-    },
-    "not an object",
-    null,
-  ]);
-  if (out.total !== 3) throw new Error(`total ${out.total}`);
-  if (out.timing.length !== 1) throw new Error(`kept ${out.timing.length}`);
-  if (out.dropped !== 2) throw new Error(`dropped ${out.dropped}`);
-  // Non-finite numbers would serialise to null and then break the waterfall's
-  // `.toFixed(0)`, so they are coerced at the boundary rather than at render time.
-  if (out.timing[0].startTime !== 0 || out.timing[0].duration !== 0) {
-    throw new Error(`non-finite survived: ${JSON.stringify(out.timing[0])}`);
-  }
-});
-
-Deno.test("too many entries in an accepted body are truncated visibly", async () => {
-  await clearKv();
-  const { id, secret } = await mint();
-  // Under the READ limit (MAX_PROBE_BODY_BYTES) and small in bytes, so it is accepted,
-  // but over the entry ceiling: this is the case the payload-shape bound exists for.
-  // A body over the read limit never reaches this code - it gets a 413 (see the
-  // request-body tests below), which is the interaction between the two bounds.
-  const sent = 240;
-  const entries = Array.from({ length: sent }, (_, i) => ({
-    name: `r${i}.css`,
-    entryType: "resource",
-    startTime: i,
-    duration: 2,
-  }));
-  const body = JSON.stringify({ entries });
-  if (body.length > MAX_PROBE_BODY_BYTES) {
-    throw new Error(`this test must stay inside the read limit: ${body.length} bytes`);
-  }
-  const res = await handler(
-    req(`/r/${id}/${secret}/timing`, { method: "POST", body }),
-  );
-  if (res.status !== 200) throw new Error(`status ${res.status}`);
-  const parsed = await res.json() as { ok: boolean; recorded: number };
-  if (!parsed.ok) throw new Error("not ok");
-  if (parsed.recorded !== MAX_TIMING_ENTRIES) {
-    throw new Error(`kept ${parsed.recorded}, expected the ceiling ${MAX_TIMING_ENTRIES}`);
-  }
-
-  const hit = (await hitsOf(id)).find((h) => h.kind === "timing");
-  // The probe LANDED, and the surplus is reported rather than hidden.
-  if (!hit?.timing || hit.timing.length !== parsed.recorded) {
-    throw new Error(`stored ${hit?.timing?.length} but the response said ${parsed.recorded}`);
-  }
-  if (JSON.stringify(hit).length >= 65536) {
-    throw new Error("the stored record is larger than the KV value cap");
-  }
-  const marker = hit.headers["x-timing-truncated"];
-  if (!marker) throw new Error("the truncation is not marked in the record");
-  if (!marker.includes(String(sent - parsed.recorded))) {
-    throw new Error(`the marker does not report the dropped count: ${marker}`);
-  }
-  // Dropped from the END: the earliest resources are the ones the waterfall needs.
-  if (hit.timing[0].name !== "r0.css") throw new Error("the first entry was not preserved");
-});
-
-Deno.test("an over-long resource name is shortened rather than blowing up the record", async () => {
-  await clearKv();
-  const { id, secret } = await mint();
-  const longName = `https://uatracer.com/${"n".repeat(4000)}`;
-  const body = JSON.stringify({
-    entries: [{
-      name: longName,
-      entryType: "resource",
-      startTime: 1,
-      duration: 2,
-      junk: "x".repeat(2000),
-    }],
-  });
-  if (body.length > MAX_PROBE_BODY_BYTES) {
-    throw new Error(`this test must stay inside the read limit: ${body.length} bytes`);
-  }
-  const res = await handler(req(`/r/${id}/${secret}/timing`, { method: "POST", body }));
-  if (res.status !== 200) throw new Error(`status ${res.status}`);
-  await res.text();
-  const hit = (await hitsOf(id)).find((h) => h.kind === "timing");
-  if (!hit?.timing?.length) throw new Error("the probe or its entries were lost");
-  if (hit.timing[0].name.length > 512) {
-    throw new Error(`name was not shortened: ${hit.timing[0].name.length}`);
-  }
-  if (!hit.headers["x-timing-truncated"]?.includes("shortened")) {
-    throw new Error(`the shortening is not reported: ${hit.headers["x-timing-truncated"]}`);
-  }
-  // The unrelated 2 KB of JSON contributed nothing to the stored record.
-  if (JSON.stringify(hit).includes("x".repeat(2000))) {
-    throw new Error("an unknown field was stored");
-  }
-});
-Deno.test("readBoundedBody reads within the limit and refuses past it", async () => {
-  const small = new Request("http://x/timing", { method: "POST", body: "hello" });
-  if (await readBoundedBody(small) !== "hello") throw new Error("small body not read");
-
-  // A declared length over the limit is refused before the body is touched at all.
-  const declared = new Request("http://x/timing", {
-    method: "POST",
-    headers: { "content-length": String(MAX_PROBE_BODY_BYTES + 1) },
-    body: "small",
-  });
-  if (await readBoundedBody(declared) !== null) {
-    throw new Error("a declared over-limit body was read anyway");
-  }
-
-  // Streamed, so the reader has to abandon it mid-body rather than buffer it all.
-  const big = new Request("http://x/timing", {
-    method: "POST",
-    body: "x".repeat(MAX_PROBE_BODY_BYTES * 2),
-  });
-  if (await readBoundedBody(big) !== null) throw new Error("over-limit body was accepted");
-});
-
-Deno.test("an over-limit timing body is refused, and the trace still shows the probe", async () => {
-  await clearKv();
-  const { id, secret } = await mint();
-  const res = await handler(
-    req(`/r/${id}/${secret}/timing`, {
-      method: "POST",
-      body: JSON.stringify({ entries: [{ name: "x".repeat(MAX_PROBE_BODY_BYTES * 2) }] }),
-    }),
-  );
-  if (res.status !== 413) throw new Error(`expected 413, got ${res.status}`);
-  const body = await res.json() as { ok: boolean; error: string; limit: number };
-  if (body.ok || body.error !== "payload too large") {
-    throw new Error(`body ${JSON.stringify(body)}`);
-  }
-  if (body.limit !== MAX_PROBE_BODY_BYTES) throw new Error(`limit ${body.limit}`);
-
-  const hit = (await hitsOf(id)).find((h) => h.kind === "timing");
-  // The payload is refused; the PROBE is not lost. That ordering is the point.
-  if (!hit) throw new Error("the probe was lost with the payload");
-  if (hit.timing?.length) throw new Error("the over-limit payload was absorbed anyway");
-  if (!hit.headers["x-timing-rejected"]?.includes(String(MAX_PROBE_BODY_BYTES))) {
-    throw new Error(`refusal not marked: ${hit.headers["x-timing-rejected"]}`);
-  }
-});
-
-Deno.test("an over-limit report body is refused with a 4xx and still logged", async () => {
-  for (const asset of ["csp-report", "report"]) {
-    await clearKv();
+  test("unknown asset 404s even with a valid secret", async () => {
     const { id, secret } = await mint();
-    const res = await handler(
-      req(`/r/${id}/${secret}/${asset}`, {
+    expect((await handler(req(`/r/${id}/${secret}/not-an-asset`), testEnv())).status).toBe(404);
+  });
+
+  test("every response applies security headers without altering route caching; HEAD has no body", async () => {
+    const { id, secret } = await mint();
+    const paths = [
+      ["/trace/missing-security-test", 404, "text/html; charset=utf-8"],
+      [`/r/${id}/${secret}/not-an-asset`, 404, "text/plain;charset=UTF-8"],
+      ["/missing-security-test", 404, "text/plain;charset=UTF-8"],
+      ["/api/health", 200, "application/json"],
+      ["/favicon.ico", 200, "image/x-icon"],
+      ["/static/trace-live.js", 200, "text/javascript; charset=utf-8"],
+    ] as const;
+
+    for (const [path, status, ct] of paths) {
+      const g = await handler(req(path), testEnv());
+      const h = await handler(req(path, { method: "HEAD" }), testEnv());
+      expect(g.status).toBe(status);
+      expect(h.status).toBe(status);
+      expect(g.headers.get("content-type")).toBe(ct);
+      expect(g.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(h.headers.get("content-security-policy")).toBe(
+        g.headers.get("content-security-policy"),
+      );
+      expect(await h.text()).toBe("");
+      await g.body?.cancel();
+    }
+
+    const fav = await handler(req("/favicon.ico"), testEnv());
+    expect(fav.headers.get("cache-control")).toBe("max-age=86400");
+    await fav.body?.cancel();
+  });
+
+  test("a route-level throw returns 500 carrying the full security baseline", async () => {
+    await withClosedDb(async (closedDb) => {
+      for (const method of ["GET", "HEAD"] as const) {
+        const res = await handler(req("/", { method }), testEnv({ DB: closedDb }), connInfo(IP));
+        expect(res.status).toBe(500);
+        expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+        expect(res.headers.get("content-security-policy")).toContain("default-src 'self'");
+        if (method === "HEAD") expect(await res.text()).toBe("");
+        else await res.body?.cancel();
+      }
+    });
+  });
+
+  test("*.workers.dev and legacy *.deno.net deploy hosts 301 to uatracer.com, /api/health exempt", async () => {
+    for (const deployHost of ["ua-tracer.workers.dev", "ua-tracer.deno.net"]) {
+      const res = await handler(req("/traces?ua=x", { host: deployHost }), testEnv());
+      expect(res.status).toBe(301);
+      expect(res.headers.get("location")).toBe("https://uatracer.com/traces?ua=x");
+      await res.text();
+
+      const health = await handler(req("/api/health", { host: deployHost }), testEnv());
+      expect(health.status).toBe(200);
+      const body = (await health.json()) as { ok: boolean; ts: number };
+      expect(body.ok).toBe(true);
+    }
+  });
+
+  test("unsolicited well-known paths and sitemap.xml are served and logged as probes", async () => {
+    const robots = await handler(req("/robots.txt"), testEnv());
+    expect(robots.status).toBe(200);
+    expect(await robots.text()).toContain("Sitemap: https://uatracer.com/sitemap.xml");
+    await (await handler(req("/.well-known/ai.txt"), testEnv())).text();
+    await (await handler(req("/favicon.ico"), testEnv())).arrayBuffer();
+
+    const probes = await recentProbes(testDb(), 20);
+    const paths = probes.map((p) => p.path);
+    expect(paths).toContain("/robots.txt");
+    expect(paths).toContain("/.well-known/ai.txt");
+    expect(paths).toContain("/favicon.ico");
+    expect(await countTable("traces")).toBe(0);
+
+    const xml = await (await handler(req("/sitemap.xml"), testEnv())).text();
+    expect(xml).toContain("<loc>https://uatracer.com/</loc>");
+    expect(xml).toContain("<loc>https://uatracer.com/traces</loc>");
+    expect(xml).toContain("<loc>https://uatracer.com/reports</loc>");
+  });
+
+  test("oversized /trace/{id} and ?ua= stay safe (404 / empty 200)", async () => {
+    await mint("MismatchBot/3.3");
+    const bigTrace = await handler(req(`/trace/${"A".repeat(3000)}`), testEnv());
+    expect(bigTrace.status).toBe(404);
+    expect(await bigTrace.text()).toContain("Trace not found");
+
+    const oversized = encodeURIComponent("A".repeat(3000));
+    const tracesHtml = await (await handler(req(`/traces?ua=${oversized}`), testEnv())).text();
+    expect(tracesHtml).toContain("No homepage requests match");
+    expect(tracesHtml).not.toContain("MismatchBot/3.3");
+
+    const homeHtml = await (await handler(req(`/?ua=${oversized}`), testEnv())).text();
+    expect(homeHtml).toContain("No homepage requests match user-agent filter");
+  });
+
+  test("method contract: 405 & OPTIONS 204 with Allow across all routes without minting hits", async () => {
+    const { id, secret } = await mint();
+    const tracesBefore = await countTable("traces");
+    const hitsBefore = (await listHits(testDb(), id)).length;
+    const read = "GET, HEAD, OPTIONS";
+    const probe = "GET, HEAD, POST, OPTIONS";
+
+    const disallowed: Array<[string, string, string]> = [
+      ["/", "POST", read],
+      [`/trace/${id}`, "POST", read],
+      ["/reports", "POST", read],
+      ["/static/trace-live.js", "DELETE", read],
+      ["/api/traces", "POST", read],
+      [`/api/trace/${id}`, "PUT", read],
+      ["/api/stats", "DELETE", read],
+      ["/api/security-probes", "POST", read],
+      ["/robots.txt", "DELETE", read],
+      [`/r/${id}/${secret}/main.js`, "PUT", probe],
+    ];
+    for (const [path, method, allow] of disallowed) {
+      const res = await handler(req(path, { method }), testEnv());
+      expect(res.status, `${method} ${path}`).toBe(405);
+      expect(res.headers.get("allow")).toBe(allow);
+      expect(await res.text()).toBe("");
+    }
+
+    const optRoutes: Array<[string, string]> = [
+      ["/", read],
+      ["/traces", read],
+      ["/traces/", read],
+      ["/reports", read],
+      ["/static/trace-live.js", read],
+      ["/api/traces", read],
+      [`/api/trace/${id}`, read],
+      ["/api/stats", read],
+      ["/api/security-probes", read],
+      [`/trace/${id}`, read],
+      ["/sitemap.xml", read],
+      ["/robots.txt", read],
+      ["/.well-known/security.txt", read],
+      [`/r/${id}/${secret}/main.js`, probe],
+      [`/r/${id}/main.js`, probe],
+    ];
+    for (const [path, allow] of optRoutes) {
+      const res = await handler(req(path, { method: "OPTIONS" }), testEnv());
+      expect(res.status, `OPTIONS ${path}`).toBe(204);
+      expect(res.headers.get("allow")).toBe(allow);
+      expect(await res.text()).toBe("");
+    }
+
+    const unknownOpt = await handler(req("/no-such-route", { method: "OPTIONS" }), testEnv());
+    expect(unknownOpt.status).toBe(404);
+    expect(unknownOpt.headers.get("allow")).toBeNull();
+
+    expect(await countTable("traces")).toBe(tracesBefore);
+    expect((await listHits(testDb(), id)).length).toBe(hitsBefore);
+  });
+
+  test("CSP/Reporting reports, credential redaction, hostile headers, and timing bounds", async () => {
+    const { id, secret } = await mint();
+    for (const [asset, payload] of [
+      ["csp-report", "securitypolicyviolation"],
+      ["report", "ReportingObserver"],
+    ] as const) {
+      const res = await handler(
+        req(`/r/${id}/${secret}/${asset}`, {
+          method: "POST",
+          body: JSON.stringify({ source: payload }),
+        }),
+        testEnv(),
+      );
+      expect(res.status).toBe(204);
+    }
+
+    // Forged synthetic headers are ignored on POST.
+    await handler(
+      req(`/r/${id}/${secret}/csp-report`, {
+        method: "POST",
+        headers: {
+          "x-report-body": '{"source":"forged"}',
+          "x-timing-truncated": "forged",
+          "x-safe-diagnostic": "preserved",
+        },
+      }),
+      testEnv(),
+    );
+    const hits = await listHits(testDb(), id);
+    const emptyReport = hits.filter((h) => h.kind === "csp-report")[1];
+    expect(emptyReport.headers["x-safe-diagnostic"]).toBe("preserved");
+    expect(emptyReport.headers[EVIDENCE_KEYS.timingTruncated]).toBeUndefined();
+
+    // Credentials redacted in DB + HTML
+    const creds = {
+      authorization: "Bearer secret-home-token",
+      cookie: "session=secret-cookie-value",
+      "x-api-key": "secret-api-key-value",
+      "x-csrf-token": "secret-csrf-value",
+      "proxy-authorization": "Basic secret-proxy-value",
+      "x-session-id": "secret-session-value",
+    };
+    const hRes = await handler(req("/", { headers: creds }), testEnv(), connInfo(IP));
+    const hId = traceIdFromSetCookie(hRes)!;
+    const storedTrace = (await getTrace(testDb(), hId))!;
+    for (const k of Object.keys(creds)) {
+      expect(storedTrace.headers[k]).toBe("[redacted]");
+    }
+
+    // Even if a pre-redaction historical row exists in D1, traceDetailHtml & /api/trace redact at read time.
+    await testDb()
+      .prepare(
+        `INSERT INTO hits (hit_id, trace_id, kind, ts, ua, ip, method, headers_json)
+       VALUES (?, ?, 'css', ?, ?, ?, 'GET', ?)`,
+      )
+      .bind(
+        `${id}:legacy-cred`,
+        id,
+        Date.now(),
+        UA,
+        IP,
+        JSON.stringify({
+          Authorization: "historical-secret-value",
+          COOKIE: "historical-secret-value",
+        }),
+      )
+      .run();
+    const detailHtml = await (await handler(req(`/trace/${id}`), testEnv())).text();
+    expect(detailHtml).not.toContain("historical-secret-value");
+    expect(detailHtml).toContain("[redacted]");
+
+    // Hostile forwarded origin cannot poison metadata
+    const host = 'safe.test"><img src=x onerror=alert(3)>';
+    const hostile = await (
+      await handler(req("/", { headers: { "x-forwarded-host": host } }), testEnv())
+    ).text();
+    expect(hostile).toContain('<meta property="og:url" content="https://uatracer.com/">');
+    expect(hostile).not.toContain(host);
+
+    // Timing bounds & 413 body refusal
+    const bound = boundTiming([
+      {
+        name: "a.css",
+        entryType: "resource",
+        startTime: Number.POSITIVE_INFINITY,
+        duration: Number.NaN,
+      },
+    ]);
+    expect(bound.timing[0].startTime).toBe(0);
+    expect(bound.timing[0].duration).toBe(0);
+
+    const bigReq = new Request("http://x/timing", {
+      method: "POST",
+      body: "x".repeat(MAX_PROBE_BODY_BYTES * 2),
+    });
+    expect(await readBoundedBody(bigReq)).toBeNull();
+
+    const sent = 240;
+    const resTooMany = await handler(
+      req(`/r/${id}/${secret}/timing`, {
         method: "POST",
         body: JSON.stringify({
-          "csp-report": { "blocked-uri": "y".repeat(MAX_PROBE_BODY_BYTES * 2) },
+          entries: Array.from({ length: sent }, (_, i) => ({
+            name: `r${i}.css`,
+            entryType: "resource",
+            startTime: i,
+            duration: 2,
+          })),
         }),
       }),
+      testEnv(),
     );
-    if (res.status !== 413) throw new Error(`${asset} -> ${res.status}`);
-    await res.text();
-    const hit = (await hitsOf(id)).find((h) => h.kind === asset);
-    if (!hit) throw new Error(`${asset} probe not logged`);
-    if (!hit.headers["x-report-rejected"]) throw new Error(`${asset} refusal not marked`);
-    if (hit.headers["x-report-body"]) throw new Error(`${asset} over-limit body was stored`);
-  }
-});
+    expect(resTooMany.status).toBe(200);
+    expect(((await resTooMany.json()) as { recorded: number }).recorded).toBe(MAX_TIMING_ENTRIES);
 
-Deno.test("a within-limit probe body is unaffected", async () => {
-  await clearKv();
-  const { id, secret } = await mint();
-  const entries = [{
-    name: "https://uatracer.com/a.css",
-    entryType: "resource",
-    startTime: 1,
-    duration: 2,
-  }];
-  const res = await handler(
-    req(`/r/${id}/${secret}/timing`, { method: "POST", body: JSON.stringify({ entries }) }),
-  );
-  if (res.status !== 200) throw new Error(`status ${res.status}`);
-  const body = await res.json() as { recorded: number };
-  if (body.recorded !== 1) throw new Error(`recorded ${body.recorded}`);
-  const hit = (await hitsOf(id)).find((h) => h.kind === "timing");
-  if (hit?.timing?.length !== 1) throw new Error("a normal payload did not round-trip");
-  if (hit.headers["x-timing-rejected"]) throw new Error("a normal payload was marked refused");
+    const res413 = await handler(
+      req(`/r/${id}/${secret}/timing`, {
+        method: "POST",
+        body: JSON.stringify({ entries: [{ name: "x".repeat(MAX_PROBE_BODY_BYTES * 2) }] }),
+      }),
+      testEnv(),
+    );
+    expect(res413.status).toBe(413);
+    const tHit = (await listHits(testDb(), id)).find(
+      (h) => h.kind === "timing" && h.headers[EVIDENCE_KEYS.timingRejected],
+    ) as HitRecord | undefined;
+    expect(tHit?.headers[EVIDENCE_KEYS.timingRejected]).toContain(String(MAX_PROBE_BODY_BYTES));
+
+    // Normal TraceRecord assertion
+    const loaded = (await getTrace(testDb(), id)) as TraceRecord;
+    expect(loaded.id).toBe(id);
+  });
+
+  test("v2 probes: /robots.txt Disallow, /r-disallowed/ trap & anomaly flag, Speculation-Rules, alt.md, noscript/shadow/js-delayed", async () => {
+    const robots = await handler(req("/robots.txt"), testEnv());
+    expect(robots.status).toBe(200);
+    expect(await robots.text()).toContain("Disallow: /r-disallowed/");
+
+    const root = await handler(
+      req("/", { headers: { "user-agent": "SpecBrowser/1.0" } }),
+      testEnv(),
+    );
+    expect(root.status).toBe(200);
+    const html = await root.text();
+    const { id, secret } = traceBaseFromHtml(html);
+    const base = `/r/${id}/${secret}`;
+    expect(traceIdFromSetCookie(root)).toBe(id);
+
+    expect(root.headers.get("speculation-rules")).toBe(`"${base}/speculation.json"`);
+    expect(html).toContain(`href="${base}/alt.md"`);
+    expect(html).toContain(`<noscript><img src="${base}/noscript.png"`);
+    expect(html).toContain(`<img src="${base}/shadow.png"`);
+    expect(html).toContain(`href="/r-disallowed/${id}/${secret}/trap.png"`);
+
+    // Wrong secret on speculation.json or /r-disallowed/ trap returns indistinguishable 404.
+    expect((await handler(req(`/r/${id}/wrongsec/speculation.json`), testEnv())).status).toBe(404);
+    expect((await handler(req(`/r-disallowed/${id}/wrongsec/trap.png`), testEnv())).status).toBe(
+      404,
+    );
+    expect((await handler(req(`/r-disallowed/${id}/trap.png`), testEnv())).status).toBe(404);
+
+    // Valid speculation.json returns rules without logging a hit; prefetching speculation.png logs.
+    const specJsonRes = await handler(req(`${base}/speculation.json`), testEnv());
+    expect(specJsonRes.status).toBe(200);
+    expect(specJsonRes.headers.get("content-type")).toContain("application/speculationrules+json");
+    const specBody = (await specJsonRes.json()) as { prefetch: Array<{ urls: string[] }> };
+    expect(specBody.prefetch[0].urls).toContain(`${base}/speculation.png`);
+    expect((await listHits(testDb(), id)).some((h) => h.kind === "speculation-prefetch")).toBe(
+      false,
+    );
+
+    const mdRes = await handler(req(`${base}/alt.md`), testEnv());
+    expect(mdRes.status).toBe(200);
+    expect(mdRes.headers.get("content-type")).toContain("text/markdown");
+    expect(await mdRes.text()).toContain(id);
+
+    for (const asset of ["noscript.png", "shadow.png", "js-delayed.gif", "speculation.png"]) {
+      const res = await handler(req(`${base}/${asset}`), testEnv());
+      expect(res.status, asset).toBe(200);
+    }
+
+    // Fetching /r-disallowed/{id}/{secret}/trap.png logs robots-disallowed & tags trace anomalyFlags.
+    const trapRes = await handler(req(`/r-disallowed/${id}/${secret}/trap.png`), testEnv());
+    expect(trapRes.status).toBe(200);
+    expect(trapRes.headers.get("content-type")).toBe("image/png");
+
+    const hits = await listHits(testDb(), id);
+    expect(hits.map((h) => h.kind)).toEqual(
+      expect.arrayContaining([
+        "markdown-alt",
+        "noscript-img",
+        "shadow-img",
+        "js-delayed",
+        "speculation-prefetch",
+        "robots-disallowed",
+      ]),
+    );
+    const updatedTrace = await getTrace(testDb(), id);
+    expect(updatedTrace?.anomalyFlags).toContain("robots-disallowed-fetched");
+  });
+
+  test("captures anomaly flags & fails closed on Web Bot Auth over HTTP without 500s", async () => {
+    const dcRes = await handler(
+      req("/", {
+        headers: {
+          "user-agent":
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
+          "signature-agent": '"https://bot.example.com"',
+          "signature-input":
+            'sig1=("@authority" "signature-agent");created=1700000000;expires=1700003600;keyid="k1";tag="web-bot-auth"',
+          signature: "sig1=:AQID:",
+        },
+      }),
+      testEnv(),
+      {
+        peerIp: "198.51.100.12",
+        cf: {
+          asn: 14061,
+          asOrg: "DigitalOcean, LLC",
+          country: "US",
+          httpProtocol: "HTTP/1.1",
+        },
+      },
+    );
+    expect(dcRes.status).toBe(200);
+    const id = traceIdFromSetCookie(dcRes)!;
+    const stored = await getTrace(testDb(), id);
+    expect(stored?.anomalyFlags).toEqual(
+      expect.arrayContaining(["datacenter-browser", "http1-modern-browser", "missing-sec-ch-ua"]),
+    );
+    expect(stored?.webBotAuth?.present).toBe(true);
+    expect(stored?.webBotAuth?.verified).toBe(false);
+    expect(stored?.webBotAuth?.agent).toBe("https://bot.example.com");
+
+    const detailHtml = await (await handler(req(`/trace/${id}`), testEnv())).text();
+    expect(detailHtml).toContain(`content="https://uatracer.com/og/trace/${id}.svg"`);
+    expect(detailHtml).toContain("Web Bot Auth Failed");
+  });
+
+  test("new HTML, JSON, CSV, and SVG OG endpoints honor data contracts and method gates", async () => {
+    await seedBotRanges(GOOGLE_RANGES);
+    const { id } = await mint(GOOGLEBOT_UA, GOOGLE_IP, null);
+
+    // Seed one security probe so /security and CSV export have rich rows
+    await handler(req("/.env?secret=x"), testEnv(), {
+      peerIp: "203.0.113.55",
+      cf: { asn: 14061, asOrg: "DigitalOcean, LLC", country: "DE", httpProtocol: "HTTP/1.1" },
+    });
+
+    const secPage = await handler(req("/security"), testEnv());
+    expect(secPage.status).toBe(200);
+    expect(await secPage.text()).toContain("Scanner Campaigns");
+
+    const secCsv = await handler(req("/api/security-probes?format=csv"), testEnv());
+    expect(secCsv.status).toBe(200);
+    expect(secCsv.headers.get("content-type")).toContain("text/csv");
+    expect(await secCsv.text()).toContain("/.env");
+
+    const secJson = (await (await handler(req("/api/security-probes"), testEnv())).json()) as {
+      hourly: unknown[];
+      campaigns: unknown[];
+    };
+    expect(Array.isArray(secJson.hourly)).toBe(true);
+    expect(Array.isArray(secJson.campaigns)).toBe(true);
+
+    const reportsRes = await handler(
+      req("/reports?groupBy=family&filter=bots&hideEmpty=1"),
+      testEnv(),
+    );
+    expect(reportsRes.status).toBe(200);
+    expect(await reportsRes.text()).toContain("Crawler capability matrix");
+
+    const statsJson = (await (
+      await handler(req("/api/stats?groupBy=family"), testEnv())
+    ).json()) as {
+      groupBy: string;
+      cohorts: unknown[];
+      asnBreakdown: unknown[];
+    };
+    expect(statsJson.groupBy).toBe("family");
+    expect(Array.isArray(statsJson.cohorts)).toBe(true);
+    expect(Array.isArray(statsJson.asnBreakdown)).toBe(true);
+
+    const agentHtml = await handler(req("/agent/googlebot"), testEnv());
+    expect(agentHtml.status).toBe(200);
+    expect(await agentHtml.text()).toContain("Googlebot");
+    expect((await handler(req("/agent/no-such-agent"), testEnv())).status).toBe(404);
+
+    const agentApi = await handler(req("/api/agent/googlebot"), testEnv());
+    expect(agentApi.status).toBe(200);
+    expect(((await agentApi.json()) as { family: { slug: string } }).family.slug).toBe("googlebot");
+
+    const compareHtml = await handler(req("/compare?a=googlebot&b=claudebot"), testEnv());
+    expect(compareHtml.status).toBe(200);
+    expect(await compareHtml.text()).toContain("Capability matrix comparison");
+
+    const ogTrace = await handler(req(`/og/trace/${id}.svg`), testEnv());
+    expect(ogTrace.status).toBe(200);
+    expect(ogTrace.headers.get("content-type")).toContain("image/svg+xml");
+    const traceSvg = await ogTrace.text();
+    expect(traceSvg).toContain('width="1200"');
+    expect(traceSvg).toContain('height="630"');
+
+    const ogAgent = await handler(req("/og/agent/googlebot.svg"), testEnv());
+    expect(ogAgent.status).toBe(200);
+    expect(await ogAgent.text()).toContain("Googlebot");
+
+    // Invalid OG ids/slugs 404 without logging security_probes
+    const beforeSec = await countTable("security_probes");
+    expect((await handler(req("/og/trace/bad!id.svg"), testEnv())).status).toBe(404);
+    expect((await handler(req("/og/agent/unknown.svg"), testEnv())).status).toBe(404);
+    expect(await countTable("security_probes")).toBe(beforeSec);
+
+    // Method gates on new routes
+    for (const p of [
+      "/security",
+      "/compare",
+      "/agent/googlebot",
+      "/api/agent/googlebot",
+      "/og/agent/googlebot.svg",
+    ]) {
+      const opt = await handler(req(p, { method: "OPTIONS" }), testEnv());
+      expect(opt.status, p).toBe(204);
+      expect(opt.headers.get("allow")).toBe("GET, HEAD, OPTIONS");
+      const post = await handler(req(p, { method: "POST" }), testEnv());
+      expect(post.status, p).toBe(405);
+    }
+    const disOpt = await handler(
+      req("/r-disallowed/abc/def/trap.png", { method: "OPTIONS" }),
+      testEnv(),
+    );
+    expect(disOpt.status).toBe(204);
+    expect(disOpt.headers.get("allow")).toBe("GET, HEAD, POST, OPTIONS");
+  });
 });

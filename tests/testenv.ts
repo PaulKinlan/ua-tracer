@@ -1,91 +1,124 @@
-// Shared test harness.
+// Shared Vitest harness for hermetic D1-backed tests.
 //
-// HERMETICITY CONTRACT (this is the only place the environment is shaped):
-//   * Deno KV is redirected to an in-memory database BEFORE server.ts ever opens
-//     one, so no test can touch production KV. `getKv()` in server.ts is lazy, so
-//     setting the variable here is enough — it must merely happen before the first
-//     `getKv()` call, and importing this module first guarantees that.
-//   * The fast suites run WITHOUT `--allow-net`, so any accidental live fetch
-//     (e.g. a bot-range refresh in `getBotRanges`) fails closed rather than
-//     silently reaching the network. Tests that need ranges seed the KV cache.
-//
-// Import this module FIRST in every suite:
-//   import { ... } from "./testenv.ts";
-//   import { handler } from "../server.ts";
+// HERMETICITY CONTRACT:
+//   * Uses an in-memory SQLite D1 adapter (`createSqliteD1(":memory:")`) so no test
+//     can touch production Cloudflare D1.
+//   * Replaces `globalThis.fetch` with a fail-closed stub so any accidental outbound
+//     network call (e.g. an unseeded bot-range lookup) fails loudly instead of hitting
+//     the live internet. Tests inject `fetch` / `fetchImpl` or seed `bot_ranges`.
 
-Deno.env.set("DENO_KV_URL", ":memory:");
-// A hosted-KV token would only add a way to get this wrong.
-Deno.env.delete("DENO_KV_ACCESS_TOKEN");
-
-import { getKv, resetKvForTest } from "../storage.ts";
 import { resetBotRangeCache } from "../bot-verification.ts";
+import { applySchema, createSqliteD1, type SqliteD1Database } from "../d1-client.ts";
+import type { CfEdgeMeta, Env, HandlerContext } from "../server.ts";
 
-/** The process-local in-memory KV this suite file is using. */
-export function testKv(): Promise<Deno.Kv> {
-  return getKv();
+const blockedFetch: typeof fetch = (input) => {
+  const url =
+    typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+  return Promise.reject(
+    new Error(`Network fetch blocked in hermetic tests (${url}); inject fetchImpl or seed D1`),
+  );
+};
+globalThis.fetch = blockedFetch;
+
+const sharedDb: SqliteD1Database = createSqliteD1(":memory:");
+await applySchema(sharedDb);
+
+/** The process-local in-memory SQLite D1 database for this suite file. */
+export function testDb(): SqliteD1Database {
+  return sharedDb;
 }
 
-/** Run `fn` with the cached KV handle closed, so any route-level KV operation
-    throws the way a dead KV would in production; the handle cache is then reset
-    so the rest of the suite reopens a fresh in-memory KV and is unaffected. */
-export async function withClosedKv<T>(fn: () => Promise<T>): Promise<T> {
-  const kv = await getKv();
-  kv.close();
-  try {
-    return await fn();
-  } finally {
-    resetKvForTest();
-  }
-}
-
-/** Remove every KV key and the bot classifier's in-memory range cache. */
-export async function clearKv(): Promise<void> {
-  const kv = await getKv();
-  const keys: Deno.KvKey[] = [];
-  for await (const entry of kv.list({ prefix: [] })) keys.push(entry.key);
-  for (const key of keys) await kv.delete(key);
-  resetBotRangeCache();
-}
-
-/** Count entries under a prefix (used to assert "no new trace was minted"). */
-export async function countPrefix(prefix: Deno.KvKey): Promise<number> {
-  const kv = await getKv();
-  let n = 0;
-  for await (const _entry of kv.list({ prefix })) n++;
-  return n;
-}
-
-/**
- * Seed the KV-backed published-CIDR cache so `classifyBot` never fetches.
- * `getBotRanges` returns the KV entry untouched while it is younger than the
- * 24h TTL, so a seeded source is fully offline.
- */
-export async function seedBotRanges(
-  byName: Record<string, string[]>,
-): Promise<void> {
-  const kv = await getKv();
-  const now = Date.now();
-  for (const [name, prefixes] of Object.entries(byName)) {
-    await kv.set(["botranges", name], { fetchedAt: now, prefixes });
-  }
-}
-
-/**
- * Connection metadata as `Deno.serve` supplies it: the peer address the runtime
- * accepted the connection from. Tests pass this instead of pretending a
- * forwarding header is the client — a header is client-controlled text.
- */
-export function connInfo(hostname: string): Deno.ServeHandlerInfo {
+/** Build a Worker `Env` backed by the shared in-memory D1 database. */
+export function testEnv(overrides: Partial<Env> = {}): Env {
   return {
-    remoteAddr: { transport: "tcp", hostname, port: 443 } as Deno.NetAddr,
-    completed: Promise.resolve(),
+    DB: sharedDb,
+    ...overrides,
   };
 }
 
-/**
- * Build a request. The host lives in the URL (not a header) because the router
- * reads `url.hostname` for the *.deno.net canonical redirect.
- */
+/** Run `fn` with a closed D1 database handle to simulate D1 unavailability. */
+export async function withClosedDb<T>(fn: (closedDb: D1Database) => Promise<T>): Promise<T> {
+  const ephemeral = createSqliteD1(":memory:");
+  await applySchema(ephemeral);
+  ephemeral.close();
+  return await fn(ephemeral);
+}
+
+/** Temporarily swap `globalThis.fetch` inside `fn` and restore the hermetic blocker afterwards. */
+export async function withMockFetch<T>(mock: typeof fetch, fn: () => Promise<T>): Promise<T> {
+  const prev = globalThis.fetch;
+  globalThis.fetch = mock;
+  try {
+    return await fn();
+  } finally {
+    globalThis.fetch = prev;
+  }
+}
+
+const TABLES = [
+  "hits",
+  "traces",
+  "ua_aggregates",
+  "probes",
+  "security_probes",
+  "bot_ranges",
+  "repair_status",
+  "daily_trace_rollups",
+  "daily_security_rollups",
+] as const;
+
+export type KnownTable = (typeof TABLES)[number];
+
+/** Delete every row from all D1 tables and clear the bot classifier's isolate cache. */
+export async function clearDb(db: D1Database = sharedDb): Promise<void> {
+  await db.batch(TABLES.map((t) => db.prepare(`DELETE FROM ${t}`)));
+  resetBotRangeCache();
+}
+
+/** Count rows in a known D1 table. */
+export async function countTable(table: KnownTable, db: D1Database = sharedDb): Promise<number> {
+  const row = await db.prepare(`SELECT COUNT(*) AS c FROM ${table}`).first<{ c: number }>();
+  return Number(row?.c ?? 0);
+}
+
+/** Seed cached CIDR ranges in `bot_ranges` so `classifyBot` never fetches over the network. */
+export async function seedBotRanges(
+  nameOrMap: string | Record<string, string[]>,
+  cidrsOrDb?: string[] | D1Database,
+  maybeDb: D1Database = sharedDb,
+): Promise<void> {
+  const now = Date.now();
+  const db =
+    typeof nameOrMap === "string"
+      ? Array.isArray(cidrsOrDb)
+        ? maybeDb
+        : sharedDb
+      : cidrsOrDb && !Array.isArray(cidrsOrDb)
+        ? cidrsOrDb
+        : maybeDb;
+  const entries =
+    typeof nameOrMap === "string"
+      ? [[nameOrMap, Array.isArray(cidrsOrDb) ? cidrsOrDb : []] as const]
+      : Object.entries(nameOrMap);
+
+  for (const [name, prefixes] of entries) {
+    await db
+      .prepare(
+        `INSERT INTO bot_ranges (name, fetched_at, prefixes_json)
+       VALUES (?, ?, ?)
+       ON CONFLICT(name) DO UPDATE SET fetched_at = excluded.fetched_at, prefixes_json = excluded.prefixes_json`,
+      )
+      .bind(name, now, JSON.stringify(prefixes))
+      .run();
+  }
+}
+
+/** Connection metadata supplied to `handler` (simulating Cloudflare `CF-Connecting-IP` + `request.cf`). */
+export function connInfo(peerIp: string, cf?: CfEdgeMeta): HandlerContext {
+  return cf ? { peerIp, cf } : { peerIp };
+}
+
+/** Build a Request whose URL host/proto can trigger canonical redirects (`*.workers.dev`, etc.). */
 export function req(
   path: string,
   init: RequestInit & { host?: string; proto?: string } = {},
@@ -94,18 +127,14 @@ export function req(
   return new Request(`${proto}://${host}${path}`, { ...rest, headers });
 }
 
-/**
- * Pull the per-trace probe base (`/r/{id}/{secret}`) out of a rendered homepage.
- * Fails loudly if the page does not carry one — that path is the whole
- * mechanism, so a silent null would make every downstream assertion vacuous.
- */
+/** Pull `/r/{id}/{secret}/` out of a rendered homepage HTML response. */
 export function traceBaseFromHtml(html: string): { id: string; secret: string } {
   const m = html.match(/\/r\/([A-Za-z0-9_-]+)\/([A-Za-z0-9_-]+)\//);
   if (!m) throw new Error("no /r/{id}/{secret}/ probe base found in homepage HTML");
   return { id: m[1], secret: m[2] };
 }
 
-/** Trace id from the `ua-tracer-trace` Set-Cookie header. */
+/** Extract the trace id from the `ua-tracer-trace` Set-Cookie header. */
 export function traceIdFromSetCookie(res: Response): string | null {
   const cookie = res.headers.get("set-cookie") ?? "";
   const m = cookie.match(/ua-tracer-trace=([A-Za-z0-9_-]+)/);

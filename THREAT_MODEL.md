@@ -1,336 +1,305 @@
 # THREAT_MODEL.md — ua-tracer
 
-Bootstrapped from the code at `2932de4`, refs re-derived against `4a7888c` (2026-11-11). Every claim
-below is grounded in the current source with `file:line` refs, and the refs are checked: a guard in
-`tests/gate_mapping_test.ts` fails if a cited line leaves its file, if a cited range no longer
-contains the symbol its sentence names, or if a single-line citation's named symbol is no longer
-beside it - so drift surfaces as a red gate rather than as a stale pointer. Update this file
-whenever a trust boundary, input surface or mitigation moves. The guarded counterpart to the product
-description in [README.md](README.md); gate mechanics live in [docs/speed.md](docs/speed.md);
-AGENTS.md's "Request invariants" states the same contract in prose for lanes.
+Re-derived for Cloudflare Workers + Cloudflare D1 (`CF_VERSION_METADATA`, wrangler.jsonc:11). Every
+claim below is grounded in the current source with `file:line` refs, and the refs are checked: a
+guard in `tests/gate_mapping_test.ts` fails if a cited line leaves its file, if a cited range no
+longer contains the symbol its sentence names, or if a single-line citation's named symbol is no
+longer beside it - so drift surfaces as a red gate rather than as a stale pointer. Update this file
+whenever a trust boundary, input surface or mitigation moves. It is the guarded counterpart to
+[README.md](README.md); gate mechanics live in [docs/speed.md](docs/speed.md); AGENTS.md states the
+request invariants in prose.
 
 ## 1. System overview
 
 ua-tracer answers "when a user agent fetches a page, what does it actually fetch and does it run the
-JS?". It is a single Deno Deploy app (live at uatracer.com):
+JS?". It runs on Cloudflare Workers + Cloudflare D1 (live at uatracer.com):
 
-- `server.ts` is the only entrypoint (`handler`, server.ts:1051). `import.meta.main` guards the
-  `Deno.serve` call (server.ts:1079-1085), so importing the file in a script or a test starts
-  nothing. It routes every request, mints one trace per homepage GET, serves probe assets under
-  `/r/{id}/{secret}/{asset}`, and applies response headers.
-- `storage.ts` persists traces, hits and probe logs in Deno KV (`TraceRecord`, schema at
-  storage.ts:95-131).
-- `bot-verification.ts` classifies claimed bots against operator-published CIDR ranges.
-- `views.ts` renders all HTML; `probes.ts` generates the probe asset bodies.
-- `crons.ts` registers an hourly snapshot-repair pass; `backfill.ts` / `backfill-verified.ts` are
-  operator-run maintenance CLIs; `deploy-check.ts` is an operator-run deploy probe;
-  `tools/prod-probe-loop.ts` is an operator-run, on-demand harness that drives a real headless
-  Chrome against the live site (in no gate tier — see section 3). Nothing imports these from the
-  request path.
-- Two things drive a real browser over CDP, and the difference is the origin they point at:
-  `tools/prod-probe-loop.ts` is aimed at the live deployment, while `tests/browser_journey_test.ts`
-  (the full gate's acceptance journey) points only at this process — a local Chrome against the
-  handler this process serves over `:memory:` KV. Both are accounted for as boundaries in section 3.
+- `server.ts` is the Worker entrypoint exporting `fetch` and `scheduled` (calling
+  `handleScheduledRepair`, server.ts:1529) around `routeHandler` (server.ts:1508-1521). It routes
+  every request, mints one trace per homepage GET, serves probe assets under
+  `/r/{id}/{secret}/{asset}` and disallowed-trap assets under `/r-disallowed/{id}/{secret}/trap.png`,
+  captures edge metadata via `extractCfMeta` (server.ts:143), verifies RFC 9421 headers via
+  `verifyWebBotAuth` (signals.ts:522), detects anomalies via `detectTraceAnomalies` (signals.ts:792),
+  records unknown-404 recon probes via `logSecurityProbe` (security-probes.ts:235), and caches only
+  public read-only analytics/OG endpoints via `edgeCached` (server.ts:189).
+- `storage.ts` persists traces, hits, aggregates and probe logs in Cloudflare D1 (`TraceRecord`
+  schema at storage.ts:218, `TraceStats` at storage.ts:234), committing hits atomically via
+  `commitHit` (storage.ts:671).
+- `bot-verification.ts` classifies claimed bots against operator-published IPv4 (`cidrContains4`,
+  bot-verification.ts:119) and IPv6 (`cidrContains6`, bot-verification.ts:179) CIDR ranges across 13
+  feeds (`BOT_RANGE_SOURCES`, bot-verification.ts:11-80).
+- `signals.ts` parses & cryptographically verifies RFC 9421 Web Bot Auth signatures (`parseWebBotAuth`,
+  signals.ts:273; `isSafePublicHttpsUrl`, signals.ts:306) and computes datacenter/header anomalies.
+- `security-probes.ts` classifies (`classifySecurityProbe`, security-probes.ts:202), aggregates into
+  campaigns (`securityProbeCampaigns`, security-probes.ts:526), and exports bounded unknown-404
+  reconnaissance traffic (`securityProbesToCsv`, security-probes.ts:645).
+- `reports.ts` executes bounded read-only analytical SQL queries (`queryTraces`, reports.ts:65),
+  family profiles (`agentProfileReport`, reports.ts:726), comparisons (`compareAgentsReport`,
+  reports.ts:856), cohorts (`cohortDailySeries`, reports.ts:1031), ASN spoofing (`asnSpoofingBreakdown`,
+  reports.ts:1100), daily rollups (`refreshDailyRollups`, reports.ts:1162), and CSV exports
+  (`tracesToCsv`, reports.ts:675).
+- `views.ts` renders all HTML and dynamic `1200×630` OpenGraph SVG cards (`traceOgSvg`,
+  views.ts:2573; `agentOgSvg`, views.ts:2671); `probes.ts` generates probe assets and the external
+  live-poller script `TRACE_LIVE_JS` (probes.ts:367).
+- `crons.ts` runs the hourly D1 snapshot-repair & rollup pass via `handleScheduledRepair` (crons.ts:149)
+  when `UA_TRACER_CRON` is enabled (wrangler.jsonc:14). `backfill.ts` / `backfill-verified.ts` are
+  operator-run maintenance CLIs wired through `d1-client.ts` (`createRemoteD1`, d1-client.ts:289);
+  `tools/export-deno-kv.ts`, `tools/deno-kv-to-d1.ts`, `tools/import-d1.ts`, and
+  `tools/verify-migration.ts` migrate historical Deno KV state into D1; `deploy-check.ts` probes
+  live deploys; `tools/prod-probe-loop.ts` is an on-demand headless Chrome verifier against live.
 - No authentication, no accounts, no admin surface: every endpoint is public by design and the
-  recorded corpus is public. There are no user secrets in the system (credential-shaped request
-  headers are redacted before storage (`SENSITIVE_HEADER_NAME`, storage.ts:22-31).
+  recorded corpus is public. Credential-shaped headers are redacted before storage
+  (`SENSITIVE_HEADER_NAME`, storage.ts:6-7).
 
 ## 2. Trust boundaries and actors
 
 ```
-Anonymous internet client (any UA, any headers, any URL, any POST body)
+Anonymous internet client (any UA, any headers, any cookie, any URL, any POST body)
         │  HTTPS
         ▼
-Deno Deploy edge ──► handler/routeHandler (server.ts:922,1051) ──► Deno KV (storage.ts)
-        │                    │
-        │                    ├─► operator-published bot-range feeds (HTTPS GET,
-        │                    │   `getBotRanges`, bot-verification.ts:117) — external data a verdict reads
-        │                    └─► views.ts HTML ──► back to any client (public corpus)
-Operator workstation ──► backfill CLIs / prod-probe-loop / deno deploy (trusted; holds DENO_KV_URL)
-
-Test harness (full tier, local only)
-        │  loopback CDP to its own Chrome
+Cloudflare Edge (`CF-Connecting-IP` / `request.cf`)
+        │
         ▼
-in-process handler on 127.0.0.1 ──► :memory: KV (never production)
+Worker `routeHandler` / `handler` (server.ts:1337) ──► Cloudflare D1 (`traces`, `hits`, `security_probes`, rollups)
+        │                                                    ▲
+        ├──► `getBotRanges` feeds (HTTPS GET, bot-verification.ts:216)
+        ├──► `verifyWebBotAuth` JWKS (`isSafePublicHttpsUrl`, signals.ts:306)
+        └──► `views.ts` HTML, `/og/*.svg`, & read-only `/api/*` JSON/CSV (redacted headers, no secret)
+
+Operator workstation ──► Wrangler / D1 migration / backfill CLIs (`createRemoteD1`, d1-client.ts:289)
+Test harness (local/CI) ──► loopback HTTP bridge ──► `:memory:` SQLite (`applySchema`, d1-client.ts:171)
 ```
 
 Actors:
 
-| Actor                                                             | Trust                        | Notes                                                                                                            |
-| ----------------------------------------------------------------- | ---------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| Anonymous client                                                  | **Untrusted**                | Chooses UA, headers, cookies, URL path, POST bodies.                                                             |
-| Crawling UA's browser                                             | **Untrusted**                | Executes first-party probe JS we serve; its reports/timings are client-authored data.                            |
-| Bot-range feed operators (Google, OpenAI, Bing, Anthropic, Apple) | Trusted for verdict _inputs_ | Pinned HTTPS URLs (`BOT_RANGE_SOURCES`, bot-verification.ts:11-49); their data decides `verified`.               |
-| Deno Deploy runtime                                               | Trusted infrastructure       | `info?.remoteAddr` (the connection peer) is the only address nobody can forge (`peerIp`, server.ts:74-86).       |
-| Operator (Paul)                                                   | Trusted                      | Runs the backfill CLIs, the prod-probe-loop harness and deploys; holds KV credentials.                           |
-| Test harness (full tier)                                          | Trusted, local only          | Spawns its own Chrome, dials it over loopback CDP, and navigates only the in-process handler over `:memory:` KV. |
+| Actor                                                                               | Trust                        | Notes                                                                                                       |
+| ----------------------------------------------------------------------------------- | ---------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| Anonymous client                                                                    | **Untrusted**                | Chooses UA, headers, `Signature-Agent` claims, cookies, URL path, query filters, POST bodies.               |
+| Crawling UA's browser                                                               | **Untrusted**                | Executes first-party probe JS and Worker script we serve; beacons/timings are client-authored data.         |
+| Bot-range feed operators (Google, OpenAI, Bing, Anthropic, Apple, Perplexity, etc.) | Trusted for verdict _inputs_ | Pinned HTTPS URLs (`BOT_RANGE_SOURCES`, bot-verification.ts:11-80); their feeds decide `verified`.          |
+| Web Bot Auth operators (`Signature-Agent` directories)                              | Cryptographically checked    | Directory URL gated by `isSafePublicHttpsUrl` (signals.ts:306) & checked by `verifyWebBotAuth` (signals.ts:522). |
+| Cloudflare Edge runtime                                                             | Trusted infrastructure       | Supplies `CF-Connecting-IP` (`trustedPeerIp`, server.ts:127) and `request.cf` (`extractCfMeta`, server.ts:143). |
+| Operator (Paul)                                                                     | Trusted                      | Runs Wrangler deploys, D1 migrations, `backfill*` CLIs, and `tools/prod-probe-loop.ts`.                     |
+| Test harness (local/CI)                                                             | Trusted, local only          | Blocks outbound fetch (`blockedFetch`, tests/testenv.ts:14) and binds `:memory:` SQLite (`applySchema`, tests/testenv.ts:24). |
 
 ## 3. Explicitly trusted (non-threats — do not flag these)
 
-- **The connection peer from `Deno.serve` info** (`peerIp`, server.ts:74): the runtime-reported TCP
-  peer. It is the sole address a bot verdict may use; treat it as ground truth.
-- **Server-minted identifiers**: `shortId()` (storage.ts:168, `crypto.getRandomValues`, 8 bytes over
-  a 62-char alphabet) and the per-trace secret minted beside it (`shortId`, server.ts:573-574).
-  Interpolating these into HTML or generated probe bodies is safe by construction.
-- **Server-owned constants in templates**: `AssetKind` labels (`KIND_LABEL`, views.ts:944), badge
-  classes, the inline stylesheet, and the fixed route strings. Only client-derived values need
-  escaping (see invariant I3).
-- **Inline `<style>` in page chrome and `style-src 'unsafe-inline'`** (`INLINE_STYLE` at
-  views.ts:132, `style-src 'self' 'unsafe-inline'` at server.ts:116): deliberate; the probe page's
-  report-only CSP violation is the experiment, not a defence gap.
-- **The per-trace `Content-Security-Policy-Report-Only` header** (`reportHeaders`,
-  server.ts:643-665): it is a probe instrument to detect CSP-reporting UAs, never a security
-  control.
-- **The enforced baseline CSP on every response** (`securityHeaders`, server.ts:107-134):
-  first-party-only `default-src 'self'`; the `data:` img-src and `unsafe-inline` style-src entries
-  intentional and narrow.
-- **Operator-local execution**: `deno task backfill*`, `deploy-check.ts`, tests (hermetic `:memory:`
-  KV per tests/testenv.ts). Local KV and `DENO_KV_URL` are operator-held.
-- **`tools/prod-probe-loop.ts` — the on-demand production harness** (contractually in no gate tier,
-  pinned by a `Deno.test` at tests/gate_mapping_test.ts:1067): the only browser/CDP harness that
-  targets a live origin, operator-run like the CLIs above. It spawns a local Chrome from an
-  env-selected binary (`CHROME`, tools/prod-probe-loop.ts:44) through `launchChrome`
-  (tools/prod-probe-loop.ts:130-131), with `--no-sandbox` and a loopback CDP endpoint
-  (`--remote-debugging-port=0`, tools/prod-probe-loop.ts:140), dialing the loopback `wsUrl` Chrome
-  itself prints to stderr (tools/prod-probe-loop.ts:157-158), and evaluates probe JS in the page
-  over that CDP (`Runtime.evaluate`, tools/prod-probe-loop.ts:177). The trace it audits is minted
-  normally and read back from the public `ua-tracer-trace` cookie (`traceId`,
-  tools/prod-probe-loop.ts:281-282) — no credential, no admin surface, nothing an anonymous client
-  lacks. Evidence (screenshots, summary.json) lands under the checkout's gitignored `artifacts/` dir
-  (`ARTIFACT_DIR`, tools/prod-probe-loop.ts:43); the target origin defaults to the production site,
-  overridable with `--origin`/`PROD_ORIGIN` (tools/prod-probe-loop.ts:41), so a run creates real,
-  ordinary traffic in the public corpus — exactly why it stays on demand and out of every gate tier.
-- **`tests/browser_journey_test.ts` — the browser/CDP boundary that only ever points at this
-  process** (full tier, or a delta touching it: docs/speed.md:106). It is the repo's second
-  Chrome-over-CDP driver and the one that never points at production: it spawns a local Chrome on a
-  loopback endpoint (`--remote-debugging-port=0`, tests/browser_journey_test.ts:131), dials the
-  socket the browser prints to stderr (the `DevTools listening on` line parsed into `wsUrl`,
-  tests/browser_journey_test.ts:149), and evaluates probe JS in the page (`Runtime.evaluate`,
-  tests/browser_journey_test.ts:223) against a server running in-process on 127.0.0.1, with the
-  in-memory KV that test harness setup pins (`getKv`, tests/testenv.ts:20), a throwaway profile and
-  `finally` teardown. What keeps it off production is the itinerary, not a sandbox: the only page it
-  navigates and asserts against is that in-process origin (`Page.navigate`,
-  tests/browser_journey_test.ts:208), and no production KV or credential is in play (ua-tracer-zev).
-  The task holds `--allow-net` (deno.json:17) and Chrome runs without an egress restriction, so a
-  future edit could leave loopback. Its CDP session is test output, not a production surface: the
-  same CDP mechanism as the harness above, a different origin. It is the only other place in the
-  repo where a browser runs, and the fast tier never starts one.
-- **`/api/health` disclosures** (`repairHealth`, server.ts:934-961): build id, repair schedule
-  state, timestamps — deliberately non-secret deploy-verification signals.
-- **Probe assets served for unknown traces** (`logHit`, server.ts:411-417): serving a static asset
-  body to a bot without recording a hit is intentional (probe reachability), not an information leak
-  — the bodies are fixed or derived only from the (validated) path segments.
+- **Edge peer address `CF-Connecting-IP`** (`trustedPeerIp`, server.ts:127): set by Cloudflare on
+  every edge request (or left absent in unit tests without Cloudflare edge termination). It is the
+  sole address `classifyBot` may trust for `verified`.
+- **Cloudflare `request.cf` edge telemetry** (`extractCfMeta`, server.ts:143): runtime-supplied
+  `asn`, `asOrg`, `country`, `colo`, `httpProtocol`, `tlsVersion`, `tlsCipher`, and `rttMs`. Bounded
+  to fixed column sizes before storage.
+- **Server-minted identifiers**: `shortId()` (storage.ts:400, `crypto.getRandomValues`, 12 bytes
+  mapped onto a 62-char alphabet) and the per-trace secret minted beside it (`shortId`,
+  storage.ts:400). Interpolating these into HTML or probe bodies is safe by construction.
+- **Server-owned constants in templates**: `KIND_LABEL` (views.ts:1176), badge classes,
+  `INLINE_STYLE` (views.ts:145), fixed route templates, and static `/static/trace-live.js`
+  (`TRACE_LIVE_JS`, probes.ts:367). Only client-derived values need escaping (invariant I3).
+- **Inline `<style>` and `'wasm-unsafe-eval'` in the baseline CSP**: `securityHeaders`
+  (server.ts:164-179) intentionally enables `style-src 'self' 'unsafe-inline'` for probe instrumentation
+  and `'wasm-unsafe-eval'` (server.ts:169) so first-party `jsBody` (probes.ts:195) can compile a
+  fixed tiny WebAssembly module as a probe without enabling `unsafe-eval`.
+- **Edge caching on public analytics only**: `edgeCached` (server.ts:189) caches only `GET`
+  responses on public non-secret aggregate/view routes (`/reports`, `/security`, `/agent/*`,
+  `/compare`, `/api/stats`, `/api/agent/*`, `/og/*`), never `/`, `/trace/{id}`, `/r/*`, or
+  `/api/health`.
+- **Operator-local execution**: `npm run backfill*`, `deploy:check`, migration scripts, and tests
+  (`applySchema`, tests/testenv.ts:24). Local tests run with outbound HTTP fetch disabled
+  (`blockedFetch`, tests/testenv.ts:14).
+- **`tools/prod-probe-loop.ts` — on-demand live browser harness** (in no gate tier): spawns a local
+  Chrome (`CHROME`, tools/prod-probe-loop.ts:39) via `launchChrome` (tools/prod-probe-loop.ts:125),
+  evaluates probe state over loopback CDP (`Runtime.evaluate`, tools/prod-probe-loop.ts:236), and
+  writes artifacts under `ARTIFACT_DIR` (tools/prod-probe-loop.ts:38). Creates ordinary public
+  traffic on demand only.
+- **`tests/browser_journey_test.ts` — in-process browser journey** (full gate only): spawns Chrome
+  with a throwaway dir named `chrome-profile-` (tests/browser_journey_test.ts:249), navigates only
+  its local loopback bridge via `Page.navigate` (tests/browser_journey_test.ts:284), and inspects
+  DOM state via `Runtime.evaluate` (tests/browser_journey_test.ts:296).
+- **`/api/health` status disclosures** (`repairHealth`, server.ts:1348-1359): exposes build ID,
+  repair timestamps, and `REPAIR_ENV_VAR` readiness (`crons.ts`, crons.ts:10) — deliberately
+  non-secret deploy-verification signals.
+- **Probe assets served for unknown traces** (`handleAsset`, server.ts:351): returning fixed
+  recognized probe bodies for an unstored trace id allows zero-state bot probing while writing zero
+  rows (`logHit`, storage.ts:819).
 
 ## 4. Untrusted attack surfaces
 
-### 4.1 Claimed User-Agent (header; any bytes)
+### 4.1 Claimed User-Agent, family slugs, and query/filter parameters
 
-- Recorded on every trace/hit (`user-agent` at server.ts:322, `TraceRecord` at storage.ts:98), and
-  on each hit (`HitRecord` at storage.ts:151); indexed as a KV key segment via `normUa`
-  (storage.ts:212), which caps the segment itself (`MAX_TRACE_UA_CHARS = 200`, storage.ts:293) so a
-  client-supplied lookup filter (`?ua=`, ua-tracer-72c) cannot mint an oversized key either; the
-  stored field is also bounded before write (`boundSeedRecord` storage.ts:312, `boundRecord`
-  storage.ts:402). An unbounded UA once broke the atomic on the key-size limit (ua-tracer-dpb
-  shape).
-- Rendered on every public page only through `escapeHtml` (views.ts:53) — attribute-safe (`"`, `'`
-  escaped) in `title=` attributes and `<a>` hrefs that use `encodeURIComponent`.
-- Drives bot classification by case-insensitive substring match (`BOT_RANGE_SOURCES`,
-  bot-verification.ts:173, 226): a fake UA can only ever obtain the verdict model's honest answers —
-  `unverified` when ranges exist and the peer is outside them, else `unverifiable` (that verdict is
-  returned at bot-verification.ts:160; the families with no published ranges are listed at
-  `UNVERIFIABLE_BOTS` (bot-verification.ts:49-52), and the range-match rules are `cidrContains4`
-  (bot-verification.ts:90-99)).
+- Recorded on traces, hits, probes, and security probes; indexed/truncated via `normUa`
+  (storage.ts:414) and `MAX_TRACE_UA_CHARS` (storage.ts:427) inside `boundSeedRecord` (storage.ts:479).
+- Rendered on every public HTML page and SVG card exclusively via `escapeHtml` (views.ts:76).
+- `/agent/{slug}` and `/og/agent/{slug}.svg` reject anything outside the curated `KNOWN_AGENT_FAMILIES`
+  allowlist (`resolveAgentFamilyBySlug`, storage.ts:182) with 404 before querying D1.
+- Report/list endpoints (`/traces`, `/reports`, `/security`, `/compare`, `/api/*`) validate enums,
+  coerce positive integer limits, and use parameterized SQL bindings (`queryTraces`, reports.ts:65;
+  `recentSecurityProbes`, security-probes.ts:338) — never string interpolation into SQL.
+- CSV downloads (`tracesToCsv`, reports.ts:675; `securityProbesToCsv`, security-probes.ts:645) pass
+  every cell through formula neutralization (`csvCell`, reports.ts:665) prefixing `=`, `+`, `-`, `@`,
+  `\t`, `\r` with `'`.
+- Claimed UAs drive bot classification via `BOT_RANGE_SOURCES` (bot-verification.ts:11-80) and
+  `UNVERIFIABLE_BOTS` (bot-verification.ts:82), so spoofing yields `unverified` or `unverifiable`
+  via `classifyBot` (bot-verification.ts:267).
 
 ### 4.2 Claimed addresses: `x-forwarded-for`, `x-real-ip`
 
-- Deno Deploy sets no forwarding header of its own; a client-supplied `x-forwarded-for` arrives
-  verbatim (`clientIp`, server.ts:82-89 comment, measured live 2026-10-13). So:
-  - `clientIp` (server.ts:89) prefers the **connection peer**; claimed headers are recorded only
-    when no peer exists, and then only as **recorded context, never verdict input**.
-  - Verdicts use `peerIp(info)` exclusively: `classifyBot` is called with the peer address
-    (server.ts:581); it documents `ip` must be the trusted connection peer, and that a missing peer
-    is `unverifiable`, never evidence of spoofing (`classifyBot`, bot-verification.ts:156-163).
-  - `backfill-verified.ts` refuses to republish `verified` for a stored trace whose IP matches a
-    forwarding header in its own recorded headers (`storedIpSource`, backfill-verified.ts:94-105;
-    case-insensitive compare via `sameAddress`, backfill-verified.ts:74, ua-tracer-4c9 and 9df9b9e)
-    — re-tagging `unverifiable` instead.
-- Accepted residual: a claimed address may be _stored_ and _displayed_ as data (bounded to 64 chars,
-  `MAX_TRACE_IP_CHARS`, storage.ts:294). It must never decide anything.
+- Cloudflare sets `x-forwarded-for` alongside client forwarding chains. Therefore:
+  - `trustedPeerIp` (server.ts:127) accepts only `CF-Connecting-IP` (normalized). `clientIp`
+    (server.ts:133) falls back to forwarding headers solely for display context, while `ipSource`
+    (server.ts:638-642) records `"peer"`, `"claimed"`, or `"unknown"` on the trace.
+  - Verdicts pass `trustedPeerIp` directly to `classifyBot` (bot-verification.ts:267); missing
+    peer IPs yield `unverifiable`, never `unverified`.
+  - Both IPv4 (`ipv4ToInt`, bot-verification.ts:100; `cidrContains4`, bot-verification.ts:119) and
+    IPv6 (`ipv6ToBigInt`, bot-verification.ts:152; `cidrContains6`, bot-verification.ts:179) peers are
+    normalized identically (including IPv4-mapped `::ffff:` addresses).
+  - `runBackfillVerified` (backfill-verified.ts:55) inspects `storedIpSource`
+    (backfill-verified.ts:32) and `sameAddress` (backfill-verified.ts:22), refusing to republish
+    `verified` when the address came from a forwarding header or cannot be proven peer-sourced.
+- Accepted residual: claimed forwarding addresses may be stored up to `MAX_TRACE_IP_CHARS`
+  (storage.ts:428) and shown with provenance, never trusted as verdict inputs.
 
-### 4.3 Probe URL segments: `/r/{id}[/{secret}]/{asset}`
+### 4.3 Probe URL segments: `/r/{id}[/{secret}]/{asset}` & `/r-disallowed/` trap
 
-- **Method contract** (ua-tracer-9jp): `allowedMethodsFor` (server.ts:807) is consulted before
-  dispatch, so `OPTIONS` gets `204` + `Allow` and a method a path does not serve gets `405` +
-  `Allow` instead of being run through a handler that serves the resource. Nothing about the request
-  is reflected in either answer, it does not depend on whether an id exists, and no trace or hit is
-  written. `/api/health` is answered above the gate and accepts any method.
-- Router regexes split the path (`assetMatchSecret`, server.ts:992-1007); `handleAsset` then gates
-  both `id` and `secret` against `PROBE_SEGMENT = /^[0-9a-zA-Z_-]{1,64}$/` (server.ts:301-310) —
-  exactly the alphabet `shortId()` mints — before any KV lookup, logging, or body generation. A
-  crafted segment gets the same 404 a missing trace gets: nothing is reflected, nothing is logged
-  (invariant I6 / ua-tracer-82v). The `/trace/{id}` read applies the same gate before its own lookup
-  (`PROBE_SEGMENT`, server.ts:768) for the same reason the probe routes do: a segment that could not
-  have been minted must never become a KV key part (ua-tracer-6v1).
-- The secret check (`storedSecret`, server.ts:325-347) returns **404 indistinguishable from
-  not-found** for a wrong/missing secret on a secret-bearing trace, and legacy `/r/{id}/…` URLs are
-  refused for secret-bearing traces — probes cannot enumerate traces or secrets.
-- Generated bodies that reflect `id`/`secret` (CSS url()/comments, JS, manifest, iframe HTML) do so
-  only after `PROBE_SEGMENT` and, belt-and-braces, `cssSafeSegment` (probes.ts:22-35), which
-  hex-escapes everything outside the alphabet so a segment can never close a CSS comment or string.
+- **Method contract**: `allowedMethodsFor` (server.ts:1203) runs before route handlers, answering
+  `OPTIONS` with `204` + `Allow` and unsupported methods with `405` + `Allow` without touching D1 or
+  reflecting request details. `/api/health` is exempt above the gate.
+- `handleAsset` (server.ts:351), `handleTrace` (server.ts:835), and `handleOgTrace` (server.ts:1168)
+  validate `id` and `secret` against `PROBE_SEGMENT` (server.ts:349) before any D1 query or body synthesis.
+- `storedSecret` (server.ts:374-383) enforces per-trace secrets identically on `/r/`,
+  `speculation.json` (`speculationRulesBody`, probes.ts:459), and `/r-disallowed/` trap requests,
+  returning byte-identical 404s for wrong secrets or secretless URLs on secret-bearing traces.
+- Valid `robots-disallowed` hits append `"robots-disallowed-fetched"` via `appendTraceAnomalyFlag`
+  (storage.ts:972) only after secret verification passes.
+- Generated assets (`assetBase`, probes.ts:8; `cssBody`, probes.ts:162; `jsBody`, probes.ts:195;
+  `workerBody`, probes.ts:310; `disallowedAssetBase`, probes.ts:448; `markdownAltBody`, probes.ts:453)
+  validate segments and apply `cssSafeSegment` (probes.ts:15) before emitting payloads.
 
-### 4.4 Trace cookie on `GET /` (`ua-tracer-trace`)
+### 4.4 Web Bot Auth (RFC 9421 headers) & SSRF surface
 
-- The cookie is client-controlled text; only an id-shaped claim (`[a-zA-Z0-9_-]+`, ≤64 chars,
-  `cookieMatch`, server.ts:553-565) may become a KV key part, and a claim that misses simply mints a
-  fresh trace. Reuse is an anti-spam measure (`COOKIE_NAME`, server.ts:543-570), not an auth
-  mechanism. The cookie is `SameSite=Lax`, `Secure` on https (server.ts:661-665).
+- Incoming `Signature-Agent`, `Signature-Input`, and `Signature` headers are untrusted attacker input
+  parsed cleanly with size caps by `parseWebBotAuth` (signals.ts:273).
+- Before outbound key discovery, `isSafePublicHttpsUrl` (signals.ts:306) rejects non-HTTPS schemes,
+  `localhost`, `.local`, `.internal`, IPv4/IPv6 literals, credentials, and non-443 ports.
+- `verifyWebBotAuth` (signals.ts:522) fails closed unless `tag="web-bot-auth"`, `signature-agent` is
+  signed, `expires` is valid, and Web Crypto `Ed25519` verifies against the fetched JWK within 2.5 s.
+- Anomaly classification (`detectTraceAnomalies`, signals.ts:792; `isDatacenterAsn`, signals.ts:729)
+  is informational only and never modifies peer IP bot verification verdicts.
 
-### 4.5 POST bodies: `/r/{id}/{secret}/timing`, `csp-report`, `report`
+### 4.5 Trace cookie & `cookieSent` signal
 
-- The **read** is bounded first (`readBoundedBody`, server.ts:161; 32 KiB, below KV's 64 KiB value
-  cap; declared-length refused pre-read, streaming abandoned mid-read → `413` (`payloadTooLarge`,
-  server.ts:200-208). An over-limit post costs the payload, never the probe record (ua-tracer-0ms).
-- `boundTiming` (server.ts:260) projects each attacker-shaped timing entry onto six known fields
-  with per-field char caps and drops/truncates the rest, reporting the truncation into the reserved
-  evidence namespace (`timingTruncated` evidence key, server.ts:382; the literal
-  `x-timing-truncated` lives at storage.ts:68).
-- CSP/Reporting bodies are stored under the reserved `x-report-body` key, sliced to 4000 chars
-  (`EVIDENCE_KEYS`, server.ts:407), and rendered escaped in the trace view (`reportBodies`,
-  views.ts:985-1001 region).
-- Malformed JSON is ignored (`catch`), never reflected raw.
+- `COOKIE_NAME` (server.ts:619) reuse on `GET /` validates shape through `cookieMatch`
+  (server.ts:624) in `handleHomepage` (server.ts:605). Unknown or expired claims mint a fresh trace.
+- On probe sub-requests, `cookieSent` (server.ts:369) records only a boolean (`cookie` header
+  contains `ua-tracer-trace=<id>`) via `logHit` (storage.ts:819) — raw cookie values are never stored,
+  and `Cookie` stays redacted (`SENSITIVE_HEADER_NAME`, storage.ts:6-7).
 
-### 4.6 Arbitrary request headers (all names, all values)
+### 4.6 POST bodies & arbitrary request headers / reserved evidence namespace
 
-- Reach a record only through `clientHeaders` (storage.ts:85):
-  - the **reserved evidence namespace** `x-report-*`, `x-timing-*`, `x-payload-`
-    (`SYNTHETIC_HEADER_PREFIXES`, storage.ts:44-58) is stripped — a client can never write a "server
-    said" annotation (ua-tracer-0l9, ua-tracer-egg);
-  - credential-shaped names are redacted (`SENSITIVE_HEADER_NAME`, storage.ts:22-31).
-- The strip is **re-applied at the persistence boundary** (`withEvidence`, storage.ts:652-666), and
-  evidence may enter only through the explicit `evidence` argument keyed by `EVIDENCE_KEYS`
-  (storage.ts:61-71), stored lowercase (ua-tracer-t8v/bns). `tests/gate_mapping_test.ts` fails if a
-  reserved name is written as a literal outside tests.
-- Long header values are truncated (`MAX_HEADER_VALUE_CHARS`, 4096 chars at storage.ts:389) and the
-  whole record is kept under `MAX_RECORD_BYTES` (48 KiB, storage.ts:287) with loud, non-fatal
-  degradation (`boundRecord`, storage.ts:402; `storeRecordAlone`, storage.ts:594) so a KV rejection
-  can never escape as a 500 (ua-tracer-emp, ua-tracer-6zl).
+- POST probe reads go through `readBoundedBody` (server.ts:235), rejecting >32 KiB payloads with `413`
+  (`payloadTooLarge`, server.ts:273) before parsing. `boundTiming` (server.ts:314) projects onto fixed fields.
+- Request headers enter trace/hit records solely through `clientHeaders` (storage.ts:62), redacting
+  credentials (`SENSITIVE_HEADER_NAME`, storage.ts:6-7) and stripping reserved prefixes `x-report-*`,
+  `x-timing-*`, and `x-payload-*` (`SYNTHETIC_HEADER_PREFIXES`, storage.ts:31; `isSyntheticHeaderName`,
+  storage.ts:33). `withEvidence` (storage.ts:805) re-applies `clientHeaders` at persistence inside
+  `logHit` (storage.ts:819), admitting annotations only via `EVIDENCE_KEYS` (storage.ts:42).
+- Public JSON APIs (`handleApiTrace`, server.ts:851; `handleApiTraces`, server.ts:880) strip internal
+  `secret` values and re-run `redactHeaders` (storage.ts:9). Header values cap at `MAX_HEADER_VALUE_CHARS`
+  (storage.ts:430) and records stay under `MAX_RECORD_BYTES` (storage.ts:426) via `storeRecordAlone`
+  (storage.ts:755).
 
-### 4.7 Stored corpus rendered publicly (stored-XSS surface)
+### 4.7 Unknown-404 security recon sensor (`security_probes`)
 
-- Everything client-derived in KV (UA, header names/values, timing names, report bodies, probe
-  paths, bot notes) is rendered through `escapeHtml` (views.ts:53) in every view; numeric fields are
-  numbers; `kinds` come from the fixed `AssetKind` union. Probe-path display and filter links slice
-  to the stored bounds first (`MAX_PROBE_PATH_CHARS`, views.ts:778-779, 842-843) — legacy unbounded
-  rows predate the write bound.
-- The waterfall (`traceDetailHtml`, views.ts:971) renders `escapeHtml(e.name)` and `initiatorType`
-  (`initiatorType`, views.ts:1080-1088).
+- Unrecognized non-`OPTIONS` paths outside `/r/`, `/r-disallowed/`, `/trace/`, `/agent/`, and `/og/`
+  reach `secMatch` (server.ts:1499-1501) and `classifySecurityProbe` (security-probes.ts:202).
+- `logSecurityProbe` (security-probes.ts:235) bounds paths (`MAX_SEC_PROBE_PATH_CHARS`,
+  security-probes.ts:23) and queries (`MAX_SEC_PROBE_QUERY_CHARS`, security-probes.ts:24), redacts headers,
+  and deduplicates per `UNIQUE (hour_bucket` (migrations/0001_initial.sql:94).
+- Recon rows expire after `SECURITY_PROBE_TTL_MS` (security-probes.ts:22) via
+  `pruneExpiredSecurityProbes` (security-probes.ts:458) inside `runRepairPass` (crons.ts:46), alongside
+  hourly rollup maintenance (`refreshDailyRollups`, reports.ts:1162).
 
-### 4.8 External bot-range feeds (verdict inputs)
+### 4.8 Stored corpus rendered publicly (XSS & SVG card surface)
 
-- Fetched only from pinned operator URLs (`BOT_RANGE_SOURCES`, bot-verification.ts:11-49) with a 5 s
-  timeout (`BOT_RANGE_FETCH_TIMEOUT_MS`, bot-verification.ts:66), parsed leniently
-  (`ipv4Prefix`/`ipv6Prefix` only, bot-verification.ts:141-143), cached in KV for 24 h
-  (`BOT_RANGES_TTL_MS`, bot-verification.ts:65, 153-155).
-- A hostile/compromised feed can only shift verdicts within the published model (make `unverified`
-  look `verified` for its own family). It cannot inject code, records or HTML. A failed fetch
-  degrades to `unverifiable` — never to `verified` (fail-closed, lines 156-161), and an empty set is
-  never cached (lines 156-160).
+- All client strings (UA, headers, probe paths, query filters, report bodies, security recon paths,
+  Web Bot Auth notes, anomaly flags, baseline comparisons) pass through `escapeHtml` (views.ts:76)
+  across `traceDetailHtml` (views.ts:1261), `serverWaterfallSvg` (views.ts:1214), `reportsPageHtml`
+  (views.ts:1695), `securityPageHtml` (views.ts:2037), `agentPageHtml` (views.ts:2258),
+  `comparePageHtml` (views.ts:2439), `traceOgSvg` (views.ts:2573), and `agentOgSvg` (views.ts:2671).
+- Client-side live updates load only from static first-party `/static/trace-live.js` (`TRACE_LIVE_JS`,
+  probes.ts:367) using DOM node text construction.
 
-### 4.9 Availability and write cost (unauthenticated writes)
+### 4.9 External bot-range feeds & write durability
 
-- Every `GET /` mints a trace and every asset hit writes a record; there is no rate limit. The
-  cookie-reuse path (4.4) caps one human browser's pollution. Per-record bounds (4.5, 4.6) cap the
-  cost of any single write; listing endpoints are bounded scans (`recentTraces(200)`,
-  `recentProbes(400)`; `searchTracesByUa` collects ≤2000, storage.ts:740-742).
-- Counter updates use deadline-bounded compare-and-set (`casRetry`, storage.ts:269, 2 s budget) plus
-  a single-transaction record+increment fold (`commitHit`, storage.ts:478), so concurrent hits
-  cannot silently lose counts; losses degrade loudly and are repairable by `deno task backfill`
-  (`CAS_DEADLINE_MS`, storage.ts:243-263 comment chain; ua-tracer-3re, -plx, -6sn).
+- Bot CIDRs fetch solely from pinned URLs in `BOT_RANGE_SOURCES` (bot-verification.ts:11-80) with
+  `BOT_RANGE_FETCH_TIMEOUT_MS` (bot-verification.ts:98), cached for `BOT_RANGES_TTL_MS`
+  (bot-verification.ts:97) via `getBotRanges` (bot-verification.ts:216). Failures fail closed.
+- Hit counts update atomically in D1 `db.batch` via `commitHit` (storage.ts:671); listing and rollup
+  queries are strictly bounded (`recentTraces`, storage.ts:1029; `searchTracesByUa`, storage.ts:1042;
+  `crawlerCapabilityMatrix`, reports.ts:438; `botSpoofingReport`, reports.ts:468; `dailyActivitySeries`,
+  reports.ts:535; `protocolAndNetworkBreakdown`, reports.ts:610; `recentSecurityProbes`,
+  security-probes.ts:338; `securityProbeSummary`, security-probes.ts:388; `securityProbeHourlySeries`,
+  security-probes.ts:467; `securityProbeCampaigns`, security-probes.ts:526).
 
 ## 5. Bug-shape hints from history
 
-Past fixes concentrate on a few recurring shapes. The standing verification question for any new
-change: **"was the fix applied at the boundary (storage/write path), and does the same shape recur
-at the next ingress?"**
+The standing audit question for every change remains: **"was the fix applied at the boundary, and
+does the same shape recur at the next ingress?"**
 
-Git shas are backticked; `ua-tracer-*` ids are beads. Standing question: **"was the fix applied at
-the boundary, and does the same shape recur at the next ingress?"** (it did recur — twice for the
-evidence namespace, three times for address normalisation).
-
-| Shape                                                  | Past instances (sha / bead)                                                                                                                                                                     | Guard today                                                                                                                                                                                                  |
-| ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Verdict minted from a forwarding header                | `6032598` (ua-tracer-8i2); backfill re-publishing stored client IPs `ed2d342` (ua-tracer-4c9)                                                                                                   | `peerIp`-only verdicts (server.ts:74); `storedIpSource` provenance re-tagging (backfill-verified.ts:94)                                                                                                      |
-| Verdict falsehood from unchecked addresses             | `6041a17` ("unknown" → spoof), `c627bd1` (ua-tracer-917 IPv6 peer), `c3625c7` (ua-tracer-505), ua-tracer-94u (unfalsifiable bots)                                                               | fail-closed `unverifiable` branches (bot-verification.ts:163-225)                                                                                                                                            |
-| Case/normalisation drift (`::FFFF:`, header spellings) | ua-tracer-5k6, then the third copy regressed as ua-tracer-7si (`9df9b9e`)                                                                                                                       | `unmapIpv4` case-insensitive (server.ts:67); `sameAddress` (backfill-verified.ts:74)                                                                                                                         |
-| Reserved evidence name forged from the wire            | ua-tracer-0l9 (`d6f730c`); bypassed by new write paths → ua-tracer-egg (`d1e90d8`); mixed-case slip ua-tracer-fm6/t8v (`b7d1b0a`, `6beecc6`); bare truncation literal ua-tracer-4dh (`d43a4db`) | `EVIDENCE_KEYS` (storage.ts:44-65) + `clientHeaders` (storage.ts:85) + `withEvidence` at the write (storage.ts:660); guard tests                                                                             |
-| Stored XSS / reflection                                | ua-tracer-4p0 (P1, `368d463`: unescaped `initiatorType`, forwarded host poisoning og/twitter meta); ua-tracer-82v (`d981466`: crafted `/r/` segment reflected as text/css)                      | `escapeHtml` everywhere (views.ts:53); canonical/og meta URLs from `CANONICAL_ORIGIN` (views.ts:433, 599-600); `PROBE_SEGMENT` (server.ts:301) + `cssSafeSegment` (probes.ts:22)                             |
-| Credential disclosure via stored headers               | ua-tracer-780 (P2, `7e28686`: Authorization/Cookie persisted and rendered)                                                                                                                      | redaction at ingest, at write, and re-applied on read (`SENSITIVE_HEADER_NAME`, storage.ts:22-31)                                                                                                            |
-| Unbounded unauthenticated writes / enumeration         | ua-tracer-0l8 (`97b0e6f`: orphan hits for unknown traces); ua-tracer-9v6 (wrong secret writes nothing)                                                                                          | unknown-trace probes serve but persist nothing (`logHit`, server.ts:411-417); indistinguishable 404s (`storedSecret`, server.ts:325-347); per-trace secret `5f5a472`                                         |
-| Oversized client input → unhandled 500 / lost record   | ua-tracer-dpb (cookie key), ua-tracer-6zl (identity fields), ua-tracer-emp (rejected record), ua-tracer-0ms/`c6c1081` (bodies at the read), ua-tracer-6v1 (`/trace/{id}` key)                   | bounds before write + loud record-alone fallback (`MAX_RECORD_BYTES`, storage.ts:279-304, 394, 586; `payloadTooLarge`, server.ts:158-208), and `PROBE_SEGMENT` before an id is a KV key (server.ts:301, 768) |
-| Silent counter loss under concurrency                  | ua-tracer-3re, -plx, -5ub, -6sn, -swf; accuracy-over-latency trade ua-tracer-c02                                                                                                                | CAS deadline + record/increment fold + unique hit keys (`CAS_DEADLINE_MS`, storage.ts:248-270, 470, 632)                                                                                                     |
-| Security headers on some exits only                    | ua-tracer-8mc (`f4ba76d` baseline, then `01c168d`/2932de4 at every exit)                                                                                                                        | `securityHeaders` at the `handler` wrapper (`handler`, server.ts:1051-1061) and in `noStore`                                                                                                                 |
-
-Still open, tracked (listed here so the gap is modelled, not rediscovered): **ua-tracer-sgz** —
-legacy records already carrying a forged verdict in KV still render "verified" until a
-`backfill-verify` run, because TraceStats has no provenance field to fail the display closed.
-
-Closed after the bootstrap: **ua-tracer-uct** — a throw inside `routeHandler` used to escape as
-Deno's bare default 500, which carries none of the baseline headers. `handler` now wraps the route
-in a try/catch, substitutes a plain 500 on a throw and sets the baseline on it, and sets the
-baseline on every other exit too (`securityHeaders`, server.ts:1051-1061), so I9 holds for thrown
-requests as well.
+| Shape | Past bug shape | Guard today |
+| --- | --- | --- |
+| Verdict from forwarding header | Spoofed `x-forwarded-for` marked `verified` | Peer-only `trustedPeerIp` (`server.ts`, server.ts:127); `ip_source` (`ipSource`, server.ts:638-642); `storedIpSource` (backfill-verified.ts:32) |
+| Verdict falsehood on missing/IPv6 peers | IPv6 or unknown peer mislabelled spoofed | IPv4 + IPv6 normalization & fail-closed `unverifiable` (`classifyBot`, bot-verification.ts:267) |
+| Web Bot Auth SSRF / forged agent | Unvalidated `Signature-Agent` URL fetching internal hosts | `isSafePublicHttpsUrl` (signals.ts:306) + fail-closed Ed25519 `verifyWebBotAuth` (signals.ts:522) |
+| Reserved evidence spoofed from wire | Client sending reserved `x-*` headers | `SYNTHETIC_HEADER_PREFIXES` (storage.ts:31) stripped in `clientHeaders` (storage.ts:62) and `withEvidence` (storage.ts:805) |
+| Stored XSS / SVG / CSV injection | Unescaped strings in HTML/SVG/CSV | `escapeHtml` (views.ts:76); `CANONICAL_ORIGIN` (views.ts:120); `csvCell` (reports.ts:665); `securityProbesToCsv` (security-probes.ts:645) |
+| Credential disclosure in headers/APIs | `Cookie` / `Authorization` / `secret` exposed | `redactHeaders` (storage.ts:9) on write + read; `handleApiTrace` strips secret (server.ts:851) |
+| Concurrent hit count loss | Async read-modify-write drops | Atomic `commitHit` (storage.ts:671) + hourly `runRepairPass` (crons.ts:46) |
+| Security headers missing on throws/404s | Bare 500s or edge-cached responses missing CSP | `securityHeaders` (server.ts:164-179) in `handler` and `edgeCached` (server.ts:189) |
 
 ## 6. Security invariants for auditors
 
-- **I1 — Peer-only verdicts.** `classifyBot` is called with the connection peer (`peerIp`) or
-  `null`, never with `clientIp`'s claimed-header fallback. A stored `verified` must be republishable
-  only when `storedIpSource` says `"peer"` (backfill-verified.ts:94).
-- **I2 — Reserved evidence namespace.** A header named `x-report-*` / `x-timing-*` / `x-payload-`
-  can never enter a record from the wire; new annotations go into `EVIDENCE_KEYS` (storage.ts:65)
-  and are written only via `logHit`'s `evidence` argument, stored lowercase. Never as literals at
-  call sites (`gate_mapping_test` enforces).
-- **I3 — Escape at render.** Every client-derived string in HTML passes `escapeHtml` (views.ts:53);
-  attribute contexts additionally use `encodeURIComponent` for hrefs. Only server-minted ids and
-  fixed enums interpolate raw. Generated CSS/JS reflect path segments only after `PROBE_SEGMENT` +
-  `cssSafeSegment`.
-- **I4 — Unenumerable secrets.** Wrong/missing secret and not-found are byte-identical 404s; legacy
-  URLs are refused on secret-bearing traces (`storedSecret`, server.ts:325-347).
-- **I5 — Bounded writes, loud degradation.** Every client-shaped field is bounded before a KV write
-  (`MAX_RECORD_BYTES`, storage.ts:279-304, 374, 394); a record KV would reject must fall back to
-  smaller forms with a warning, never throw off the request path.
-- **I6 — Fail-closed verdicts.** An unresolvable range check (fetch failure, no peer, IPv6 peer, no
-  published ranges) yields `unverifiable`, never `verified` (bot-verification.ts:163-225).
-- **I7 — Credential redaction.** Credential-shaped header names are `[redacted]` before storage
-  (`SENSITIVE_HEADER_NAME`, storage.ts:22-31), re-applied at render (views.ts trace detail
-  re-redacts).
-- **I8 — Probe loss is loud.** Any dropped payload/truncated record is visible in the trace
-  (reserved markers) and in warnings, and counts are re-derivable with `deno task backfill`.
-- **I9 — Headers at every exit.** The defensive baseline (`securityHeaders`, server.ts:107) is
-  applied at the `handler` wrapper for every response including errors/404s; `HEAD` returns GET's
-  headers with an empty body.
+- **I1 — Peer-only verdicts.** `classifyBot` (bot-verification.ts:267) uses only `trustedPeerIp`
+  (server.ts:127), never `clientIp` forwarding headers. `runBackfillVerified` (backfill-verified.ts:55)
+  never promotes claimed provenance (`storedIpSource`, backfill-verified.ts:32).
+- **I2 — Reserved evidence namespace.** `x-report-*`, `x-timing-*`, and `x-payload-*` cannot enter
+  from wire headers (`clientHeaders`, storage.ts:62; `withEvidence`, storage.ts:805); annotations come
+  only from `EVIDENCE_KEYS` (storage.ts:42).
+- **I3 — Escape HTML/SVG & neutralize CSV.** All untrusted strings go through `escapeHtml`
+  (views.ts:76) in HTML/SVG cards (`traceOgSvg`, views.ts:2573; `agentOgSvg`, views.ts:2671) and CSV
+  formula escaping (`csvCell`, reports.ts:665; `securityProbesToCsv`, security-probes.ts:645).
+- **I4 — Unenumerable trace secrets.** Wrong/missing secrets on `/r/`, `speculation.json`, and
+  `/r-disallowed/` return indistinguishable 404s via `storedSecret` (server.ts:374-383);
+  `handleApiTrace` (server.ts:851) strips the secret.
+- **I5 — Bounded writes & deduped recon.** Record sizes, POST bodies, and unknown-404 paths are
+  bounded before D1 insertion (`MAX_RECORD_BYTES`, storage.ts:426; `readBoundedBody`, server.ts:235;
+  `logSecurityProbe`, security-probes.ts:235), and recon writes collapse via `UNIQUE (hour_bucket`
+  (migrations/0001_initial.sql:94).
+- **I6 — Fail-closed verdicts & Web Bot Auth.** Missing peer IPs, network errors, and invalid
+  signatures never yield verified status (`getBotRanges`, bot-verification.ts:216; `verifyWebBotAuth`,
+  signals.ts:522).
+- **I7 — Credential redaction everywhere.** Sensitive headers are redacted on ingest (`clientHeaders`,
+  storage.ts:62), recon capture (`logSecurityProbe`, security-probes.ts:235), and output
+  (`redactHeaders`, storage.ts:9); `cookieSent` (server.ts:369) never records cookie values.
+- **I8 — Probe durability & rollups.** `commitHit` (storage.ts:671) updates hit rows and counters
+  atomically, and `runRepairPass` (crons.ts:46) reconciles counts, refreshes `daily_trace_rollups`
+  (migrations/0002_rollups_and_signals.sql:4) and `daily_security_rollups`
+  (migrations/0002_rollups_and_signals.sql:16), and expires old probes.
+- **I9 — Defensive headers & safe edge cache.** `securityHeaders` (server.ts:164-179) wraps every
+  `routeHandler` exit inside `handler` (server.ts:1508-1521); `edgeCached` (server.ts:189) caches only
+  public GET views.
 
 ## 7. Explicit exclusions (accepted risks / wontfix)
 
-- **No authentication or rate limiting anywhere.** The public corpus _is_ the product; anyone may
-  mint traces and hit probes at will. Mitigation is bounded write cost, not access control.
-- **UA spoofing is undetectable in general.** For bots that publish no ranges (e.g. ChatGPT-User)
-  the honest verdict is `unverifiable` by design; a `verified` claim is only as strong as the
-  operator's published feed.
-- **Claimed forwarding addresses are stored and shown as data** (never verdict input). Storing
-  attacker-chosen text in a clearly-labelled field is intentional.
-- **IPv6 peers are not range-matched** (verdict `unverifiable`, not "spoofed"): known, documented
-  limitation (`ipv4ToInt`, bot-verification.ts:185-199), fixed shape referenced as
-  `tm-bot-verdict-ipv6-false-spoof`.
-- **Inline `<style>` + `style-src 'unsafe-inline'`** for page chrome, and `img-src 'self' data:` in
-  the enforced baseline: deliberate, narrow, reviewed here so scanners don't re-flag them.
-- **Probe JS runs in arbitrary visitors' browsers**: first-party code only, no credentials or user
-  data exist to steal; a hostile client "attacking itself" is out of scope.
-- **`/api/health` reveals build id and repair state**: intentional deploy-verification surface, no
-  secrets (`repairHealth`, server.ts:934-961).
-- **IPs are recorded but not displayed** in list views today; surfacing them later must respect I7's
-  redaction rules and the stored-bounds (I5).
-- **The KV corpus is operator-visible via `DENO_KV_URL`**: trusted-operator surface, out of scope
-  for the public threat model.
-- **Legacy forged annotations/verdicts already in KV are not retro-scrubbed** (ua-tracer-egg
-  deferred the legacy `x-report-*` rows; ua-tracer-sgz owns the display-side fail-close). New writes
-  are clean; old rows are corrected by running `deno task backfill-verify`, not by code.
+- **No authentication or rate limiting anywhere.** The public corpus is intentional; abuse control
+  relies on bounded record sizes, hourly dedup in `security_probes`, edge caching on read-heavy
+  reports, and TTL pruning (`SECURITY_PROBE_TTL_MS`, security-probes.ts:22).
+- **UA spoofing without published ranges or signatures is probabilistic.** Range-less bots remain
+  `unverifiable` (`UNVERIFIABLE_BOTS`, bot-verification.ts:82); anomaly badges (`ANOMALY_LABELS`,
+  signals.ts:12) are informational heuristics.
+- **Inline `<style>` (`INLINE_STYLE`, views.ts:145) and `'wasm-unsafe-eval'` (`securityHeaders`,
+  server.ts:164-179)** are intentional probe requirements (`jsBody`, probes.ts:195).
+- **`/api/health` (`repairHealth`, server.ts:1348-1359) discloses non-secret build/cron status.**
+- **Historical Deno KV traces migrated without `ip_source`** keep `ip_source = NULL` for provenance
+  checks (`runBackfillVerified`, backfill-verified.ts:55), and D1 CLI operators (`createSqliteD1`,
+  d1-client.ts:109; `createRemoteD1`, d1-client.ts:289) are trusted.

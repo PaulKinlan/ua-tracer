@@ -1,209 +1,227 @@
 // Bot verification contract: UA -> claimed bot family, and IP -> verified /
-// unverified / unverifiable. This is the one signal on the site that claims to
-// distinguish a real crawler from a spoofed User-Agent, so it is tested by value
-// against seeded published ranges.
-//
-// HERMETICITY: every range source except the deliberate fail-closed control is
-// seeded into KV before any test runs, so `getBotRanges` never fetches. The fast
-// suites also run without --allow-net, so a live fetch could not succeed even if
-// the seeding were wrong (it would surface as "unverifiable", never as "verified").
+// unverified / unverifiable (IPv4 + IPv6 CIDR matching).
 
-import { clearKv, seedBotRanges } from "./testenv.ts";
-import { classifyBot } from "../bot-verification.ts";
+import { beforeEach, describe, expect, test } from "vitest";
+import { botPublishesRanges, classifyBot } from "../bot-verification.ts";
+import { clearDb, seedBotRanges, testDb, withMockFetch } from "./testenv.ts";
 
-// The published-range fixture. Kept in one place because the cache-reset test at
-// the end of this file wipes it and has to restore exactly this set, so the file
-// stays order-independent (tests run in declaration order).
 const RANGES: Record<string, string[]> = {
-  "Googlebot": ["66.249.64.0/19"],
-  "GPTBot": ["20.171.207.0/24"],
-  "Bingbot": ["40.77.167.0/24"],
-  // Anthropic publishes one list shared by ClaudeBot / Claude-User / Claude-SearchBot.
-  "ClaudeBot": ["160.79.104.0/23"],
-  "Applebot": ["17.241.208.0/24"],
-  // "OAI-SearchBot" is deliberately NOT seeded - see the fail-closed test.
+  Googlebot: ["66.249.64.0/19", "2001:4860:4801::/48"],
+  GPTBot: ["20.171.207.0/24"],
+  Bingbot: ["40.77.167.0/24"],
+  ClaudeBot: ["160.79.104.0/23"],
+  Applebot: ["17.241.208.0/24"],
+  PerplexityBot: ["107.20.236.0/24"],
+  "Perplexity-User": ["44.208.221.0/24"],
+  "ChatGPT-User": ["23.98.142.176/28"],
+  "MistralAI-User": ["13.36.0.0/24"],
+  DuckDuckBot: ["52.142.26.0/24"],
+  DuckAssistBot: ["40.88.21.0/24"],
+  AhrefsBot: ["54.36.148.0/24"],
+  // "OAI-SearchBot" is deliberately NOT seeded — see fail-closed tests.
 };
 
-await clearKv();
-await seedBotRanges(RANGES);
+describe("unit_bot", () => {
+  beforeEach(async () => {
+    await clearDb();
+    await seedBotRanges(RANGES);
+  });
 
-Deno.test("a claimed bot from inside its published range is verified", async () => {
-  const v = await classifyBot("66.249.66.7", "Mozilla/5.0 (compatible; Googlebot/2.1)");
-  if (v?.bot !== "Googlebot" || v.status !== "verified") {
-    throw new Error(JSON.stringify(v));
-  }
-  if (!v.note.includes("published range")) throw new Error(v.note);
-});
+  test("a claimed bot from inside its published IPv4 range is verified", async () => {
+    const v = await classifyBot("66.249.66.7", "Mozilla/5.0 (compatible; Googlebot/2.1)", {
+      db: testDb(),
+    });
+    expect(v?.bot).toBe("Googlebot");
+    expect(v?.status).toBe("verified");
+    expect(v?.note).toContain("published range");
+  });
 
-Deno.test("a claimed bot from outside its published range is unverified", async () => {
-  const v = await classifyBot("203.0.113.5", "Mozilla/5.0 (compatible; Googlebot/2.1)");
-  if (v?.bot !== "Googlebot" || v.status !== "unverified") {
-    throw new Error(JSON.stringify(v));
-  }
-  if (!v.note.includes("not in published range")) throw new Error(v.note);
-});
+  test("a claimed bot from outside its published range is unverified", async () => {
+    const v = await classifyBot("203.0.113.5", "Mozilla/5.0 (compatible; Googlebot/2.1)", {
+      db: testDb(),
+    });
+    expect(v?.bot).toBe("Googlebot");
+    expect(v?.status).toBe("unverified");
+    expect(v?.note).toContain("not in published range");
+  });
 
-Deno.test("an IPv4-mapped IPv6 client IP is normalised before matching", async () => {
-  const v = await classifyBot("::ffff:66.249.66.7", "Googlebot/2.1");
-  if (v?.status !== "verified") throw new Error(JSON.stringify(v));
-});
+  test("IPv6 CIDR matching verifies in-range IPv6 addresses and flags out-of-range ones", async () => {
+    const ok = await classifyBot("2001:4860:4801:1100::1", "Googlebot/2.1", { db: testDb() });
+    expect(ok?.bot).toBe("Googlebot");
+    expect(ok?.status).toBe("verified");
+    expect(ok?.note).toContain("IPv6");
 
-Deno.test("an uppercase IPv4-mapped IPv6 client IP is the same address (ua-tracer-5k6)", async () => {
-  // IPv6 hex groups are case-insensitive, so ::FFFF:66.249.66.7 IS ::ffff:66.249.66.7 -
-  // an address inside the seeded Googlebot range. It must not fall into the IPv6 branch.
-  const v = await classifyBot("::FFFF:66.249.66.7", "Googlebot/2.1");
-  if (v?.status !== "verified") throw new Error(JSON.stringify(v));
-});
+    const spoof = await classifyBot("2606:4700:4700::1111", "Googlebot/2.1", { db: testDb() });
+    expect(spoof?.bot).toBe("Googlebot");
+    expect(spoof?.status).toBe("unverified");
+    expect(spoof?.note).toContain("not in published IPv6 range");
+  });
 
-Deno.test("a plain IPv6 client IP is unverifiable, never a spoof verdict", async () => {
-  // tm-bot-verdict-ipv6-false-spoof (ua-tracer-917): IPv6 ranges are not matched,
-  // so the honest verdict is 'unverifiable' — 'unverified' would accuse the UA
-  // of spoofing an address that was never checked. The never-verifies invariant
-  // still holds.
-  const v = await classifyBot("2001:4860:4801:1100::1", "Googlebot/2.1");
-  if (v?.status !== "unverifiable") throw new Error(JSON.stringify(v));
-  if (!v.note.includes("IPv6")) throw new Error(v.note);
-  // The IPv6 verdict fires before any range lookup: OAI-SearchBot is deliberately
-  // unseeded (the fail-closed control below), so an 'unavailable ranges' note
-  // here would mean the fetch ran first.
-  const noRanges = await classifyBot("2001:4860:4801:1100::1", "OAI-SearchBot/1.0");
-  if (noRanges?.status !== "unverifiable" || !noRanges.note.includes("IPv6")) {
-    throw new Error(JSON.stringify(noRanges));
-  }
-});
+  test("an IPv6 client for an operator with IPv4-only ranges fails closed as unverifiable", async () => {
+    // Bingbot is seeded only with an IPv4 CIDR ("40.77.167.0/24").
+    const v = await classifyBot("2001:4860:4801:1100::1", "Mozilla/5.0 (compatible; bingbot/2.0)", {
+      db: testDb(),
+    });
+    expect(v?.bot).toBe("Bingbot");
+    expect(v?.status).toBe("unverifiable");
+    expect(v?.note).toContain("IPv6");
+  });
 
-Deno.test("a non-address string is not labelled IPv6 (ua-tracer-505)", async () => {
-  // The IPv6 branch is keyed on the address family, not on ipv4ToInt failing: a stored
-  // record can carry clientIp()'s "unknown" sentinel or no address at all, and those are
-  // not IPv6 addresses. They fall through to the range check and cannot match it.
-  for (const notAnAddress of ["unknown", ""]) {
-    const v = await classifyBot(notAnAddress, "Googlebot/2.1");
-    if (v?.status !== "unverified") throw new Error(JSON.stringify(v));
-    if (v.note.includes("IPv6")) {
-      throw new Error(`${JSON.stringify(notAnAddress)} was labelled IPv6: ${v.note}`);
+  test("PerplexityBot and Perplexity-User classify against their published ranges", async () => {
+    expect(botPublishesRanges("PerplexityBot")).toBe(true);
+    expect(botPublishesRanges("Perplexity-User")).toBe(true);
+    expect(botPublishesRanges("ChatGPT-User")).toBe(true);
+
+    const pBot = await classifyBot("107.20.236.5", "PerplexityBot/1.0", { db: testDb() });
+    expect(pBot?.bot).toBe("PerplexityBot");
+    expect(pBot?.status).toBe("verified");
+
+    const pUser = await classifyBot("44.208.221.12", "Perplexity-User/1.0", { db: testDb() });
+    expect(pUser?.bot).toBe("Perplexity-User");
+    expect(pUser?.status).toBe("verified");
+
+    const pSpoof = await classifyBot("198.51.100.7", "PerplexityBot/1.0", { db: testDb() });
+    expect(pSpoof?.status).toBe("unverified");
+  });
+
+  test("ChatGPT-User, MistralAI-User, DuckDuckBot, DuckAssistBot, and AhrefsBot match their published ranges", async () => {
+    const cases = [
+      { bot: "ChatGPT-User", ua: "ChatGPT-User/1.0", goodIp: "23.98.142.180" },
+      { bot: "MistralAI-User", ua: "MistralAI-User/1.0", goodIp: "13.36.0.42" },
+      { bot: "DuckDuckBot", ua: "DuckDuckBot/1.1", goodIp: "52.142.26.10" },
+      { bot: "DuckAssistBot", ua: "DuckAssistBot/1.0", goodIp: "40.88.21.99" },
+      { bot: "AhrefsBot", ua: "Mozilla/5.0 (compatible; AhrefsBot/7.0)", goodIp: "54.36.148.12" },
+    ];
+    for (const c of cases) {
+      expect(botPublishesRanges(c.bot)).toBe(true);
+      const ok = await classifyBot(c.goodIp, c.ua, { db: testDb() });
+      expect(ok?.bot).toBe(c.bot);
+      expect(ok?.status).toBe("verified");
+
+      const spoof = await classifyBot("198.51.100.77", c.ua, { db: testDb() });
+      expect(spoof?.bot).toBe(c.bot);
+      expect(spoof?.status).toBe("unverified");
     }
-  }
-});
+  });
 
-Deno.test("UA matching is case-insensitive", async () => {
-  const a = await classifyBot("40.77.167.9", "Mozilla/5.0 (compatible; Bingbot/2.0)");
-  const b = await classifyBot("40.77.167.9", "Mozilla/5.0 (compatible; bingbot/2.0)");
-  if (a?.status !== "verified" || b?.status !== "verified") {
-    throw new Error(`${JSON.stringify(a)} / ${JSON.stringify(b)}`);
-  }
-  if (a.bot !== "Bingbot") throw new Error(a.bot);
-});
+  test("IPv4-mapped IPv6 client IPs (lower and upper case) are normalised before matching", async () => {
+    const lower = await classifyBot("::ffff:66.249.66.7", "Googlebot/2.1", { db: testDb() });
+    expect(lower?.status).toBe("verified");
+    const upper = await classifyBot("::FFFF:66.249.66.7", "Googlebot/2.1", { db: testDb() });
+    expect(upper?.status).toBe("verified");
+  });
 
-Deno.test("every Anthropic bot UA maps to the shared ClaudeBot range list", async () => {
-  for (const ua of ["ClaudeBot/1.0", "Claude-User/1.0", "Claude-SearchBot/1.0"]) {
-    const v = await classifyBot("160.79.105.4", ua);
-    if (v?.bot !== "ClaudeBot" || v.status !== "verified") {
-      throw new Error(`${ua}: ${JSON.stringify(v)}`);
+  test("a non-address string is not labelled IPv6 (ua-tracer-505)", async () => {
+    for (const notAnAddress of ["unknown", ""]) {
+      const v = await classifyBot(notAnAddress, "Googlebot/2.1", { db: testDb() });
+      expect(v?.status).toBe("unverified");
+      expect(v?.note).not.toContain("IPv6");
     }
-  }
-});
+  });
 
-Deno.test("bots that publish no ranges are unverifiable, not unverified", async () => {
-  const v = await classifyBot("198.51.100.9", "ChatGPT-User/1.0");
-  if (v?.bot !== "ChatGPT-User" || v.status !== "unverifiable") {
-    throw new Error(JSON.stringify(v));
-  }
-});
+  test("UA matching is case-insensitive", async () => {
+    const a = await classifyBot("40.77.167.9", "Mozilla/5.0 (compatible; Bingbot/2.0)", {
+      db: testDb(),
+    });
+    const b = await classifyBot("40.77.167.9", "Mozilla/5.0 (compatible; bingbot/2.0)", {
+      db: testDb(),
+    });
+    expect(a?.status).toBe("verified");
+    expect(b?.status).toBe("verified");
+    expect(a?.bot).toBe("Bingbot");
+  });
 
-Deno.test("a claimed bot with no trusted address is unverifiable, never a spoof", async () => {
-  // `null` = the runtime reported no connection peer. Naming the family is still
-  // useful; asserting a verdict is not. The ranges are also not consulted: they
-  // cannot change the answer, so a lookup here would be a request-path cost and a
-  // dependency for nothing.
-  const kv = await Deno.openKv(":memory:");
-  try {
-    let kvReads = 0;
-    let fetches = 0;
-    const v = await classifyBot(null, "Mozilla/5.0 (compatible; Googlebot/2.1)", {
-      getKv: () => {
-        kvReads++;
-        return Promise.resolve(kv);
+  test("every Anthropic bot UA maps to the shared ClaudeBot range list", async () => {
+    for (const ua of ["ClaudeBot/1.0", "Claude-User/1.0", "Claude-SearchBot/1.0"]) {
+      const v = await classifyBot("160.79.105.4", ua, { db: testDb() });
+      expect(v?.bot).toBe("ClaudeBot");
+      expect(v?.status).toBe("verified");
+    }
+  });
+
+  test("bots that publish no ranges are unverifiable, not unverified", async () => {
+    const cases = [
+      { bot: "Slackbot", ua: "Slackbot-LinkExpanding 1.0 (+https://api.slack.com/robots)" },
+      {
+        bot: "facebookexternalhit",
+        ua: "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
       },
-      fetch: ((_input: RequestInfo | URL) => {
+      { bot: "CCBot", ua: "CCBot/2.0 (https://commoncrawl.org/faq/)" },
+      { bot: "Bytespider", ua: "Mozilla/5.0 (Linux; Android 5.0) Bytespider" },
+    ];
+    for (const c of cases) {
+      expect(botPublishesRanges(c.bot)).toBe(false);
+      const v = await classifyBot("198.51.100.9", c.ua, { db: testDb() });
+      expect(v?.bot).toBe(c.bot);
+      expect(v?.status).toBe("unverifiable");
+    }
+  });
+
+  test("a claimed bot with no trusted address is unverifiable without touching D1 or fetch", async () => {
+    let fetches = 0;
+    let queries = 0;
+    const countingDb = {
+      prepare() {
+        queries++;
+        return testDb().prepare("SELECT 1");
+      },
+    } as unknown as D1Database;
+    const v = await classifyBot(null, "Mozilla/5.0 (compatible; Googlebot/2.1)", {
+      db: countingDb,
+      fetch: (() => {
         fetches++;
         return Promise.resolve(new Response("{}"));
       }) as typeof fetch,
     });
-    if (v?.bot !== "Googlebot" || v.status !== "unverifiable") {
-      throw new Error(JSON.stringify(v));
+    expect(v?.bot).toBe("Googlebot");
+    expect(v?.status).toBe("unverifiable");
+    expect(v?.note).toContain("no trusted client address");
+    expect(queries).toBe(0);
+    expect(fetches).toBe(0);
+  });
+
+  test("Applebot resolves against Apple's published ranges", async () => {
+    const v = await classifyBot("17.241.208.20", "Mozilla/5.0 (compatible; Applebot/0.1)", {
+      db: testDb(),
+    });
+    expect(v?.bot).toBe("Applebot");
+    expect(v?.status).toBe("verified");
+  });
+
+  test("a non-bot user agent classifies as null", async () => {
+    for (const ua of [
+      "",
+      "Mozilla/5.0 (X11; Linux) Chrome/120.0.0.0 Safari/537.36",
+      "curl/8.0.1",
+    ]) {
+      expect(await classifyBot("66.249.66.7", ua, { db: testDb() })).toBeNull();
     }
-    if (!v.note.includes("no trusted client address")) throw new Error(v.note);
-    if (kvReads !== 0 || fetches !== 0) {
-      throw new Error(
-        `looked up ranges for an address we never had: kv=${kvReads} fetch=${fetches}`,
-      );
-    }
-  } finally {
-    kv.close();
-  }
-});
+  });
 
-Deno.test("Applebot resolves against Apple's published ranges", async () => {
-  const v = await classifyBot("17.241.208.20", "Mozilla/5.0 (compatible; Applebot/0.1)");
-  if (v?.bot !== "Applebot" || v.status !== "verified") throw new Error(JSON.stringify(v));
-});
+  test("an unseeded range source fails closed as temporarily unverifiable", async () => {
+    const v = await classifyBot("20.171.207.9", "Mozilla/5.0 (compatible; OAI-SearchBot/1.0)", {
+      db: testDb(),
+    });
+    expect(v?.bot).toBe("OAI-SearchBot");
+    expect(v?.status).toBe("unverifiable");
+  });
 
-Deno.test("a non-bot user agent classifies as null", async () => {
-  for (const ua of ["", "Mozilla/5.0 (X11; Linux) Chrome/120.0.0.0 Safari/537.36", "curl/8.0.1"]) {
-    const v = await classifyBot("66.249.66.7", ua);
-    if (v !== null) throw new Error(`${JSON.stringify(ua)} -> ${JSON.stringify(v)}`);
-  }
-});
-
-Deno.test("injected dependencies isolate CIDR lookup from default cache", async () => {
-  const kv = await Deno.openKv(":memory:");
-  try {
+  test("a timed-out range fetch writes no cache and recovers on the next request", async () => {
+    await clearDb();
     let calls = 0;
     const deps = {
-      getKv: () => Promise.resolve(kv),
-      now: () => 123456789,
-      fetch: (_input: RequestInfo | URL) => {
-        calls++;
-        return Promise.resolve(
-          new Response(JSON.stringify({
-            prefixes: [{ ipv4Prefix: "192.0.2.0/24" }],
-          })),
-        );
-      },
-    };
-    const first = await classifyBot("192.0.2.7", "Googlebot/2.1", deps);
-    const second = await classifyBot("66.249.66.7", "Googlebot/2.1", deps);
-    if (first?.status !== "verified" || second?.status !== "unverified" || calls !== 1) {
-      throw new Error(`${JSON.stringify(first)} / ${JSON.stringify(second)} / fetches=${calls}`);
-    }
-  } finally {
-    kv.close();
-  }
-});
-
-Deno.test("an unseeded range source fails closed as temporarily unverifiable", async () => {
-  // A failed lookup is not evidence that a claimed bot IP is outside its ranges.
-  const v = await classifyBot("20.171.207.9", "Mozilla/5.0 (compatible; OAI-SearchBot/1.0)");
-  if (v?.bot !== "OAI-SearchBot" || v.status !== "unverifiable") {
-    throw new Error(JSON.stringify(v));
-  }
-});
-
-Deno.test("a timed-out range fetch writes no cache and recovers on the next request", async () => {
-  const kv = await Deno.openKv(":memory:");
-  try {
-    let calls = 0;
-    const deps = {
-      getKv: () => Promise.resolve(kv),
+      db: testDb(),
       now: () => 123456789,
       rangeFetchTimeoutMs: 15,
       fetch: (_input: RequestInfo | URL, init?: RequestInit) => {
         calls++;
         if (calls > 1) {
           return Promise.resolve(
-            new Response(JSON.stringify({
-              prefixes: [{ ipv4Prefix: "192.0.2.0/24" }],
-            })),
+            new Response(
+              JSON.stringify({
+                prefixes: [{ ipv4Prefix: "192.0.2.0/24" }, { ipv6Prefix: "2001:db8:1::/48" }],
+              }),
+            ),
           );
         }
         return new Promise<Response>((_resolve, reject) => {
@@ -214,27 +232,25 @@ Deno.test("a timed-out range fetch writes no cache and recovers on the next requ
       },
     };
     const failed = await classifyBot("192.0.2.7", "Googlebot/2.1", deps);
-    if (failed?.status !== "unverifiable" || !failed.note.includes("unavailable")) {
-      throw new Error(`timeout falsely classed bot as spoofed: ${JSON.stringify(failed)}`);
-    }
-    if ((await kv.get(["botranges", "Googlebot"])).value !== null) {
-      throw new Error("failed range lookup poisoned the KV cache");
-    }
-    const recovered = await classifyBot("192.0.2.7", "Googlebot/2.1", deps);
-    const cached = await classifyBot("192.0.2.7", "Googlebot/2.1", deps);
-    if (recovered?.status !== "verified" || cached?.status !== "verified" || calls !== 2) {
-      throw new Error(`range retry/cache failed: ${JSON.stringify({ recovered, cached, calls })}`);
-    }
-  } finally {
-    kv.close();
-  }
-});
+    expect(failed?.status).toBe("unverifiable");
+    expect(failed?.note).toContain("unavailable");
+    const row = await testDb().prepare("SELECT * FROM bot_ranges WHERE name = 'Googlebot'").first();
+    expect(row).toBeNull();
 
-Deno.test("a stalled range response body also times out without caching", async () => {
-  const kv = await Deno.openKv(":memory:");
-  try {
+    const recovered4 = await classifyBot("192.0.2.7", "Googlebot/2.1", deps);
+    const cached6 = await classifyBot("2001:db8:1::5", "Googlebot/2.1", {
+      db: testDb(),
+      now: () => 123456790,
+    });
+    expect(recovered4?.status).toBe("verified");
+    expect(cached6?.status).toBe("verified");
+    expect(calls).toBe(2);
+  });
+
+  test("a stalled range response body also times out without caching", async () => {
+    await clearDb();
     const v = await classifyBot("192.0.2.7", "Googlebot/2.1", {
-      getKv: () => Promise.resolve(kv),
+      db: testDb(),
       now: () => 123456789,
       rangeFetchTimeoutMs: 15,
       fetch: (_input, init) => {
@@ -248,25 +264,21 @@ Deno.test("a stalled range response body also times out without caching", async 
         return Promise.resolve(new Response(body, { status: 200 }));
       },
     });
-    if (v?.status !== "unverifiable") throw new Error(JSON.stringify(v));
-    if ((await kv.get(["botranges", "Googlebot"])).value !== null) {
-      throw new Error("stalled response body populated cache");
-    }
-  } finally {
-    kv.close();
-  }
-});
+    expect(v?.status).toBe("unverifiable");
+    const row = await testDb().prepare("SELECT * FROM bot_ranges WHERE name = 'Googlebot'").first();
+    expect(row).toBeNull();
+  });
 
-Deno.test("an expired range cache is not treated as evidence after a failed refresh", async () => {
-  const kv = await Deno.openKv(":memory:");
-  try {
-    await kv.set(["botranges", "Googlebot"], {
-      fetchedAt: 1,
-      prefixes: ["198.51.100.0/24"],
-    });
+  test("an expired range cache is not treated as evidence after a failed refresh", async () => {
+    await clearDb();
+    await testDb()
+      .prepare("INSERT INTO bot_ranges (name, fetched_at, prefixes_json) VALUES (?, ?, ?)")
+      .bind("Googlebot", 1, JSON.stringify(["198.51.100.0/24"]))
+      .run();
+
     let calls = 0;
     const deps = {
-      getKv: () => Promise.resolve(kv),
+      db: testDb(),
       now: () => 24 * 60 * 60 * 1000 + 2,
       fetch: () => {
         calls++;
@@ -275,39 +287,37 @@ Deno.test("an expired range cache is not treated as evidence after a failed refr
     };
     const first = await classifyBot("198.51.100.7", "Googlebot/2.1", deps);
     const second = await classifyBot("203.0.113.7", "Googlebot/2.1", deps);
-    if (first?.status !== "unverifiable" || second?.status !== "unverifiable" || calls !== 2) {
-      throw new Error(
-        `stale ranges classified as current: ${JSON.stringify({ first, second, calls })}`,
-      );
-    }
-    const row =
-      (await kv.get<{ fetchedAt: number; prefixes: string[] }>(["botranges", "Googlebot"])).value;
-    if (row?.fetchedAt !== 1 || row.prefixes[0] !== "198.51.100.0/24") {
-      throw new Error("failed refresh overwrote the existing range cache");
-    }
-  } finally {
-    kv.close();
-  }
-});
+    expect(first?.status).toBe("unverifiable");
+    expect(second?.status).toBe("unverifiable");
+    expect(calls).toBe(2);
 
-Deno.test("clearing the KV also drops the in-memory range cache", async () => {
-  // `_rangeCache` is consulted before KV and holds a 24h TTL, so clearing the
-  // seeded ranges without dropping it would keep classifying from a cache the
-  // test believes it removed. The fixture is restored at the end so this test is
-  // safe wherever it sits.
-  const before = await classifyBot("66.249.66.7", "Googlebot/2.1");
-  if (before?.status !== "verified") throw new Error(`precondition: ${JSON.stringify(before)}`);
+    const row = await testDb()
+      .prepare("SELECT fetched_at, prefixes_json FROM bot_ranges WHERE name = 'Googlebot'")
+      .first<{ fetched_at: number; prefixes_json: string }>();
+    expect(row?.fetched_at).toBe(1);
+    expect(JSON.parse(row?.prefixes_json ?? "[]")[0]).toBe("198.51.100.0/24");
+  });
 
-  await clearKv();
-  const cleared = await classifyBot("66.249.66.7", "Googlebot/2.1");
-  // No KV ranges and no `--allow-net`, so it cannot resolve a list.
-  if (cleared?.status !== "unverifiable") {
-    throw new Error(`stale cache after clearKv: ${JSON.stringify(cleared)}`);
-  }
+  test("clearing the DB also drops the in-memory range cache", async () => {
+    const before = await classifyBot("66.249.66.7", "Googlebot/2.1", { db: testDb() });
+    expect(before?.status).toBe("verified");
 
-  await seedBotRanges(RANGES);
-  const reseeded = await classifyBot("66.249.66.7", "Googlebot/2.1");
-  if (reseeded?.status !== "verified") {
-    throw new Error(`post-condition: ${JSON.stringify(reseeded)}`);
-  }
+    await clearDb();
+    const cleared = await classifyBot("66.249.66.7", "Googlebot/2.1", { db: testDb() });
+    expect(cleared?.status).toBe("unverifiable");
+
+    await seedBotRanges(RANGES);
+    const reseeded = await classifyBot("66.249.66.7", "Googlebot/2.1", { db: testDb() });
+    expect(reseeded?.status).toBe("verified");
+  });
+
+  test("hermetic fetch stub rejects accidental live range fetches", async () => {
+    await clearDb();
+    await withMockFetch(globalThis.fetch, async () => {
+      // Unseeded Googlebot with no injected fetch falls back to globalThis.fetch, which rejects,
+      // so classifyBot fails closed as unverifiable.
+      const res = await classifyBot("66.249.66.7", "Googlebot/2.1", { db: testDb() });
+      expect(res?.status).toBe("unverifiable");
+    });
+  });
 });

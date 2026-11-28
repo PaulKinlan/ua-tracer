@@ -1,0 +1,33 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "ua-tracer",
+  "main": "server.ts",
+  "compatibility_date": "2025-07-01",
+  "workers_dev": true,
+  "observability": {
+    "enabled": true
+  },
+  "version_metadata": {
+    "binding": "CF_VERSION_METADATA"
+  },
+  "vars": {
+    "UA_TRACER_CRON": "1"
+  },
+  "triggers": {
+    "crons": ["0 * * * *"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "ua-tracer-db",
+      "database_id": "e1ef338a-a357-4548-8d51-97f901009a90",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "routes": [
+    {
+      "pattern": "uatracer.com",
+      "custom_domain": true
+    }
+  ]
+}

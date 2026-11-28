@@ -1,28 +1,5 @@
-// Stable KV schema and trace/probe persistence; no HTTP entrypoint imports.
+// Stable D1 schema and trace/probe persistence; no HTTP entrypoint imports and no node:* imports.
 import type { BotVerification } from "./bot-verification.ts";
-
-// Lazily open Deno KV so module evaluation never blocks/fails at build time
-// (Deno Deploy provisions KV lazily; top-level await on openKv can break builds).
-let _kv: Deno.Kv | null = null;
-export async function getKv(): Promise<Deno.Kv> {
-  if (!_kv) {
-    // On Deno Deploy the KV is bound to the app, so openKv() with no argument
-    // connects automatically. For local/CLI access (e.g. the backfill script)
-    // the connect URL must be passed EXPLICITLY as the argument — Deno does NOT
-    // honour DENO_KV_URL as an env var and silently falls back to local KV if
-    // the URL is omitted. Read it here and forward it.
-    const url = Deno.env.get("DENO_KV_URL");
-    _kv = url ? await Deno.openKv(url) : await Deno.openKv();
-  }
-  return _kv;
-}
-
-/** Forget the cached handle. Test-only seam: testenv closes the in-memory KV to
-    force a route-level throw, and the next getKv() must reopen rather than hand
-    the closed handle to the rest of the suite. Same shape as resetBotRangeCache. */
-export function resetKvForTest(): void {
-  _kv = null;
-}
 
 // Public traces must never retain request credentials. Keep ordinary diagnostic
 // headers; mask standard credential names and common custom auth/token/key forms.
@@ -41,9 +18,9 @@ export function redactHeaders(headers: Record<string, string>): Record<string, s
 // These prefixes are RESERVED for evidence this module stores itself: after reading a
 // probe body (x-report-, x-timing-) or when bounding an over-budget record
 // (x-payload-, written by boundRecord — ua-tracer-4dh). A client can put any header
-// name it likes on a request, so a hit must never
-// take one of these from the wire: they are the difference between "the beacon
-// arrived and its body was captured" and "the client says it did" (ua-tracer-0l9).
+// name it likes on a request, so a hit must never take one of these from the wire:
+// they are the difference between "the beacon arrived and its body was captured" and
+// "the client says it did" (ua-tracer-0l9).
 //
 // The predicate lives BESIDE THE RECORD IT PROTECTS rather than at the ingress that
 // happens to exist today. A new route, backfill writer, script or fixture that
@@ -83,13 +60,159 @@ export type HitEvidence = Partial<
  * point of the reservation is that a future ingress cannot forget it.
  */
 export function clientHeaders(headers: Headers | Record<string, string>): Record<string, string> {
-  const pairs = headers instanceof Headers ? headers.entries() : Object.entries(headers);
   const obj: Record<string, string> = {};
-  for (const [name, value] of pairs) {
-    if (isSyntheticHeaderName(name)) continue;
-    obj[name] = value;
+  if (headers instanceof Headers) {
+    headers.forEach((value, name) => {
+      if (!isSyntheticHeaderName(name)) obj[name] = value;
+    });
+  } else {
+    for (const [name, value] of Object.entries(headers)) {
+      if (isSyntheticHeaderName(name)) continue;
+      obj[name] = value;
+    }
   }
   return redactHeaders(obj);
+}
+
+export type IpSource = "peer" | "claimed" | "unknown";
+
+export interface CfEdgeMeta {
+  asn?: number;
+  asOrg?: string;
+  country?: string;
+  colo?: string;
+  httpProtocol?: string;
+  tlsVersion?: string;
+  tlsCipher?: string;
+  rttMs?: number;
+}
+
+export interface WebBotAuthInfo {
+  present: boolean;
+  label: string;
+  agent: string | null;
+  keyId: string | null;
+  tag: string | null;
+  coveredComponents: string[];
+  created: number | null;
+  expires: number | null;
+  verified: boolean | null;
+  verifyNote: string;
+}
+
+export type AgentCategory = "verified-crawler" | "ai-bot" | "social" | "browser" | "cli" | "other";
+
+export interface AgentFamilyInfo {
+  slug: string;
+  label: string;
+  category: AgentCategory;
+}
+
+export const KNOWN_AGENT_FAMILIES: readonly AgentFamilyInfo[] = [
+  { slug: "googlebot", label: "Googlebot", category: "verified-crawler" },
+  { slug: "bingbot", label: "Bingbot", category: "verified-crawler" },
+  { slug: "applebot", label: "Applebot", category: "verified-crawler" },
+  { slug: "duckduckbot", label: "DuckDuckBot", category: "verified-crawler" },
+  { slug: "ahrefsbot", label: "AhrefsBot", category: "verified-crawler" },
+  { slug: "oai-searchbot", label: "OAI-SearchBot", category: "ai-bot" },
+  { slug: "chatgpt-user", label: "ChatGPT-User", category: "ai-bot" },
+  { slug: "gptbot", label: "GPTBot", category: "ai-bot" },
+  { slug: "claudebot", label: "ClaudeBot / Anthropic", category: "ai-bot" },
+  { slug: "perplexitybot", label: "PerplexityBot", category: "ai-bot" },
+  { slug: "perplexity-user", label: "Perplexity-User", category: "ai-bot" },
+  { slug: "mistralai-user", label: "MistralAI-User", category: "ai-bot" },
+  { slug: "duckassistbot", label: "DuckAssistBot", category: "ai-bot" },
+  { slug: "amazonbot", label: "Amazonbot", category: "ai-bot" },
+  { slug: "bytespider", label: "Bytespider", category: "ai-bot" },
+  { slug: "ccbot", label: "CCBot", category: "ai-bot" },
+  { slug: "meta-facebook", label: "Meta / Facebook", category: "social" },
+  { slug: "social-unfurlers", label: "Social / Unfurlers", category: "social" },
+  { slug: "cli-fetchers", label: "CLI & HTTP Libraries", category: "cli" },
+  { slug: "chrome", label: "Chrome / Chromium", category: "browser" },
+  { slug: "safari", label: "Safari", category: "browser" },
+  { slug: "firefox", label: "Firefox", category: "browser" },
+  { slug: "edge", label: "Edge", category: "browser" },
+  { slug: "other-bots", label: "Other Crawlers", category: "other" },
+  { slug: "other", label: "Other / Unclassified", category: "other" },
+] as const;
+
+const FAMILY_BY_SLUG = new Map<string, AgentFamilyInfo>(
+  KNOWN_AGENT_FAMILIES.map((f) => [f.slug, f]),
+);
+
+const UA_FAMILY_PATTERNS: readonly { tokens: readonly string[]; slug: string }[] = [
+  { tokens: ["oai-searchbot"], slug: "oai-searchbot" },
+  { tokens: ["chatgpt-user"], slug: "chatgpt-user" },
+  { tokens: ["gptbot"], slug: "gptbot" },
+  { tokens: ["claudebot", "claude-user", "claude-searchbot", "claude-web"], slug: "claudebot" },
+  { tokens: ["perplexity-user"], slug: "perplexity-user" },
+  { tokens: ["perplexitybot"], slug: "perplexitybot" },
+  { tokens: ["mistralai-user"], slug: "mistralai-user" },
+  { tokens: ["googlebot"], slug: "googlebot" },
+  { tokens: ["bingbot"], slug: "bingbot" },
+  { tokens: ["applebot"], slug: "applebot" },
+  { tokens: ["duckassistbot"], slug: "duckassistbot" },
+  { tokens: ["duckduckbot"], slug: "duckduckbot" },
+  { tokens: ["ahrefsbot"], slug: "ahrefsbot" },
+  { tokens: ["amazonbot"], slug: "amazonbot" },
+  { tokens: ["bytespider"], slug: "bytespider" },
+  { tokens: ["ccbot"], slug: "ccbot" },
+  { tokens: ["facebookexternalhit", "meta-externalagent"], slug: "meta-facebook" },
+  {
+    tokens: ["slackbot", "twitterbot", "discordbot", "linkedinbot", "whatsapp", "telegrambot"],
+    slug: "social-unfurlers",
+  },
+  {
+    tokens: [
+      "curl/",
+      "wget/",
+      "python-",
+      "go-http-client",
+      "axios/",
+      "undici",
+      "node-fetch",
+      "libwww-perl",
+      "okhttp",
+      "httpie",
+    ],
+    slug: "cli-fetchers",
+  },
+];
+
+export function resolveAgentFamilyBySlug(slug: string): AgentFamilyInfo | null {
+  return FAMILY_BY_SLUG.get((slug || "").toLowerCase()) ?? null;
+}
+
+const DEFAULT_FAMILY: AgentFamilyInfo = {
+  slug: "other",
+  label: "Other / Unclassified",
+  category: "other",
+};
+
+function familyBySlug(slug: string): AgentFamilyInfo {
+  return FAMILY_BY_SLUG.get(slug) ?? DEFAULT_FAMILY;
+}
+
+export function classifyAgentFamily(ua: string, botName?: string | null): AgentFamilyInfo {
+  const hay = `${botName ?? ""} ${ua ?? ""}`.toLowerCase();
+  for (const entry of UA_FAMILY_PATTERNS) {
+    if (entry.tokens.some((tok) => hay.includes(tok))) {
+      return familyBySlug(entry.slug);
+    }
+  }
+  const lowerUa = (ua || "").toLowerCase();
+  if (lowerUa.includes("edg/")) return familyBySlug("edge");
+  if (lowerUa.includes("firefox/")) return familyBySlug("firefox");
+  if (lowerUa.includes("chrome/") || lowerUa.includes("crios/")) {
+    return familyBySlug("chrome");
+  }
+  if (lowerUa.includes("safari/") && !lowerUa.includes("chrome")) {
+    return familyBySlug("safari");
+  }
+  if (/[a-z0-9-]+bot\b|crawler|spider/i.test(ua || "")) {
+    return familyBySlug("other-bots");
+  }
+  return DEFAULT_FAMILY;
 }
 
 export interface TraceRecord {
@@ -97,16 +220,17 @@ export interface TraceRecord {
   ts: number; // ms since epoch (server-receive)
   ua: string;
   ip: string;
+  ipSource?: IpSource;
   method: string;
   headers: Record<string, string>;
   secret?: string; // per-trace secret gating /r/{id}/{secret}/... probe paths
   verified?: BotVerification | null; // IP-range check vs published bot ranges
+  cf?: CfEdgeMeta;
+  webBotAuth?: WebBotAuthInfo | null;
+  anomalyFlags?: string[];
 }
 
-// Denormalized per-trace stats, updated as hits arrive. Lets the homepage
-// render the list + per-UA counts with O(1) reads per trace instead of an
-// expensive list() over every trace's hits (which exhausted the KV pool under
-// crawler load — POOL_DEPLETED 503s).
+// Denormalized per-trace stats, updated atomically in D1 as hits arrive.
 export interface TraceStats {
   id: string;
   ts: number;
@@ -116,6 +240,101 @@ export interface TraceStats {
   jsRan: boolean; // js-ran.gif was hit
   kinds: AssetKind[]; // distinct kinds seen (for quick badges)
   verified?: BotVerification | null; // IP-range check vs published bot ranges
+  cf?: CfEdgeMeta;
+  webBotAuth?: WebBotAuthInfo | null;
+  anomalyFlags?: string[];
+}
+
+export interface CapabilityMatrixRow {
+  label: string;
+  normUa: string | null;
+  total: number;
+  counts: Record<string, number>;
+  slug?: string;
+  category?: AgentCategory;
+  jsRanCount?: number;
+  verifiedCount?: number;
+  unverifiedCount?: number;
+  rawUaCount?: number;
+}
+
+export interface AgentProfileReport {
+  family: AgentFamilyInfo;
+  total: number;
+  jsRan: number;
+  avgAssets: number;
+  verified: number;
+  unverified: number;
+  unverifiable: number;
+  webBotAuthCount: number;
+  robotsViolations: number;
+  kindCounts: Record<string, number>;
+  topAsns: Array<{ asn: number; asOrg: string | null; count: number }>;
+  protocols: Array<{ protocol: string; count: number }>;
+  anomalyCounts: Array<{ flag: string; count: number }>;
+  rawUas: Array<{ ua: string; count: number }>;
+  recentTraces: TraceStats[];
+}
+
+export interface CompareAgentsReport {
+  a: AgentProfileReport;
+  b: AgentProfileReport;
+  deltas: Array<{
+    metric: string;
+    label: string;
+    aValue: number;
+    bValue: number;
+    unit: "pct" | "num";
+  }>;
+}
+
+export interface TraceBaselineComparison {
+  family: AgentFamilyInfo;
+  sampleSize: number;
+  avgAssets: number;
+  jsRatePct: number;
+  summary: string;
+}
+
+export interface CohortDailyPoint {
+  day: string;
+  verifiedBots: number;
+  spoofedBots: number;
+  realBrowsers: number;
+  cliAndScrapers: number;
+  total: number;
+}
+
+export interface AsnSpoofingRow {
+  asn: number;
+  asOrg: string | null;
+  total: number;
+  verifiedBots: number;
+  spoofedBots: number;
+  datacenterBrowsers: number;
+  jsRan: number;
+}
+
+export interface SecurityProbeCampaign {
+  ip: string;
+  hourBucket: number;
+  asn: number | null;
+  asOrg: string | null;
+  country: string | null;
+  ua: string;
+  firstTs: number;
+  lastTs: number;
+  totalHits: number;
+  distinctPaths: number;
+  categories: string[];
+  samplePaths: string[];
+}
+
+export interface SecurityProbeHourlyPoint {
+  hourBucket: number;
+  hits: number;
+  events: number;
+  byCategory: Record<string, number>;
 }
 
 export type AssetKind =
@@ -127,6 +346,7 @@ export type AssetKind =
   | "css-bg"
   | "css-font"
   | "js-ran"
+  | "js-delayed"
   | "timing"
   | "favicon"
   | "apple-icon"
@@ -142,10 +362,21 @@ export type AssetKind =
   | "iframe-img"
   | "css-import"
   | "csp-report"
-  | "report";
+  | "report"
+  | "fetch-ran"
+  | "wasm-ran"
+  | "worker"
+  | "worker-ran"
+  | "lazy-img"
+  | "noscript-img"
+  | "shadow-img"
+  | "robots-disallowed"
+  | "markdown-alt"
+  | "speculation-prefetch";
 
 export interface HitRecord {
   id: string; // trace id
+  hitId?: string;
   kind: AssetKind;
   ts: number; // ms since epoch (server-receive)
   ua: string;
@@ -154,6 +385,7 @@ export interface HitRecord {
   headers: Record<string, string>;
   // for "timing" hits only: the client-side resource timing payload
   timing?: ResourceTiming[];
+  cookieSent?: boolean;
 }
 
 export interface ResourceTiming {
@@ -175,139 +407,74 @@ export function shortId(): string {
   return out;
 }
 
-// Recent-index key: newest sorts first (MAX - ts). Shared by the homepage
-// seeder and logHit's incremental updates so they target the same entry.
-//
-// This key is the AUTHORITATIVE serialization point for a trace's stats: writers
-// compare-and-set it (and the per-UA aggregate key) rather than the per-UA mirror,
-// which is a pure function of the same records and is written in the same atomic.
-// See commitHit for the reasoning.
-//
-// EDITOR RULE for anyone adding a key to the stats transaction (ua-tracer-7e7):
-// every key the transaction writes other than the per-hit key must be either
-//   (a) derived from the same records and written atomically with them - a MIRROR,
-//       which needs no check because it cannot disagree with this key, or
-//   (b) listed in the checks (as the aggregate key is).
-// Adding a contended non-derived key means the check list must grow with it, or the
-// CAS stops being a compare-and-set on the true state: it would then commit a
-// snapshot that never existed. That is the whole reason the per-UA mirror is written
-// here without a check and the aggregate is not. The checks themselves are in
-// commitHit's atomic.
-export function recentIndexKey(ts: number, id: string): [string, string, string] {
-  const reverseKey = (Number.MAX_SAFE_INTEGER - ts).toString().padStart(20, "0");
-  return ["recent", reverseKey, id];
-}
-
-// Normalised UA used as a KEY SEGMENT. Lowercased so ?ua= searches are
-// case-insensitive against the index. Empty UA collapses to a sentinel so it
-// still groups into a stable bucket. The segment is length-capped because it
-// becomes a KV key part for READERS as well as writers: a writer's UA is
-// already bounded (MAX_TRACE_UA_CHARS), but the ?ua= query filter is
-// client-supplied and unbounded, and it reaches uaAggKey/uaIndexKey through
-// searchTracesByUa — an oversized filter made kv.get throw "Key too large",
-// surfacing as a 500 on /traces?ua=… (ua-tracer-72c, the query-string variant
-// of ua-tracer-6v1's path-segment bug). Capping here, at the one place the
-// segment is minted, bounds every key derived from a UA. A filter longer than
-// any stored UA can never substring-match anyway, so nothing is lost.
+// Normalised UA used as an indexed column and lookup key. Lowercased so ?ua=
+// searches are case-insensitive against the index. Empty UA collapses to a
+// sentinel so it still groups into a stable bucket. Length-capped to match the
+// stored UA bound (MAX_TRACE_UA_CHARS).
 export function normUa(ua: string): string {
   const t = (ua || "").trim().toLowerCase().slice(0, MAX_TRACE_UA_CHARS);
   return t || "(no user-agent)";
 }
 
-// Per-trace UA index: [ua, uaLower, reverseTs, id] -> TraceStats. Lets a
-// ?ua= filter list EVERY trace for a user agent across the whole corpus
-// (newest first) instead of only the recent 200. Value is kept in sync with
-// the recent-index snapshot by logHit's CAS loop.
-export function uaIndexKey(
-  ua: string,
-  ts: number,
-  id: string,
-): [string, string, string, string] {
-  const reverseKey = (Number.MAX_SAFE_INTEGER - ts).toString().padStart(20, "0");
-  return ["ua", normUa(ua), reverseKey, id];
-}
-
-// Per-UA running aggregate: [ua-agg, uaLower] -> { ua, count, jsRan }.
-// count = number of homepage traces by this UA; jsRan = how many ran JS.
-// Powers the full-corpus "By user agent" leaderboard (previously only the
-// recent 200 were counted, so the counts were wrong).
-export function uaAggKey(ua: string): [string, string] {
-  return ["ua-agg", normUa(ua)];
-}
 export interface UaAggregate {
   ua: string; // original-cased UA for display
   count: number;
   jsRan: number;
 }
 
-// A deadline rather than a fixed attempt count handles concurrent sub-requests:
-// every CAS loser burns an attempt (measured: 9 of 12 hits recorded with a fixed
-// retry count). Awaiting this on the probe response path adds at most 2s under
-// pathological contention; a count dropped that way is SHORT until it is repaired, not
-// permanent: `deno task backfill` re-derives counts from the records (ua-tracer-plx).
-// Since ua-tracer-3re the record and its increment are committed by ONE transaction, so
-// this deadline is no longer what keeps them in step. Moving denormalisation off the
-// response path is a separate follow-up.
-// Bound on how long a CAS retry loop may chase a contended key. Exported because the
-// backfill repair pass paces its verification by at least this long: a writer that
-// lost a race normally finishes (commits or gives up) within this window, which makes
-// a paced verification good evidence that no writer is still straddling a rebuilt
-// snapshot. Evidence, not proof - a writer descheduled between its read and its commit
-// can still land afterwards; see backfill.ts's header for the full argument.
-//
-// WHAT THIS BOUND IS FOR NOW (ua-tracer-3re): it is NOT the primary protection for the
-// increment path - the record and its count are committed by one atomic, so a lost count
-// is repairable rather than something this window prevents. What it still covers is
-// snapshots written by versions before that atomic existed, and writers that clobber a
-// snapshot without a CAS check (ua-tracer-5ub). For those it remains evidence, not proof.
-export const CAS_DEADLINE_MS = 2000;
-/**
- * Retry an atomic compare-and-set until it commits or the deadline passes.
- * Returns whether it committed: callers that must repair a give-up (commitHit)
- * need that answer, and before ua-tracer-3re nothing downstream could tell.
- */
-export async function casRetry(
-  what: string,
-  attemptOnce: () => Promise<boolean>,
-  deadlineMs: number = CAS_DEADLINE_MS,
-): Promise<boolean> {
-  const started = performance.now();
-  for (let attempt = 1;; attempt++) {
-    if (await attemptOnce()) return true;
-    if (performance.now() - started > deadlineMs) {
-      console.warn(`[kv] gave up updating ${what} after ${attempt} attempts`);
-      return false;
-    }
-    // Small jittered backoff so the retries do not re-collide in lockstep.
-    await new Promise((r) => setTimeout(r, 1 + Math.random() * 7));
-  }
-}
-
-/** The KV per-value cap is 65536 bytes (measured); keep a working margin below it. */
+/** Per-value storage budget (kept comfortably below D1's row cap). */
 export const MAX_RECORD_BYTES = 48 * 1024;
-
-// Storage caps for the client-shaped fields of a trace seed (ua-tracer-dpb). The UA
-// also becomes an index KEY segment through normUa, so an unbounded UA breaks the
-// atomic on the key limit even when the record itself would fit; 200 chars matches
-// the identity-only bound commitHit already applies to hit records.
 export const MAX_TRACE_UA_CHARS = 200;
 export const MAX_TRACE_IP_CHARS = 64;
 export const MAX_TRACE_METHOD_CHARS = 16;
+export const MAX_HEADER_VALUE_CHARS = 4096;
+export const MAX_PROBE_PATH_CHARS = 2048;
+export const MAX_PROBE_UA_CHARS = 200;
+const MAX_PROBE_METHOD_CHARS = 16;
+export const PROBE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 function encodedSize(value: unknown): number {
   return new TextEncoder().encode(JSON.stringify(value)).length;
 }
 
+function cleanStr(v: unknown, max: number): string | undefined {
+  if (typeof v !== "string") return undefined;
+  const trimmed = v.trim().slice(0, max);
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function cleanNum(v: unknown): number | undefined {
+  if (typeof v !== "number" || !Number.isFinite(v)) return undefined;
+  return Math.round(v);
+}
+
+export function boundCfMeta(cf?: CfEdgeMeta | null): CfEdgeMeta | undefined {
+  if (!cf) return undefined;
+  const out: CfEdgeMeta = {};
+  const asn = cleanNum(cf.asn);
+  if (asn !== undefined && asn > 0) out.asn = asn;
+  const asOrg = cleanStr(cf.asOrg, 128);
+  if (asOrg) out.asOrg = asOrg;
+  const country = cleanStr(cf.country, 16);
+  if (country) out.country = country;
+  const colo = cleanStr(cf.colo, 16);
+  if (colo) out.colo = colo;
+  const httpProtocol = cleanStr(cf.httpProtocol, 64);
+  if (httpProtocol) out.httpProtocol = httpProtocol;
+  const tlsVersion = cleanStr(cf.tlsVersion, 64);
+  if (tlsVersion) out.tlsVersion = tlsVersion;
+  const tlsCipher = cleanStr(cf.tlsCipher, 64);
+  if (tlsCipher) out.tlsCipher = tlsCipher;
+  const rttMs = cleanNum(cf.rttMs);
+  if (rttMs !== undefined && rttMs >= 0) out.rttMs = rttMs;
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 /**
- * Keep the trace seed inside the KV value and key caps BEFORE writing it
- * (ua-tracer-dpb). The seed used to be committed unbounded: a GET / carrying
- * large headers made the atomic throw "Key or value too large" out of
- * handleHomepage as an unhandled 500, and no trace was minted at all — the
- * opposite of invariant I4, which requires the visit to be recorded and any
- * refusal to be loud rather than fatal. Like boundRecord for hits, this caps
- * the client-shaped fields first and falls back to metadata-only if the record
- * is still over budget; the identity, timestamp and bot verdict are all the
- * indexes and the trace view need.
+ * Keep the trace seed inside the record size budget BEFORE writing it (ua-tracer-dpb).
+ * Caps the client-shaped fields first and falls back to metadata-only if the record
+ * is still over budget; the identity, timestamp and bot verdict are all the indexes
+ * and the trace view need.
  */
 export function boundSeedRecord(rec: TraceRecord, warn: (line: string) => void): TraceRecord {
   const headers = redactHeaders(rec.headers);
@@ -322,47 +489,84 @@ export function boundSeedRecord(rec: TraceRecord, warn: (line: string) => void):
     ip: rec.ip.slice(0, MAX_TRACE_IP_CHARS),
     method: rec.method.slice(0, MAX_TRACE_METHOD_CHARS),
     headers,
+    cf: boundCfMeta(rec.cf),
   };
   if (encodedSize(bounded) <= MAX_RECORD_BYTES) return bounded;
-  // Still over budget: too many capped-but-huge headers. Headers are the only
-  // part a client can inflate, so they are the part that goes. rec.id is a
-  // server-minted shortId — safe to name in the warning; header content is not.
   warn(
-    `[seed] trace ${bounded.id} seed record exceeded the KV value limit; stored without headers`,
+    `[seed] trace ${bounded.id} seed record exceeded the storage value limit; stored without headers`,
   );
   return { ...bounded, headers: {} };
 }
 
-// Seed all three indexes before recording the homepage hit. The recent and UA
-// values are complete snapshots; the shared UA aggregate needs its own CAS.
-export async function seedTrace(rec: TraceRecord, stats: TraceStats): Promise<void> {
+export async function seedTrace(
+  db: D1Database,
+  rec: TraceRecord,
+  stats: TraceStats,
+): Promise<void> {
   const boundedRec = boundSeedRecord(rec, (line) => console.warn(line));
-  // The snapshots must carry the SAME bounded ua/ip as the record: the ua is a
-  // segment of the index key, and the views render the snapshot, not the record.
-  const boundedStats: TraceStats = { ...stats, ua: boundedRec.ua, ip: boundedRec.ip };
-  const kv = await getKv();
-  await kv.atomic()
-    .set(["trace", boundedRec.id], boundedRec)
-    .set(recentIndexKey(boundedRec.ts, boundedRec.id), boundedStats)
-    .set(uaIndexKey(boundedRec.ua, boundedRec.ts, boundedRec.id), boundedStats)
-    .commit();
-  const aKey = uaAggKey(boundedRec.ua);
-  await casRetry(`ua aggregate ${normUa(boundedRec.ua)}`, async () => {
-    const aggCur = await kv.get<UaAggregate>(aKey);
-    const agg = aggCur.value ??
-      { ua: boundedRec.ua || "(no user-agent)", count: 0, jsRan: 0 };
-    const res = await kv.atomic()
-      .check({ key: aKey, versionstamp: aggCur.versionstamp })
-      .set(aKey, { ua: agg.ua, count: agg.count + 1, jsRan: agg.jsRan })
-      .commit();
-    return res.ok;
-  });
+  const displayUa = boundedRec.ua || "(no user-agent)";
+  const nUa = normUa(boundedRec.ua);
+  const cf = boundCfMeta(boundedRec.cf ?? stats.cf);
+  const verifiedJson = boundedRec.verified ? JSON.stringify(boundedRec.verified) : null;
+  const botName = boundedRec.verified?.bot ?? null;
+  const verifiedStatus = boundedRec.verified?.status ?? null;
+  const kindsJson = JSON.stringify(stats.kinds ?? []);
+
+  const webBotAuthJson = boundedRec.webBotAuth ? JSON.stringify(boundedRec.webBotAuth) : null;
+  const anomalyFlagsJson =
+    boundedRec.anomalyFlags && boundedRec.anomalyFlags.length > 0
+      ? JSON.stringify(boundedRec.anomalyFlags)
+      : null;
+
+  await db.batch([
+    db
+      .prepare(
+        `INSERT INTO traces (
+        id, ts, ua, norm_ua, ip, ip_source, method, headers_json, secret,
+        verified_json, bot_name, verified_status, asset_count, js_ran, kinds_json,
+        asn, as_org, country, colo, http_protocol, tls_version, tls_cipher, rtt_ms,
+        web_bot_auth_json, anomaly_flags_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .bind(
+        boundedRec.id,
+        boundedRec.ts,
+        boundedRec.ua,
+        nUa,
+        boundedRec.ip,
+        boundedRec.ipSource ?? null,
+        boundedRec.method,
+        JSON.stringify(boundedRec.headers),
+        boundedRec.secret ?? null,
+        verifiedJson,
+        botName,
+        verifiedStatus,
+        stats.assetCount ?? 0,
+        stats.jsRan ? 1 : 0,
+        kindsJson,
+        cf?.asn ?? null,
+        cf?.asOrg ?? null,
+        cf?.country ?? null,
+        cf?.colo ?? null,
+        cf?.httpProtocol ?? null,
+        cf?.tlsVersion ?? null,
+        cf?.tlsCipher ?? null,
+        cf?.rttMs ?? null,
+        webBotAuthJson,
+        anomalyFlagsJson,
+      ),
+    db
+      .prepare(
+        `INSERT INTO ua_aggregates (norm_ua, ua, count, js_ran)
+       VALUES (?, ?, 1, 0)
+       ON CONFLICT(norm_ua) DO UPDATE SET count = ua_aggregates.count + 1`,
+      )
+      .bind(nUa, displayUa),
+  ]);
 }
 
 export interface HitCommitOptions {
-  /** CAS retry bound. Tests inject a few ms so the give-up path is reachable fast. */
-  deadlineMs?: number;
-  /** Warning sink, so tests assert the loud degradation instead of scraping stderr. */
+  /** Warning sink, so tests assert loud degradation instead of scraping stderr. */
   warn?: (line: string) => void;
 }
 
@@ -377,21 +581,6 @@ function stripPayload(rec: HitRecord): HitRecord {
   return { ...rest, headers };
 }
 
-/**
- * Keep a hit record inside the KV value cap BEFORE writing it. The cap is hard: an
- * over-limit write throws, and on this path that used to mean an unhandled 500 and a
- * probe lost at the RECORD layer - count and waterfall both short, with nothing
- * anywhere saying so. Dropping the payload keeps the probe (its identity, its kind,
- * its position in the waterfall) so the waterfall still shows it and the backfill
- * pass still counts it, and the truncation is marked in the record and warned about
- * rather than being silent.
- */
-export const MAX_HEADER_VALUE_CHARS = 4096;
-
-/**
- * A client can send very long header values. Those are what the cheap early-out above
- * must not skip past, because KV rejects the resulting value against its own cap.
- */
 function hasHugeHeader(rec: HitRecord): boolean {
   for (const value of Object.values(rec.headers)) {
     if (value.length > MAX_HEADER_VALUE_CHARS) return true;
@@ -400,14 +589,12 @@ function hasHugeHeader(rec: HitRecord): boolean {
 }
 
 function boundRecord(rec: HitRecord, warn: (line: string) => void): HitRecord {
-  // Bound identity fields before the cheap early-out as well as the fallback:
-  // a claimed forwarding address can be much larger than KV's value cap even
-  // when there is no body or large header (ua-tracer-6zl).
   if (
-    rec.ua.length > MAX_TRACE_UA_CHARS || rec.ip.length > MAX_TRACE_IP_CHARS ||
+    rec.ua.length > MAX_TRACE_UA_CHARS ||
+    rec.ip.length > MAX_TRACE_IP_CHARS ||
     rec.method.length > MAX_TRACE_METHOD_CHARS
   ) {
-    warn(`[hit] trace ${rec.id} request identity truncated to fit KV`);
+    warn(`[hit] trace ${rec.id} request identity truncated to fit storage`);
   }
   rec = {
     ...rec,
@@ -416,26 +603,19 @@ function boundRecord(rec: HitRecord, warn: (line: string) => void): HitRecord {
     method: rec.method.slice(0, MAX_TRACE_METHOD_CHARS),
     headers: redactHeaders(rec.headers),
   };
-  // Cheap first: only hits carrying a client-supplied payload can be large, so the
-  // common probe path pays nothing. A long HEADER value is the other way in, and it is
-  // the one KV rejects against its own cap without this function ever being asked
-  // (ua-tracer-emp's residual), so it has to be routed through the size check too.
-  if (
-    !rec.timing?.length && !rec.headers[EVIDENCE_KEYS.reportBody] && !hasHugeHeader(rec)
-  ) return rec;
+  if (!rec.timing?.length && !rec.headers[EVIDENCE_KEYS.reportBody] && !hasHugeHeader(rec))
+    return rec;
   if (encodedSize(rec) <= MAX_RECORD_BYTES) return rec;
 
-  const marker = `payload dropped: ${
-    encodedSize(rec)
-  } bytes over the ${MAX_RECORD_BYTES}-byte budget`;
+  const marker = `payload dropped: ${encodedSize(
+    rec,
+  )} bytes over the ${MAX_RECORD_BYTES}-byte budget`;
   const stripped = stripPayload(rec);
   let bounded: HitRecord = {
     ...stripped,
     headers: { ...stripped.headers, [EVIDENCE_KEYS.payloadTruncated]: marker },
   };
   if (encodedSize(bounded) > MAX_RECORD_BYTES) {
-    // Even the metadata is over budget (a client can send very long header values).
-    // Identity is all the counters and the waterfall need, so keep exactly that.
     bounded = {
       id: rec.id,
       kind: rec.kind,
@@ -444,53 +624,59 @@ function boundRecord(rec: HitRecord, warn: (line: string) => void): HitRecord {
       ip: rec.ip,
       method: rec.method,
       headers: { [EVIDENCE_KEYS.payloadTruncated]: marker },
+      ...(rec.cookieSent ? { cookieSent: true } : {}),
     };
   }
   warn(
-    `[hit] payload on trace ${rec.id} exceeded the KV value limit; stored without it (counts can be re-derived with: deno task backfill)`,
+    `[hit] payload on trace ${rec.id} exceeded the storage value limit; stored without it (counts can be re-derived with: npm run backfill)`,
   );
   return bounded;
 }
 
+function insertHitStmt(db: D1Database, hitId: string, record: HitRecord): D1PreparedStatement {
+  return db
+    .prepare(
+      `INSERT OR IGNORE INTO hits (
+      hit_id, trace_id, kind, ts, ua, ip, method, headers_json, timing_json, cookie_sent
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .bind(
+      hitId,
+      record.id,
+      record.kind,
+      record.ts,
+      record.ua,
+      record.ip,
+      record.method,
+      JSON.stringify(record.headers),
+      record.timing ? JSON.stringify(record.timing) : null,
+      record.cookieSent ? 1 : 0,
+    );
+}
+
 /**
- * Reconcile a non-homepage hit's RECORD with its INCREMENT (ua-tracer-3re).
+ * Reconcile a non-homepage hit's RECORD with its INCREMENT in a single D1 batch transaction.
  *
- * The record is written by the same transaction that bumps the counters. That is the
- * point of the fold: on the success path a record exists exactly when the counter has
- * counted it, so a rebuild that recomputes from the records can no longer see a record
- * whose increment is still in flight and add it a second time (the qvu overcount).
+ * Inside `db.batch([...])` (implicit SQLite ACID transaction):
+ *  1. Insert the hit record into `hits`.
+ *  2. Atomically flip `ua_aggregates.js_ran` by +1 ONLY when `kind === "js-ran"` and the trace's
+ *     `js_ran` column is currently 0 (checked BEFORE statement 3 updates it).
+ *  3. Atomically increment `traces.asset_count`, set `traces.js_ran`, and append distinct `kind`
+ *     to `traces.kinds_json`.
  *
- * Off the success path the record is never lost: a give-up, an over-limit payload or a
- * missing trace row all fall back to writing the record alone, which leaves the count
- * SHORT of the records - a state the warning names (with the repair command) and
- * `deno task backfill` repairs from the records themselves. So the failure mode is
- * "an increment is missing", never "a record is missing" and never a count that is
- * higher than the record set.
- *
- * `recentKey` is the AUTHORITATIVE serialization point for a trace's stats. The
- * transaction checks it (and the aggregate key) but not the per-UA mirror: the mirror
- * is a pure function of the same records, written alongside them in the same atomic,
- * so checking it could only cost a retry, never prevent corruption. plx's repair pass
- * does check it, and that asymmetry is harmless for the same reason. The general rule
- * for a key added here is stated beside `recentIndexKey`; the check list below must
- * grow with any contended key that rule does not cover.
+ * If the trace row is absent at commit time (`meta.changes === 0`) or if the batch fails, the
+ * raw hit record is preserved via `storeRecordAlone` and a warning naming `npm run backfill` is
+ * emitted.
  */
 export async function commitHit(
-  kv: Deno.Kv,
+  db: D1Database,
   rec: HitRecord,
-  hitKey: Deno.KvKey,
-  trace: TraceRecord,
+  hitId: string,
+  _trace: TraceRecord,
   opts: HitCommitOptions = {},
 ): Promise<HitCommitOutcome> {
   const warn = opts.warn ?? ((line: string) => console.warn(line));
-  const recentKey = recentIndexKey(trace.ts, rec.id);
-  const uKey = uaIndexKey(trace.ua, trace.ts, rec.id);
-  const aKey = uaAggKey(trace.ua);
-
   const bounded = boundRecord(rec, warn);
-  // The record KV may reject is no candidate for the fallback (ua-tracer-emp's second
-  // half), so the last-resort form is built here. It is small enough that KV cannot
-  // refuse it: identity is all the counters and the waterfall need.
   const identityOnly: HitRecord = {
     id: rec.id,
     kind: rec.kind,
@@ -499,146 +685,112 @@ export async function commitHit(
     ip: rec.ip.slice(0, MAX_TRACE_IP_CHARS),
     method: rec.method.slice(0, MAX_TRACE_METHOD_CHARS),
     headers: {},
+    ...(rec.cookieSent ? { cookieSent: true } : {}),
   };
 
-  // A trace row can exist while its stats entry does not, and calling that "shouldn't
-  // happen" is what turned ua-tracer-swf into silent data loss: the old branch here
-  // returned success WITHOUT executing the atomic, so the record was never written
-  // while the caller was told it had committed. The state is reachable - rows are
-  // written by paths other than seedTrace (legacy traces from before the recent index
-  // existed, the verified-probe path), and the row a hit checks in logHit is a
-  // different read from the entry checked here, so the two can disagree. There is no
-  // counter to increment in that state and a CAS cannot invent one, so the honest
-  // outcome is the record-alone path below, said out loud.
-  if (!(await kv.get<TraceStats>(recentKey)).value) {
-    warn(
-      `[hit] trace ${rec.id} has no stats entry to increment (a sub-resource hit ahead of the seed, or a row written by another path); hit recorded without its count; run: deno task backfill`,
-    );
-    await storeRecordAlone(kv, hitKey, bounded, identityOnly, rec, warn);
-    return "recorded-alone";
-  }
+  const runBatch = async (record: HitRecord) => {
+    const results = await db.batch([
+      insertHitStmt(db, hitId, record),
+      db
+        .prepare(
+          `INSERT INTO ua_aggregates (norm_ua, ua, count, js_ran)
+         SELECT norm_ua, CASE WHEN ua = '' THEN '(no user-agent)' ELSE ua END, 0,
+                CASE WHEN ? = 'js-ran' AND js_ran = 0 THEN 1 ELSE 0 END
+         FROM traces WHERE id = ?
+         ON CONFLICT(norm_ua) DO UPDATE SET
+           js_ran = ua_aggregates.js_ran + CASE
+             WHEN ? = 'js-ran' AND EXISTS (SELECT 1 FROM traces WHERE id = ? AND js_ran = 0) THEN 1
+             ELSE 0
+           END`,
+        )
+        .bind(record.kind, record.id, record.kind, record.id),
+      db
+        .prepare(
+          `UPDATE traces
+         SET asset_count = asset_count + 1,
+             js_ran = CASE WHEN ? = 'js-ran' THEN 1 ELSE js_ran END,
+             kinds_json = CASE
+               WHEN EXISTS (SELECT 1 FROM json_each(kinds_json) WHERE value = ?) THEN kinds_json
+               ELSE json_insert(kinds_json, '$[#]', ?)
+             END
+         WHERE id = ?`,
+        )
+        .bind(record.kind, record.kind, record.kind, record.id),
+    ]);
+    const traceChanges = results[2]?.meta?.changes ?? 0;
+    return traceChanges > 0;
+  };
 
-  const attempt = (record: HitRecord) =>
-    casRetry(`stats for trace ${rec.id}`, async () => {
-      const cur = await kv.get<TraceStats>(recentKey);
-      // Belt and braces: the check above saw an entry, but never report success for a
-      // transaction that did not run. Returning false retries, and the deadline turns
-      // it into the record-alone path rather than a lost record.
-      if (!cur.value) return false;
-      const s = cur.value;
-      const wasJsRan = s.jsRan;
-      s.assetCount += 1;
-      if (rec.kind === "js-ran") s.jsRan = true;
-      if (!s.kinds.includes(rec.kind)) s.kinds.push(rec.kind);
-      // Bump the UA aggregate only for the fields that change here: the jsRan
-      // counter flips exactly once per trace (false -> true).
-      const aggCur = await kv.get<UaAggregate>(aKey);
-      const agg = aggCur.value ??
-        { ua: trace.ua || "(no user-agent)", count: 0, jsRan: 0 };
-      const aggNext: UaAggregate = {
-        ua: agg.ua,
-        count: agg.count,
-        jsRan: agg.jsRan + (!wasJsRan && rec.kind === "js-ran" ? 1 : 0),
-      };
-      const res = await kv.atomic()
-        .check({ key: recentKey, versionstamp: cur.versionstamp })
-        .check({ key: aKey, versionstamp: aggCur.versionstamp })
-        .set(hitKey, record) // the fold: the record is written BY this transaction
-        .set(recentKey, s)
-        .set(uKey, s)
-        .set(aKey, aggNext)
-        .commit();
-      return res.ok;
-    }, opts.deadlineMs);
-
-  let committed: boolean;
   let fallback = bounded;
   try {
-    committed = await attempt(bounded);
-  } catch (err) {
-    // A write-time rejection (the 64 KiB cap is the realistic one) must not lose the
-    // probe silently: warn, then try once more with only the identity fields.
+    const traceUpdated = await runBatch(bounded);
+    if (traceUpdated) return "committed";
     warn(
-      `[hit] KV rejected the record for trace ${rec.id} (${
+      `[hit] trace ${rec.id} has no stats row to increment; hit recorded without its count; run: npm run backfill`,
+    );
+    return "recorded-alone";
+  } catch (err) {
+    warn(
+      `[hit] storage rejected the record batch for trace ${rec.id} (${
         (err as Error).message
       }); retrying with its identity fields only`,
     );
     fallback = identityOnly;
     try {
-      committed = await attempt(identityOnly);
+      const traceUpdated = await runBatch(identityOnly);
+      if (traceUpdated) return "committed";
+      warn(
+        `[hit] trace ${rec.id} has no stats row to increment; hit recorded without its count; run: npm run backfill`,
+      );
+      return "recorded-alone";
     } catch (err2) {
       warn(
-        `[hit] KV rejected even the identity-only record for trace ${rec.id} (${
+        `[hit] storage rejected even the identity-only batch for trace ${rec.id} (${
           (err2 as Error).message
-        })`,
+        }); falling back to record-alone; run: npm run backfill`,
       );
-      committed = false;
     }
   }
-  if (committed) return "committed";
 
-  // Give-up. The increment is lost, the record is not: keep the raw evidence so the
-  // probe still appears in the waterfall, and say loudly that the count is short.
-  warn(`[hit] hit recorded without its count (trace ${rec.id}); run: deno task backfill`);
-  await storeRecordAlone(kv, hitKey, fallback, identityOnly, rec, warn);
+  await storeRecordAlone(db, hitId, fallback, identityOnly, rec, warn);
   return "recorded-alone";
 }
 
-/**
- * Store a hit's record without its increment, and never throw. ua-tracer-emp's residual
- * was this step doing `await kv.set(hitKey, bounded)` with a record KV had already
- * rejected, so the rejection escaped as an unhandled 500 and took the probe with it.
- * `preferred` is tried first, then the identity-only form, and if even that is refused
- * the loss is said out loud rather than swallowed - a lost probe must never be silent.
- */
 async function storeRecordAlone(
-  kv: Deno.Kv,
-  hitKey: Deno.KvKey,
+  db: D1Database,
+  hitId: string,
   preferred: HitRecord,
   identityOnly: HitRecord,
   rec: HitRecord,
   warn: (line: string) => void,
 ): Promise<void> {
   try {
-    await kv.set(hitKey, preferred);
+    await insertHitStmt(db, hitId, preferred).run();
     return;
   } catch (err) {
     warn(
-      `[hit] KV rejected the hit record for trace ${rec.id} (${
+      `[hit] storage rejected the hit record for trace ${rec.id} (${
         (err as Error).message
       }); retrying with its identity fields only`,
     );
   }
   try {
-    await kv.set(hitKey, identityOnly);
+    await insertHitStmt(db, hitId, identityOnly).run();
   } catch (err) {
     warn(
       `[hit] could not store any record for trace ${rec.id} (${
         (err as Error).message
-      }); the probe is lost - check the KV limits before trusting this trace`,
+      }); the probe is lost - check storage limits before trusting this trace`,
     );
   }
 }
 
 /**
- * The key a hit's record is stored under. The timestamp segment orders hits within a
- * trace, but a timestamp is not an IDENTITY: two hits for one trace can sample the same
- * microsecond, and before ua-tracer-6sn the later write simply overwrote the earlier
- * record - a lost probe with no trace of the loss. The random suffix makes the key
- * unique.
- *
- * It is generated ONCE per hit: the caller builds the key before its retry loop, so a
- * retried commit cannot mint a SECOND record for the same hit.
- *
- * READ COMPATIBILITY, which is the reason this was safe to change: every read of a hit is
- * prefix-based (`kv.list({ prefix: ["hit", id] })`) and nothing anywhere parses the shape
- * of a hit key, so records written before this change - without the suffix - stay readable
- * with no migration and no rewrite. A legacy key and a suffixed key are therefore treated
- * identically by the waterfall, by `deno task backfill`, and by every counter that
- * re-derives from the records.
+ * Unique sortable hit id: `{traceId}:{tsNanosPadded}:{shortId}`.
+ * Generated once per hit before commit so retries remain idempotent.
  */
-export function hitKeyFor(id: string, tsNanos: bigint): Deno.KvKey {
-  return ["hit", id, tsNanos.toString().padStart(25, "0"), shortId()];
+export function hitIdFor(traceId: string, tsNanos: bigint): string {
+  return `${traceId}:${tsNanos.toString().padStart(25, "0")}:${shortId()}`;
 }
 
 /**
@@ -648,14 +800,7 @@ export function hitKeyFor(id: string, tsNanos: bigint): Deno.KvKey {
  *    a client cannot reach storage even if a new ingress forgets to strip it;
  *  - server-derived evidence may set a reserved name only through the explicit
  *    `evidence` argument, which makes "where did this annotation come from" greppable.
- *    A non-reserved name there is a caller bug: the probe is kept, the misnamed
- *    annotation is dropped with a warning rather than throwing on the request path.
- *  - an evidence name is STORED under its canonical lowercase spelling. HTTP header
- *    names are case-insensitive, so "X-Report-Body" is the same header as
- *    "x-report-body" - but every reader of the reservation asks for the exact
- *    `EVIDENCE_KEYS` literal (views.ts) and `stripPayload` deletes only that literal, so
- *    storing the caller's spelling would hide the annotation from the view and make an
- *    over-budget body survive the strip (ua-tracer-t8v, ua-tracer-bns).
+ *  - an evidence name is STORED under its canonical lowercase spelling.
  */
 function withEvidence(rec: HitRecord, evidence: HitEvidence): HitRecord {
   const headers = clientHeaders(rec.headers);
@@ -671,29 +816,27 @@ function withEvidence(rec: HitRecord, evidence: HitEvidence): HitRecord {
   return { ...rec, headers };
 }
 
-export async function logHit(rec: HitRecord, evidence: HitEvidence = {}): Promise<void> {
-  const kv = await getKv();
+export async function logHit(
+  db: D1Database,
+  rec: HitRecord,
+  evidence: HitEvidence = {},
+): Promise<void> {
   rec = withEvidence(rec, evidence);
-  // Sequence per trace so we can list hits in receive order. Use a counter via
-  // atomic-ish read+write; collisions are fine (we order by ts then seq).
-  const tsNanos = BigInt(rec.ts) * 1000000n +
-    BigInt(Math.floor(performance.now() * 1000) % 1000000);
-  const hitKey: Deno.KvKey = hitKeyFor(rec.id, tsNanos);
+  const tsNanos =
+    BigInt(rec.ts) * 1000000n + BigInt(Math.floor(performance.now() * 1000) % 1000000);
+  const hitId = hitIdFor(rec.id, tsNanos);
 
-  // Only a non-homepage hit has a count to keep in step with its record: the
-  // homepage entry is seeded by seedTrace (with its own CAS on the aggregate) and
-  // `rebuildStats` excludes kind "homepage" from assetCount, so there is no counter
-  // that could straddle it. A hit whose trace row is gone has no snapshot to update
-  // either. Both of those write the record alone, as they always have.
   if (rec.kind !== "homepage") {
-    const trace = await kv.get<TraceRecord>(["trace", rec.id]);
-    if (trace.value) {
-      await commitHit(kv, rec, hitKey, trace.value);
+    const trace = await getTrace(db, rec.id);
+    if (trace) {
+      await commitHit(db, rec, hitId, trace);
     } else {
-      await kv.set(hitKey, boundRecord(rec, (line) => console.warn(line)));
+      const bounded = boundRecord(rec, (line) => console.warn(line));
+      await insertHitStmt(db, hitId, bounded).run();
     }
   } else {
-    await kv.set(hitKey, boundRecord(rec, (line) => console.warn(line)));
+    const bounded = boundRecord(rec, (line) => console.warn(line));
+    await insertHitStmt(db, hitId, bounded).run();
   }
 
   console.log(
@@ -701,146 +844,433 @@ export async function logHit(rec: HitRecord, evidence: HitEvidence = {}): Promis
   );
 }
 
-export async function listHits(id: string): Promise<HitRecord[]> {
-  const kv = await getKv();
-  const hits: HitRecord[] = [];
-  for await (const entry of kv.list<HitRecord>({ prefix: ["hit", id] })) {
-    hits.push(entry.value);
-  }
-  hits.sort((a, b) => a.ts - b.ts);
-  return hits;
+interface RawTraceRow {
+  id: string;
+  ts: number;
+  ua: string;
+  norm_ua?: string;
+  ip: string;
+  ip_source?: string | null;
+  method?: string;
+  headers_json?: string;
+  secret?: string | null;
+  verified_json: string | null;
+  asset_count?: number;
+  js_ran?: number;
+  kinds_json?: string;
+  asn: number | null;
+  as_org: string | null;
+  country: string | null;
+  colo: string | null;
+  http_protocol: string | null;
+  tls_version: string | null;
+  tls_cipher: string | null;
+  rtt_ms: number | null;
+  web_bot_auth_json?: string | null;
+  anomaly_flags_json?: string | null;
 }
 
-// Returns recent traces as denormalized stats with NO per-trace extra reads.
-// The recent index value holds the stats snapshot, which is kept fresh by
-// updating the index entry whenever a trace's stats change.
-export async function recentTraces(limit = 100): Promise<TraceStats[]> {
-  const kv = await getKv();
-  const out: TraceStats[] = [];
-  // recent index keyed by [recent, reverseTs, id] so newest sorts first.
-  for await (
-    const entry of kv.list<TraceStats>({ prefix: ["recent"] }, {
-      limit,
-      reverse: false,
-    })
-  ) {
-    if (entry.value && typeof entry.value === "object") out.push(entry.value);
-  }
-  return out;
+function cfFromRow(row: RawTraceRow): CfEdgeMeta | undefined {
+  const cf: CfEdgeMeta = {};
+  if (row.asn !== null && row.asn !== undefined) cf.asn = Number(row.asn);
+  if (row.as_org) cf.asOrg = row.as_org;
+  if (row.country) cf.country = row.country;
+  if (row.colo) cf.colo = row.colo;
+  if (row.http_protocol) cf.httpProtocol = row.http_protocol;
+  if (row.tls_version) cf.tlsVersion = row.tls_version;
+  if (row.tls_cipher) cf.tlsCipher = row.tls_cipher;
+  if (row.rtt_ms !== null && row.rtt_ms !== undefined) cf.rttMs = Number(row.rtt_ms);
+  return Object.keys(cf).length > 0 ? cf : undefined;
 }
 
-// Search the ENTIRE corpus by user-agent substring (case-insensitive),
-// newest-first. Uses the per-UA index so:
-//   - an exact-UA match (the common path: leaderboard clicks pass the full UA)
-//     is a bounded prefix scan over just that UA's traces; and
-//   - a genuine substring search streams the whole ["ua"] index once, filtering
-//     in memory, so nothing older than the recent window is hidden.
-// `collectLimit` caps how many matches we materialise (the corpus could be
-// huge); callers slice for display. Returns { traces, truncated }.
+function parseJsonOr<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+export function traceRecordFromRow(row: RawTraceRow): TraceRecord {
+  const cf = cfFromRow(row);
+  const ipSource =
+    row.ip_source === "peer" || row.ip_source === "claimed" || row.ip_source === "unknown"
+      ? row.ip_source
+      : undefined;
+  const webBotAuth = row.web_bot_auth_json
+    ? parseJsonOr<WebBotAuthInfo | null>(row.web_bot_auth_json, null)
+    : null;
+  const anomalyFlags = row.anomaly_flags_json
+    ? parseJsonOr<string[]>(row.anomaly_flags_json, [])
+    : [];
+  return {
+    id: row.id,
+    ts: Number(row.ts),
+    ua: row.ua,
+    ip: row.ip,
+    ...(ipSource ? { ipSource } : {}),
+    method: row.method ?? "GET",
+    headers: parseJsonOr<Record<string, string>>(row.headers_json, {}),
+    ...(row.secret ? { secret: row.secret } : {}),
+    verified: parseJsonOr<BotVerification | null>(row.verified_json, null),
+    ...(cf ? { cf } : {}),
+    ...(webBotAuth ? { webBotAuth } : {}),
+    ...(anomalyFlags.length > 0 ? { anomalyFlags } : {}),
+  };
+}
+
+export function traceStatsFromRow(row: RawTraceRow): TraceStats {
+  const cf = cfFromRow(row);
+  const webBotAuth = row.web_bot_auth_json
+    ? parseJsonOr<WebBotAuthInfo | null>(row.web_bot_auth_json, null)
+    : null;
+  const anomalyFlags = row.anomaly_flags_json
+    ? parseJsonOr<string[]>(row.anomaly_flags_json, [])
+    : [];
+  return {
+    id: row.id,
+    ts: Number(row.ts),
+    ua: row.ua,
+    ip: row.ip,
+    assetCount: Number(row.asset_count ?? 0),
+    jsRan: Boolean(row.js_ran),
+    kinds: parseJsonOr<AssetKind[]>(row.kinds_json, []),
+    verified: parseJsonOr<BotVerification | null>(row.verified_json, null),
+    ...(cf ? { cf } : {}),
+    ...(webBotAuth ? { webBotAuth } : {}),
+    ...(anomalyFlags.length > 0 ? { anomalyFlags } : {}),
+  };
+}
+
+export async function getTrace(db: D1Database, id: string): Promise<TraceRecord | null> {
+  const row = await db
+    .prepare(
+      `SELECT id, ts, ua, ip, ip_source, method, headers_json, secret, verified_json,
+            asn, as_org, country, colo, http_protocol, tls_version, tls_cipher, rtt_ms,
+            web_bot_auth_json, anomaly_flags_json
+     FROM traces WHERE id = ?`,
+    )
+    .bind(id)
+    .first<RawTraceRow>();
+  return row ? traceRecordFromRow(row) : null;
+}
+
+export async function getTraceStats(db: D1Database, id: string): Promise<TraceStats | null> {
+  const row = await db
+    .prepare(
+      `SELECT id, ts, ua, ip, verified_json, asset_count, js_ran, kinds_json,
+            asn, as_org, country, colo, http_protocol, tls_version, tls_cipher, rtt_ms,
+            web_bot_auth_json, anomaly_flags_json
+     FROM traces WHERE id = ?`,
+    )
+    .bind(id)
+    .first<RawTraceRow>();
+  return row ? traceStatsFromRow(row) : null;
+}
+
+export async function appendTraceAnomalyFlag(
+  db: D1Database,
+  traceId: string,
+  flag: string,
+): Promise<void> {
+  if (!traceId || !flag) return;
+  const row = await db
+    .prepare("SELECT anomaly_flags_json FROM traces WHERE id = ?")
+    .bind(traceId)
+    .first<{ anomaly_flags_json: string | null }>();
+  if (!row) return;
+  const existing = row.anomaly_flags_json ? parseJsonOr<string[]>(row.anomaly_flags_json, []) : [];
+  if (existing.includes(flag)) return;
+  const next = [...existing, flag].slice(0, 16);
+  await db
+    .prepare("UPDATE traces SET anomaly_flags_json = ? WHERE id = ?")
+    .bind(JSON.stringify(next), traceId)
+    .run();
+}
+
+interface RawHitRow {
+  hit_id: string;
+  trace_id: string;
+  kind: AssetKind;
+  ts: number;
+  ua: string;
+  ip: string;
+  method: string;
+  headers_json: string;
+  timing_json: string | null;
+  cookie_sent: number;
+}
+
+export async function listHits(db: D1Database, id: string): Promise<HitRecord[]> {
+  const res = await db
+    .prepare(
+      `SELECT hit_id, trace_id, kind, ts, ua, ip, method, headers_json, timing_json, cookie_sent
+     FROM hits WHERE trace_id = ? ORDER BY ts ASC, hit_id ASC`,
+    )
+    .bind(id)
+    .all<RawHitRow>();
+  return res.results.map((r) => ({
+    id: r.trace_id,
+    hitId: r.hit_id,
+    kind: r.kind,
+    ts: Number(r.ts),
+    ua: r.ua,
+    ip: r.ip,
+    method: r.method,
+    headers: parseJsonOr<Record<string, string>>(r.headers_json, {}),
+    ...(r.timing_json
+      ? { timing: parseJsonOr<ResourceTiming[] | undefined>(r.timing_json, undefined) }
+      : {}),
+    ...(r.cookie_sent ? { cookieSent: true } : {}),
+  }));
+}
+
+export async function recentTraces(db: D1Database, limit = 100): Promise<TraceStats[]> {
+  const res = await db
+    .prepare(
+      `SELECT id, ts, ua, ip, verified_json, asset_count, js_ran, kinds_json,
+            asn, as_org, country, colo, http_protocol, tls_version, tls_cipher, rtt_ms,
+            web_bot_auth_json, anomaly_flags_json
+     FROM traces ORDER BY ts DESC, id ASC LIMIT ?`,
+    )
+    .bind(limit)
+    .all<RawTraceRow>();
+  return res.results.map(traceStatsFromRow);
+}
+
 export async function searchTracesByUa(
+  db: D1Database,
   uaFilter: string,
   collectLimit = 2000,
 ): Promise<{ traces: TraceStats[]; truncated: boolean }> {
-  const kv = await getKv();
   const needle = (uaFilter || "").trim().toLowerCase();
-  const out: TraceStats[] = [];
-  let truncated = false;
-  // Exact-UA fast path: if an aggregate exists for this exact (normalised) UA,
-  // scan only that UA's bucket. Covers the "By user agent" click-through, which
-  // is the vast majority of filtered views.
-  const exactPrefix: [string, string] = ["ua", normUa(uaFilter)];
-  // Heuristic: treat as exact only when the needle matches a known UA bucket.
-  // We detect that by checking the aggregate — cheap single point read.
-  const agg = await kv.get<UaAggregate>(uaAggKey(uaFilter));
-  const startPrefix = agg.value ? exactPrefix : ["ua"] as [string];
-  const iter = kv.list<TraceStats>({ prefix: startPrefix });
-  for await (const entry of iter) {
-    if (!entry.value || typeof entry.value !== "object") continue;
-    if (needle && !(entry.value.ua || "").toLowerCase().includes(needle)) {
-      continue;
-    }
-    if (out.length >= collectLimit) {
-      truncated = true;
-      break;
-    }
-    out.push(entry.value);
+  if (needle.length > MAX_TRACE_UA_CHARS) {
+    return { traces: [], truncated: false };
   }
-  // The ["ua"] index is already newest-first within each UA bucket, but a
-  // cross-UA scan mixes buckets, so re-sort globally by time descending.
-  out.sort((a, b) => b.ts - a.ts);
-  return { traces: out, truncated };
+  const selectCols = `SELECT id, ts, ua, ip, verified_json, asset_count, js_ran, kinds_json,
+            asn, as_org, country, colo, http_protocol, tls_version, tls_cipher, rtt_ms,
+            web_bot_auth_json, anomaly_flags_json
+     FROM traces`;
+
+  let rows: RawTraceRow[];
+  if (!needle) {
+    rows = (
+      await db
+        .prepare(`${selectCols} ORDER BY ts DESC, id ASC LIMIT ?`)
+        .bind(collectLimit + 1)
+        .all<RawTraceRow>()
+    ).results;
+  } else {
+    const exactKey = normUa(uaFilter);
+    const exactAgg = await db
+      .prepare("SELECT 1 AS hit FROM ua_aggregates WHERE norm_ua = ?")
+      .bind(exactKey)
+      .first<{ hit: number }>();
+    if (exactAgg) {
+      rows = (
+        await db
+          .prepare(`${selectCols} WHERE norm_ua = ? ORDER BY ts DESC, id ASC LIMIT ?`)
+          .bind(exactKey, collectLimit + 1)
+          .all<RawTraceRow>()
+      ).results;
+    } else {
+      rows = (
+        await db
+          .prepare(`${selectCols} WHERE instr(LOWER(ua), ?) > 0 ORDER BY ts DESC, id ASC LIMIT ?`)
+          .bind(needle, collectLimit + 1)
+          .all<RawTraceRow>()
+      ).results;
+    }
+  }
+
+  const truncated = rows.length > collectLimit;
+  const traces = (truncated ? rows.slice(0, collectLimit) : rows).map(traceStatsFromRow);
+  return { traces, truncated };
 }
 
-// Full-corpus per-UA leaderboard from the aggregate index. Optionally filtered
-// by substring (over the UA string). This is what makes "By user agent" counts
-// correct — they previously only reflected the recent 200 traces.
 export async function uaAggregate(
+  db: D1Database,
   uaFilter = "",
 ): Promise<{
   entries: [string, { count: number; jsRan: number }][];
   total: number;
 }> {
-  const kv = await getKv();
   const needle = uaFilter.trim().toLowerCase();
+  const res = needle
+    ? await db
+        .prepare(
+          `SELECT ua, count, js_ran FROM ua_aggregates
+       WHERE instr(LOWER(ua), ?) > 0 ORDER BY count DESC`,
+        )
+        .bind(needle)
+        .all<{ ua: string; count: number; js_ran: number }>()
+    : await db
+        .prepare("SELECT ua, count, js_ran FROM ua_aggregates ORDER BY count DESC")
+        .all<{ ua: string; count: number; js_ran: number }>();
+
   const entries: [string, { count: number; jsRan: number }][] = [];
   let total = 0;
-  for await (const entry of kv.list<UaAggregate>({ prefix: ["ua-agg"] })) {
-    const v = entry.value;
-    if (!v) continue;
-    if (needle && !(v.ua || "").toLowerCase().includes(needle)) continue;
-    entries.push([v.ua, { count: v.count, jsRan: v.jsRan }]);
-    total += v.count;
+  for (const row of res.results) {
+    const count = Number(row.count);
+    const jsRan = Number(row.js_ran);
+    entries.push([row.ua, { count, jsRan }]);
+    total += count;
   }
-  entries.sort((a, b) => b[1].count - a[1].count);
   return { entries, total };
 }
 
-// Unsolicited "probe" requests: paths a UA fetches WITHOUT us ever linking them
-// (robots.txt, sitemap.xml, /.well-known/*, llms.txt, …). Logged separately from
-// traces (no trace id) — reveals what an agent checks on its own initiative.
-export const MAX_PROBE_PATH_CHARS = 2048;
-export const MAX_PROBE_UA_CHARS = 200;
-const MAX_PROBE_METHOD_CHARS = 16;
-
 export interface ProbeRecord {
+  id?: string;
   path: string;
   ts: number;
   ua: string;
   ip: string;
   method: string;
+  cf?: CfEdgeMeta;
 }
-function probeIndexKey(ts: number, rid: string): [string, string, string] {
-  const reverseKey = (Number.MAX_SAFE_INTEGER - ts).toString().padStart(20, "0");
-  return ["probe", reverseKey, rid];
-}
-export async function logProbe(path: string, req: Request, ip: string): Promise<void> {
+
+export async function logProbe(
+  db: D1Database,
+  path: string,
+  req: Request,
+  ip: string,
+  cf?: CfEdgeMeta,
+  now = Date.now(),
+): Promise<void> {
   const boundedPath = path.slice(0, MAX_PROBE_PATH_CHARS);
   const ua = (req.headers.get("user-agent") ?? "").slice(0, MAX_PROBE_UA_CHARS);
   const method = req.method.toUpperCase().slice(0, MAX_PROBE_METHOD_CHARS);
-  const ts = Date.now();
+  const boundedCf = boundCfMeta(cf);
+  const ts = now;
+  const expiresAt = ts + PROBE_TTL_MS;
+  const record: ProbeRecord = { path: boundedPath, ts, ua, ip, method, cf: boundedCf };
   console.log(
     `[probe] ${method} ${boundedPath.slice(0, 80)} ip=${ip.slice(0, 80)} ua="${ua.slice(0, 80)}"`,
   );
+  if (encodedSize(record) > MAX_RECORD_BYTES) {
+    console.warn("[probe] storage write failed; dropped unsolicited probe");
+    return;
+  }
   try {
-    const kv = await getKv();
-    await kv.set(
-      probeIndexKey(ts, shortId()),
-      { path: boundedPath, ts, ua, ip, method } satisfies ProbeRecord,
-      { expireIn: 7 * 24 * 60 * 60 * 1000 },
-    );
+    await db
+      .prepare(
+        `INSERT INTO probes (id, path, ts, ua, ip, method, expires_at, asn, as_org, country, http_protocol)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .bind(
+        `${ts.toString().padStart(15, "0")}:${shortId()}`,
+        boundedPath,
+        ts,
+        ua,
+        ip,
+        method,
+        expiresAt,
+        boundedCf?.asn ?? null,
+        boundedCf?.asOrg ?? null,
+        boundedCf?.country ?? null,
+        boundedCf?.httpProtocol ?? null,
+      )
+      .run();
   } catch {
-    // Logging a probe is best-effort: an oversized or unavailable KV write must
-    // not change the response status. Never put untrusted values in the warning.
-    console.warn("[probe] KV write failed; dropped unsolicited probe");
+    // Logging a probe is best-effort: an unavailable write must not change response status.
+    // Never put untrusted values in the warning.
+    console.warn("[probe] storage write failed; dropped unsolicited probe");
   }
 }
-export async function recentProbes(limit = 200): Promise<ProbeRecord[]> {
-  const kv = await getKv();
-  const out: ProbeRecord[] = [];
-  for await (
-    const entry of kv.list<ProbeRecord>({ prefix: ["probe"] }, { limit })
-  ) {
-    if (entry.value) out.push(entry.value);
-  }
-  return out;
+
+interface RawProbeRow {
+  id: string;
+  path: string;
+  ts: number;
+  ua: string;
+  ip: string;
+  method: string;
+  asn: number | null;
+  as_org: string | null;
+  country: string | null;
+  http_protocol: string | null;
+}
+
+export async function recentProbes(
+  db: D1Database,
+  limit = 200,
+  now = Date.now(),
+): Promise<ProbeRecord[]> {
+  const res = await db
+    .prepare(
+      `SELECT id, path, ts, ua, ip, method, asn, as_org, country, http_protocol
+     FROM probes WHERE expires_at > ? ORDER BY ts DESC, id ASC LIMIT ?`,
+    )
+    .bind(now, limit)
+    .all<RawProbeRow>();
+  return res.results.map((r) => {
+    const cf: CfEdgeMeta = {};
+    if (r.asn !== null && r.asn !== undefined) cf.asn = Number(r.asn);
+    if (r.as_org) cf.asOrg = r.as_org;
+    if (r.country) cf.country = r.country;
+    if (r.http_protocol) cf.httpProtocol = r.http_protocol;
+    return {
+      id: r.id,
+      path: r.path,
+      ts: Number(r.ts),
+      ua: r.ua,
+      ip: r.ip,
+      method: r.method,
+      ...(Object.keys(cf).length > 0 ? { cf } : {}),
+    };
+  });
+}
+
+export async function pruneExpiredProbes(db: D1Database, now = Date.now()): Promise<number> {
+  const res = await db.prepare("DELETE FROM probes WHERE expires_at <= ?").bind(now).run();
+  return Number(res.meta?.changes ?? 0);
+}
+
+export async function getBotRangeCache(
+  db: D1Database,
+  name: string,
+): Promise<{ fetchedAt: number; prefixes: string[] } | null> {
+  const row = await db
+    .prepare("SELECT fetched_at, prefixes_json FROM bot_ranges WHERE name = ?")
+    .bind(name)
+    .first<{ fetched_at: number; prefixes_json: string }>();
+  if (!row) return null;
+  const prefixes = parseJsonOr<string[]>(row.prefixes_json, []);
+  return { fetchedAt: Number(row.fetched_at), prefixes };
+}
+
+export async function setBotRangeCache(
+  db: D1Database,
+  name: string,
+  fetchedAt: number,
+  prefixes: string[],
+): Promise<void> {
+  await db
+    .prepare(
+      `INSERT INTO bot_ranges (name, fetched_at, prefixes_json)
+     VALUES (?, ?, ?)
+     ON CONFLICT(name) DO UPDATE SET fetched_at = excluded.fetched_at, prefixes_json = excluded.prefixes_json`,
+    )
+    .bind(name, fetchedAt, JSON.stringify(prefixes))
+    .run();
+}
+
+export async function getRepairStatus<T>(db: D1Database): Promise<T | null> {
+  const row = await db
+    .prepare("SELECT status_json FROM repair_status WHERE id = 'last'")
+    .first<{ status_json: string }>();
+  if (!row) return null;
+  return parseJsonOr<T | null>(row.status_json, null);
+}
+
+export async function setRepairStatus<T>(db: D1Database, status: T): Promise<void> {
+  await db
+    .prepare(
+      `INSERT INTO repair_status (id, status_json)
+     VALUES ('last', ?)
+     ON CONFLICT(id) DO UPDATE SET status_json = excluded.status_json`,
+    )
+    .bind(JSON.stringify(status))
+    .run();
 }

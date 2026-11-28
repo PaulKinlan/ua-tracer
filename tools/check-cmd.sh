@@ -36,7 +36,7 @@ fi
 . "$TRACKED"
 
 # The tracked file must DECIDE both tiers. CHECK_CMD may legitimately be empty (fleet-check
-# then auto-detects deno.json .tasks.check), but the key must be present rather than
+# then auto-detects package.json .scripts.test), but the key must be present rather than
 # forgotten, and the fast tier has no auto-detect so it must name a command.
 if [ -z "${CHECK_CMD+x}" ]; then
   echo "check-cmd: CHECK_CMD is not declared in $TRACKED - refusing to report a verdict about a command nobody chose" >&2
@@ -92,7 +92,7 @@ case "$want" in
     printf 'CHECK_CMD="%s"\nCHECK_FAST_CMD="%s"\nCHECK_TIMEOUT=%s\nCHECK_FAST_TIMEOUT=%s\n' \
       "${CHECK_CMD}" "${CHECK_FAST_CMD:-}" "${CHECK_TIMEOUT:-}" "${CHECK_FAST_TIMEOUT:-}"
     if [ -z "$CHECK_CMD" ]; then
-      printf '%s\n' "# CHECK_CMD is empty: fleet-check auto-detects 'deno task check' from deno.json"
+      printf '%s\n' "# CHECK_CMD is empty: fleet-check auto-detects 'npm test' from package.json"
     fi
     ;;
   CHECK_CMD | CHECK_FAST_CMD | CHECK_TIMEOUT | CHECK_FAST_TIMEOUT)

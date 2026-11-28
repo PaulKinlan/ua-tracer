@@ -431,6 +431,13 @@ describe("browser_journey", () => {
 
       const timing = hits.find((h) => h.kind === "timing");
       expect(timing?.timing?.length).toBeGreaterThan(0);
+      const navEntry = timing!.timing!.find((e) => e.entryType === "navigation");
+      expect(navEntry?.initiatorType).toBe("document");
+      const fetchEntry = timing!.timing!.find((e) => e.name.includes("/fetch-ran.json"));
+      expect(fetchEntry).toBeDefined();
+      const workerEntry = timing!.timing!.find((e) => e.name.endsWith("/worker.js"));
+      expect(workerEntry).toBeDefined();
+      expect(workerEntry!.duration).toBeGreaterThan(0);
 
       const probeResponses = responses.filter((r) => r.url.includes(`/r/${trace.id}/`));
       const servedProbeResponses = bridge.served.filter((r) => r.url.includes(`/r/${trace.id}/`));

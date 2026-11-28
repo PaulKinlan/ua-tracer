@@ -548,6 +548,7 @@ export interface ResourceTiming {
   name: string;
   entryType: string;
   startTime: number;
+  responseStart?: number;
   duration: number;
   initiatorType?: string;
   transferSize?: number;

@@ -314,9 +314,14 @@ describe("unit_probes", () => {
       "/r/tr1/sec2/webmcp-tool",
       "ua-agent-probe-form",
       "agentInvoked",
+      'getEntriesByType("navigation")',
+      "workerLaunchStart",
+      "responseStart",
+      "r.text()",
     ]) {
       expect(js).toContain(needle);
     }
+    expect(workerBody("tr1", "sec2")).toContain("self.postMessage");
 
     // Valid binary magic bytes
     expect(String.fromCharCode(...WEBP_1x1.subarray(0, 4))).toBe("RIFF");

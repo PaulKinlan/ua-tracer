@@ -153,6 +153,10 @@ const INLINE_STYLE = `
   --muted: #555;
   --accent-bg: #e7eefb;
   --accent-border: #b9cdf2;
+  --bar-wait: #93c5fd;
+  --bar-dl: #1a56b0;
+  --bar-doc-wait: #86efac;
+  --bar-doc-dl: #2f855a;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -163,6 +167,10 @@ const INLINE_STYLE = `
     --muted: #aaa;
     --accent-bg: #1f2c44;
     --accent-border: #2f4570;
+    --bar-wait: #3b5b92;
+    --bar-dl: #8ab4f8;
+    --bar-doc-wait: #235c36;
+    --bar-doc-dl: #4ade80;
   }
 }
 * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -272,8 +280,9 @@ tr:hover td { background: var(--bg-secondary); }
 .delta { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .ts-cell { white-space: nowrap; }
 .waterfall { font-family: SFMono-Regular, Consolas, Menlo, monospace; font-size: 0.8em; }
-.bar { display: inline-block; height: 0.85em; background: #1a56b0; border-radius: 2px; vertical-align: middle; min-width: 2px; }
-@media (prefers-color-scheme: dark) { .bar { background: #8ab4f8; } }
+.bar { display: inline-block; height: 0.85em; background: var(--bar-dl); border-radius: 2px; vertical-align: middle; min-width: 2px; }
+.wf-axis { display: flex; justify-content: space-between; width: 600px; font-family: SFMono-Regular, Consolas, Menlo, monospace; font-weight: 400; font-size: 0.9em; text-transform: none; letter-spacing: 0; }
+.wf-track { min-width: 620px; width: 620px; background-image: repeating-linear-gradient(90deg, transparent, transparent 149px, var(--border) 149px, var(--border) 150px); background-position: 0.6em 0; background-size: 600px 100%; background-repeat: no-repeat; }
 footer { max-width: 960px; margin: 2em auto 3em; padding-top: 1em; border-top: 1px solid var(--border);
   text-align: center; font-size: 0.9em; color: var(--muted); }
 code { font-family: SFMono-Regular, Consolas, Menlo, monospace; background: var(--bg-secondary);
@@ -1405,10 +1414,10 @@ function serverWaterfallSvg(hits: HitRecord[], t0: number): string {
   const shown = hits.slice(0, MAX_WATERFALL_ROWS);
   const rowH = 20;
   const labelW = 215;
-  const barAreaW = 410;
-  const width = 740;
-  const padTop = 10;
-  const height = padTop + shown.length * rowH + 14;
+  const plotW = 420;
+  const width = 760;
+  const padTop = 26;
+  const height = padTop + shown.length * rowH + 10;
   const deltas = shown.map((h) => Math.max(0, h.ts - t0));
   const maxDelta = Math.max(...deltas, 1);
 
@@ -1418,23 +1427,43 @@ function serverWaterfallSvg(hits: HitRecord[], t0: number): string {
   const scaleMax = zoomed ? initialMax : maxDelta;
   const lateCount = zoomed ? deltas.filter((d) => d > scaleMax).length : 0;
 
+  const gridAndTicks = [0, 0.25, 0.5, 0.75, 1]
+    .map((frac) => {
+      const gx = labelW + Math.round(frac * plotW);
+      const tickMs = Math.round(frac * scaleMax);
+      const tickText = frac === 0 ? "0ms" : fmtTraceDelta(tickMs);
+      const anchor = frac === 0 ? "start" : frac === 1 ? "end" : "middle";
+      return `<g>
+  <line x1="${gx}" y1="${padTop - 4}" x2="${gx}" y2="${height - 8}" stroke="currentColor" stroke-width="1" opacity="0.18" stroke-dasharray="2 3"/>
+  <text x="${gx}" y="14" font-size="10" font-family="monospace" text-anchor="${anchor}" fill="currentColor" opacity="0.7">${tickText}</text>
+</g>`;
+    })
+    .join("\n");
+
   const bars = shown
     .map((h, idx) => {
       const y = padTop + idx * rowH;
       const delta = deltas[idx];
       const isLate = zoomed && delta > scaleMax;
-      const barW = isLate ? barAreaW : Math.max(4, Math.round((delta / scaleMax) * barAreaW));
+      const offset = isLate ? plotW : Math.round((delta / scaleMax) * plotW);
+      const xPos = labelW + offset;
+      const markerX = Math.max(labelW, xPos - 4);
       const fill = WATERFALL_GREEN_KINDS.has(h.kind) ? "#2f855a" : "#1a56b0";
-      const opacity = isLate ? "0.45" : "0.85";
+      const opacity = isLate ? "0.45" : "0.9";
       const deltaLabel = isLate ? `${fmtTraceDelta(delta)} »` : fmtTraceDelta(delta);
       const rawLabel = KIND_LABEL[h.kind] ?? h.kind;
       const label = escapeHtml(rawLabel.length > 30 ? `${rawLabel.slice(0, 29)}…` : rawLabel);
       const fullLabel = escapeHtml(rawLabel);
+      const guide =
+        xPos > labelW
+          ? `<line x1="${labelW}" y1="${y + 9}" x2="${xPos}" y2="${y + 9}" stroke="${fill}" stroke-width="1.5" opacity="0.22"/>`
+          : "";
       return `<g>
-  <title>${fullLabel}: +${delta}ms</title>
+  <title>${fullLabel}: +${delta}ms (server arrival)</title>
   <text x="4" y="${y + 13}" font-size="11" font-family="monospace" fill="currentColor">${label}</text>
-  <rect x="${labelW}" y="${y + 3}" width="${barW}" height="12" rx="2" fill="${fill}" opacity="${opacity}"/>
-  <text x="${labelW + barW + 6}" y="${y + 13}" font-size="10" font-family="monospace" fill="currentColor">${deltaLabel}</text>
+  ${guide}
+  <rect x="${markerX}" y="${y + 3}" width="8" height="12" rx="4" fill="${fill}" opacity="${opacity}"/>
+  <text x="${markerX + 12}" y="${y + 13}" font-size="10" font-family="monospace" fill="currentColor">${deltaLabel}</text>
 </g>`;
     })
     .join("\n");
@@ -1455,7 +1484,9 @@ function serverWaterfallSvg(hits: HitRecord[], t0: number): string {
 
   return `<div class="chart-box" aria-label="Server-side request timeline">
 <svg viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" role="img">
-${bars}
+  <line x1="${labelW}" y1="${padTop - 4}" x2="${labelW + plotW}" y2="${padTop - 4}" stroke="currentColor" stroke-width="1" opacity="0.25"/>
+  ${gridAndTicks}
+  ${bars}
 </svg>${caption}
 </div>`;
 }
@@ -1829,36 +1860,61 @@ export function traceDetailHtml(
   let waterfall = "";
   if (timingHit?.timing?.length) {
     const entries = timingHit.timing
-      .map((e) => ({
-        ...e,
-        startTime: Math.max(0, e.startTime),
-        duration: Math.max(0, e.duration),
-      }))
-      .sort((a, b) => a.startTime - b.startTime);
+      .map((e) => {
+        const startTime = Math.max(0, e.startTime);
+        const duration = Math.max(0, e.duration);
+        const responseStart =
+          typeof e.responseStart === "number" &&
+          e.responseStart >= startTime &&
+          e.responseStart <= startTime + duration
+            ? e.responseStart
+            : undefined;
+        return { ...e, startTime, duration, responseStart };
+      })
+      .sort(
+        (a, b) =>
+          a.startTime - b.startTime ||
+          (a.entryType === "navigation" ? -1 : b.entryType === "navigation" ? 1 : 0),
+      );
     const maxEnd = Math.max(...entries.map((e) => e.startTime + e.duration), 1);
     const scale = 600 / maxEnd;
+    const axisTicks = [0, 0.25, 0.5, 0.75, 1]
+      .map((f) => `<span>${Math.round(f * maxEnd)}ms</span>`)
+      .join("");
     const bars = entries
       .map((e) => {
         const left = Math.round(e.startTime * scale);
         const width = Math.max(2, Math.round(e.duration * scale));
-        const name = e.name.split("/").slice(-1)[0] || e.name;
+        const isNav = e.entryType === "navigation";
+        const name = isNav ? "/ (HTML document)" : e.name.split("/").slice(-1)[0] || e.name;
+        const waitVar = isNav ? "--bar-doc-wait" : "--bar-wait";
+        const dlVar = isNav ? "--bar-doc-dl" : "--bar-dl";
+        let barBg = isNav ? ";background:var(--bar-doc-dl)" : "";
+        let tip = `start=${Math.round(e.startTime)}ms, duration=${Math.round(e.duration)}ms`;
+        if (e.responseStart !== undefined && e.duration > 0) {
+          const ttfbMs = e.responseStart - e.startTime;
+          const dlMs = e.duration - ttfbMs;
+          const waitPct = Math.max(0, Math.min(100, Math.round((ttfbMs / e.duration) * 100)));
+          barBg = `;background:linear-gradient(90deg,var(${waitVar}) ${waitPct}%,var(${dlVar}) ${waitPct}%)`;
+          tip = `start=${Math.round(e.startTime)}ms, waiting=${Math.round(ttfbMs)}ms, download=${Math.round(dlMs)}ms, total=${Math.round(e.duration)}ms`;
+        }
         return `<tr class="waterfall">
   <td style="max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(
     e.name,
   )}">${escapeHtml(name)}</td>
   <td class="mono">${escapeHtml(e.initiatorType ?? "")}</td>
-  <td class="mono">${e.startTime.toFixed(0)}ms</td>
-  <td class="mono">${e.duration.toFixed(0)}ms</td>
-  <td style="width:620px"><span class="bar" style="margin-left:${left}px;width:${width}px"></span></td>
+  <td class="mono ts-cell">${e.startTime.toFixed(0)}ms</td>
+  <td class="mono ts-cell">${e.duration.toFixed(0)}ms</td>
+  <td class="wf-track"><span class="bar" style="margin-left:${left}px;width:${width}px${barBg}" title="${escapeHtml(tip)}"></span></td>
 </tr>`;
       })
       .join("\n");
     waterfall = `
 <h2>Client-side resource waterfall</h2>
-<p>Reported by <code>performance.getEntriesByType('resource')</code> after JS ran in the UA. This proves a real
-browser-grade engine, not just a downloader.</p>
+<p>Reported by <code>performance.getEntriesByType('navigation' | 'resource')</code> relative to the
+browser&apos;s <code>performance.timeOrigin</code> (<code>t = 0</code> when navigation started, before <code>GET /</code> reached the server). Light segment = waiting / TTFB; solid segment = content download.</p>
 <div class="scrollx"><table>
-<thead><tr><th scope="col">Resource</th><th scope="col">Initiator</th><th scope="col">Start</th><th scope="col">Duration</th><th scope="col">Timeline</th></tr></thead>
+<thead><tr><th scope="col">Resource</th><th scope="col">Initiator</th><th scope="col">Start</th><th scope="col">Duration</th><th scope="col"><div class="wf-axis">${axisTicks}</div></th></tr></thead>
 <tbody>${bars}</tbody>
 </table></div>`;
   } else if (jsRan) {
@@ -1905,8 +1961,7 @@ ${baselineBanner}
 ${edgeStrip}
 ${summary}
 <h2>Server-side request waterfall</h2>
-<p>Every request the server received for this trace, in receive order. <code>+ms</code> is the delta from the
-homepage request.</p>
+<p>Every request the server received for this trace, in receive order. Markers show server arrival time relative to <code>GET /</code> (<code>+0ms</code>), not client fetch duration; see the client-side waterfall below for request start, TTFB, and download spans.</p>
 ${serverWaterfallSvg(hits, t0)}
 <div id="hits" class="scrollx"><table>
 <thead><tr><th scope="col">Received</th><th scope="col">Δ</th><th scope="col">Kind</th><th scope="col">Method</th><th scope="col">User-Agent</th></tr></thead>

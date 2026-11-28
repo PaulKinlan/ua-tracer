@@ -1178,12 +1178,13 @@ describe("http", () => {
     );
   });
 
-  test("boundTiming clamps negative startTime, duration, and transferSize to zero", () => {
+  test("boundTiming clamps negative values and bounds optional responseStart", () => {
     const bounded = boundTiming([
       {
         name: "https://uatracer.com/r/abc/def/worker.js",
         entryType: "resource",
         startTime: -12,
+        responseStart: -5,
         duration: -1.7,
         initiatorType: "other",
         transferSize: -50,
@@ -1192,8 +1193,17 @@ describe("http", () => {
         name: "https://uatracer.com/r/abc/def/style.css",
         entryType: "resource",
         startTime: 160.2,
+        responseStart: 195.5,
         duration: 42.4,
         transferSize: 787,
+      },
+      {
+        name: "https://uatracer.com/r/abc/def/photo.png",
+        entryType: "resource",
+        startTime: 100,
+        responseStart: 180,
+        duration: 40,
+        transferSize: 568,
       },
     ]);
     expect(bounded.timing).toEqual([
@@ -1201,6 +1211,7 @@ describe("http", () => {
         name: "https://uatracer.com/r/abc/def/worker.js",
         entryType: "resource",
         startTime: 0,
+        responseStart: 0,
         duration: 0,
         initiatorType: "other",
         transferSize: 0,
@@ -1209,8 +1220,16 @@ describe("http", () => {
         name: "https://uatracer.com/r/abc/def/style.css",
         entryType: "resource",
         startTime: 160.2,
+        responseStart: 195.5,
         duration: 42.4,
         transferSize: 787,
+      },
+      {
+        name: "https://uatracer.com/r/abc/def/photo.png",
+        entryType: "resource",
+        startTime: 100,
+        duration: 40,
+        transferSize: 568,
       },
     ]);
   });

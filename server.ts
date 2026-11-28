@@ -378,6 +378,12 @@ function timingEntry(raw: unknown): { entry: ResourceTiming; truncated: boolean 
     startTime: Math.max(0, finiteNumber(src.startTime)),
     duration: Math.max(0, finiteNumber(src.duration)),
   };
+  if (src.responseStart != null) {
+    const rs = Math.max(0, finiteNumber(src.responseStart));
+    if (rs >= entry.startTime && rs <= entry.startTime + entry.duration) {
+      entry.responseStart = rs;
+    }
+  }
   if (src.initiatorType != null) {
     entry.initiatorType = String(src.initiatorType).slice(0, MAX_TIMING_FIELD_CHARS);
   }
@@ -948,12 +954,14 @@ async function handleHomepage(
   console.log(`[homepage] trace=${id} ip=${ip.slice(0, 80)} ua="${ua.slice(0, 80)}"`);
 
   const uaFilter = reqUrl.searchParams.get("ua")?.trim() ?? "";
-  const recent = await recentTraces(db, 200);
-  const { entries: uaEntriesAll, total: totalTracesAll } = await uaAggregate(db);
+  const [recent, aggResult, filteredRes] = await Promise.all([
+    recentTraces(db, 200),
+    uaAggregate(db),
+    uaFilter ? queryTraces(db, { ua: uaFilter, limit: 100 }) : Promise.resolve(null),
+  ]);
+  const { entries: uaEntriesAll, total: totalTracesAll } = aggResult;
   const uaGroups = new Map<string, { count: number; jsRan: number }>(uaEntriesAll);
-  const filtered: TraceStats[] = uaFilter
-    ? (await queryTraces(db, { ua: uaFilter, limit: 100 })).traces
-    : recent;
+  const filtered: TraceStats[] = filteredRes ? filteredRes.traces : recent;
 
   const ab = assetBase(id, secret);
   const reportHeaders: Record<string, string> = {

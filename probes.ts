@@ -301,9 +301,11 @@ export function jsBody(id: string, secret?: string): string {
   } catch (e) {}
 
   try {
-    // (b) Prove runtime Fetch/Promise execution.
+    // (b) Prove runtime Fetch/Promise execution (consume body so resource timing records it).
     if (typeof fetch === "function") {
-      fetch(${JSON.stringify(`${base}/fetch-ran.json`)} + "?t=" + Date.now(), { keepalive: true }).catch(function () {});
+      fetch(${JSON.stringify(`${base}/fetch-ran.json`)} + "?t=" + Date.now())
+        .then(function (r) { return r.text(); })
+        .catch(function () {});
     }
   } catch (e) {}
 
@@ -316,10 +318,18 @@ export function jsBody(id: string, secret?: string): string {
     }
   } catch (e) {}
 
+  var workerLaunchStart = 0;
+  var workerReadyEnd = 0;
   try {
-    // (d) Prove dedicated Web Worker execution.
+    // (d) Prove dedicated Web Worker execution and capture script startup span.
     if (typeof Worker !== "undefined") {
-      new Worker(${JSON.stringify(`${base}/worker.js`)});
+      if (window.performance && performance.now) workerLaunchStart = performance.now();
+      var wk = new Worker(${JSON.stringify(`${base}/worker.js`)});
+      wk.onmessage = function () {
+        if (!workerReadyEnd && window.performance && performance.now) {
+          workerReadyEnd = performance.now();
+        }
+      };
     }
   } catch (e) {}
   try {
@@ -502,16 +512,52 @@ export function jsBody(id: string, secret?: string): string {
     try {
       var entries = [];
       if (window.performance && performance.getEntriesByType) {
-        entries = performance.getEntriesByType("resource").map(function (e) {
-          return {
+        var navList = performance.getEntriesByType("navigation");
+        if (navList && navList.length > 0) {
+          var nav = navList[0];
+          var navStart = nav.fetchStart || nav.startTime || 0;
+          var navEnd = nav.responseEnd || nav.responseStart || 0;
+          var navDur = Math.max(0, navEnd - navStart);
+          var navItem = {
+            name: nav.name || location.href,
+            entryType: "navigation",
+            startTime: Math.round(navStart * 100) / 100,
+            duration: Math.round(navDur * 100) / 100,
+            initiatorType: "document",
+            transferSize: nav.transferSize
+          };
+          if (nav.responseStart > 0 && nav.responseStart >= navStart && nav.responseStart <= navEnd) {
+            navItem.responseStart = Math.round(nav.responseStart * 100) / 100;
+          }
+          entries.push(navItem);
+        }
+        var resEntries = performance.getEntriesByType("resource");
+        for (var ri = 0; ri < resEntries.length; ri++) {
+          var e = resEntries[ri];
+          var st = Math.max(0, e.startTime || 0);
+          var dur = Math.max(0, e.duration || 0);
+          var rs = null;
+          var isWorkerScript = e.name && e.name.indexOf("/worker.js") !== -1;
+          if (isWorkerScript && (e.duration || 0) <= 0 && workerLaunchStart > 0) {
+            var endTs = workerReadyEnd > workerLaunchStart ? workerReadyEnd : st;
+            if (endTs >= workerLaunchStart) {
+              st = workerLaunchStart;
+              dur = Math.max(0, endTs - workerLaunchStart);
+            }
+          } else if (e.responseStart > 0 && e.responseStart >= st && e.responseStart <= st + dur) {
+            rs = Math.round(e.responseStart * 100) / 100;
+          }
+          var item = {
             name: e.name,
             entryType: e.entryType,
-            startTime: Math.round(e.startTime * 100) / 100,
-            duration: Math.round(e.duration * 100) / 100,
+            startTime: Math.round(st * 100) / 100,
+            duration: Math.round(dur * 100) / 100,
             initiatorType: e.initiatorType,
             transferSize: e.transferSize
           };
-        });
+          if (rs !== null) item.responseStart = rs;
+          entries.push(item);
+        }
       }
       var payload = JSON.stringify({ entries: entries, ua: navigator.userAgent });
       var url = ${JSON.stringify(`${base}/timing`)};
@@ -536,6 +582,7 @@ export function workerBody(id: string, secret?: string): string {
   const base = assetBase(id, secret);
   return `// ua-tracer Web Worker probe for trace ${id}
 (function () {
+  try { self.postMessage({ started: true }); } catch (_e) {}
   var url = ${JSON.stringify(`${base}/worker-ran.gif`)} + "?t=" + Date.now();
   var done = function () {
     try { self.close(); } catch (_e) {}

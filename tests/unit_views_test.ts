@@ -1086,7 +1086,77 @@ describe("unit_views", () => {
     const cappedHtml = traceDetailHtml(trace, manyHits);
     expect(cappedHtml).toContain("Showing first 150 of 165 hits in chart.");
     const svgMatch = cappedHtml.match(/<svg[^>]*height="(\d+)"/);
-    expect(Number(svgMatch?.[1] ?? 0)).toBe(10 + 150 * 20 + 14);
+    expect(Number(svgMatch?.[1] ?? 0)).toBe(26 + 150 * 20 + 10);
+  });
+
+  test("traceDetailHtml renders arrival-marker server timeline and TTFB/download navigation waterfall", () => {
+    const trace: TraceRecord = {
+      id: "wf-accurate",
+      ts: 1_000_000,
+      ip: "192.0.2.12",
+      ua: "Mozilla/5.0 Chrome/160.0.0.0",
+      method: "GET",
+      headers: {},
+    };
+    const hits: HitRecord[] = [
+      {
+        id: "wf-accurate",
+        kind: "homepage",
+        ts: 1_000_000,
+        ip: "192.0.2.12",
+        ua: "UA",
+        method: "GET",
+        headers: {},
+      },
+      {
+        id: "wf-accurate",
+        kind: "css",
+        ts: 1_000_268,
+        ip: "192.0.2.12",
+        ua: "UA",
+        method: "GET",
+        headers: {},
+      },
+      {
+        id: "wf-accurate",
+        kind: "timing",
+        ts: 1_001_000,
+        ip: "192.0.2.12",
+        ua: "UA",
+        method: "POST",
+        headers: {},
+        timing: [
+          {
+            name: "https://uatracer.com/",
+            entryType: "navigation",
+            startTime: 0,
+            responseStart: 220,
+            duration: 300,
+            initiatorType: "document",
+          },
+          {
+            name: "https://uatracer.com/r/wf-accurate/sec/style.css",
+            entryType: "resource",
+            startTime: 305,
+            responseStart: 405,
+            duration: 150,
+            initiatorType: "link",
+          },
+        ],
+      },
+    ];
+    const html = traceDetailHtml(trace, hits);
+    // Server timeline renders axis ticks + arrival markers rather than full-width duration bars
+    expect(html).toContain('width="8" height="12" rx="4"');
+    expect(html).toContain("(server arrival)</title>");
+    expect(html).toContain('stroke-dasharray="2 3"');
+    // Client waterfall renders navigation document row, axis/track classes, and TTFB/download split
+    expect(html).toContain("/ (HTML document)");
+    expect(html).toContain('class="wf-axis"');
+    expect(html).toContain('class="wf-track"');
+    expect(html).toContain("linear-gradient(90deg,var(--bar-doc-wait) 73%,var(--bar-doc-dl) 73%)");
+    expect(html).toContain("linear-gradient(90deg,var(--bar-wait) 67%,var(--bar-dl) 67%)");
+    expect(html).toContain("waiting=220ms, download=80ms, total=300ms");
   });
 
   test("traceDetailHtml escapes tag-like badge/table labels and prevents waterfall truncation", () => {

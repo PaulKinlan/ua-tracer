@@ -21,6 +21,7 @@ import {
   classifyAgentFamily,
   EVIDENCE_KEYS,
   type HitRecord,
+  KNOWN_AGENT_FAMILIES,
   MAX_PROBE_PATH_CHARS,
   MAX_PROBE_UA_CHARS,
   type MediaEnvironmentBreakdown,
@@ -119,6 +120,46 @@ const CORRELATE_WINDOW_MS = 30 * 60 * 1000; // 30 minutes
 // legacy *.deno.net / *.deno.dev during cutover), which 301-redirect here.
 export const CANONICAL_HOST = "uatracer.com";
 export const CANONICAL_ORIGIN = `https://${CANONICAL_HOST}`;
+export const REPO_URL = "https://github.com/PaulKinlan/ua-tracer";
+
+export interface BuildInfo {
+  versionId: string | null;
+  commit: string | null;
+  shortCommit: string | null;
+  commitUrl: string | null;
+  timestamp: string | null;
+}
+
+const GIT_COMMIT_RE = /^[0-9a-f]{7,40}$/i;
+
+export function parseGitCommit(raw?: string | null): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed || !GIT_COMMIT_RE.test(trimmed)) return null;
+  return trimmed.toLowerCase();
+}
+
+export function createBuildInfo(opts?: {
+  commit?: string | null;
+  versionId?: string | null;
+  timestamp?: string | null;
+}): BuildInfo {
+  const commit = parseGitCommit(opts?.commit);
+  const versionId = opts?.versionId?.trim() || null;
+  const timestamp = opts?.timestamp?.trim() || null;
+  return {
+    versionId,
+    commit,
+    shortCommit: commit ? commit.slice(0, 7) : null,
+    commitUrl: commit ? `${REPO_URL}/commit/${commit}` : null,
+    timestamp,
+  };
+}
+
+function formatBuildTimestamp(ts: string): string {
+  const parsed = Date.parse(ts);
+  if (Number.isNaN(parsed)) return ts;
+  return `${new Date(parsed).toISOString().slice(0, 16).replace("T", " ")} UTC`;
+}
 
 function correlateProbe(
   probe: ProbeRecord,
@@ -285,6 +326,7 @@ tr:hover td { background: var(--bg-secondary); }
 .wf-track { min-width: 620px; width: 620px; background-image: repeating-linear-gradient(90deg, transparent, transparent 149px, var(--border) 149px, var(--border) 150px); background-position: 0.6em 0; background-size: 600px 100%; background-repeat: no-repeat; }
 footer { max-width: 960px; margin: 2em auto 3em; padding-top: 1em; border-top: 1px solid var(--border);
   text-align: center; font-size: 0.9em; color: var(--muted); }
+.build-meta { font-size: 0.85em; margin-top: 0.45em; }
 code { font-family: SFMono-Regular, Consolas, Menlo, monospace; background: var(--bg-secondary);
   padding: 0.1em 0.35em; border-radius: 3px; font-size: 0.9em; }
 .empty { color: var(--muted); font-style: italic; }
@@ -378,7 +420,34 @@ tr.pills-row:hover td { background: transparent; }
 .delta-neg { color: #7f1d1d; font-weight: 600; }
 .delta-even { color: var(--muted); }
 .heavy-section-deferred { content-visibility: auto; contain-intrinsic-size: auto none auto 320px; }
+.hero-grid { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 1.2em; align-items: stretch; margin: 1.1em 0 1.4em; }
+@media (max-width: 720px) { .hero-grid { grid-template-columns: 1fr; } }
+.hero-card { border: 1px solid var(--border); border-radius: 8px; padding: 1.15em 1.3em; background: var(--bg-secondary); display: flex; flex-direction: column; justify-content: space-between; }
+.hero-card.hero-primary { border-color: var(--accent-border); background: var(--accent-bg); }
+.hero-eyebrow { font-size: 0.74em; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); font-weight: 600; margin-bottom: 0.45em; display: block; }
+.hero-card h2 { font-size: 1.35em; margin: 0 0 0.45em; line-height: 1.25; }
+.hero-card p { font-size: 0.94em; margin-bottom: 0.75em; }
+.hero-actions { display: flex; flex-wrap: wrap; gap: 0.55em; align-items: center; margin-top: 0.35em; }
+.btn-primary { display: inline-flex; align-items: center; gap: 0.4em; padding: 0.5em 1.05em; border-radius: 999px; background: #1a56b0; color: #fff; text-decoration: none; font-weight: 600; font-size: 0.92em; }
+.btn-primary:hover { opacity: 0.92; }
+@media (prefers-color-scheme: dark) { .btn-primary { background: #8ab4f8; color: #111; } }
+.btn-ghost { display: inline-flex; align-items: center; gap: 0.35em; padding: 0.45em 0.9em; border-radius: 999px; border: 1px solid var(--border); background: var(--background); color: var(--color); text-decoration: none; font-size: 0.88em; }
+.btn-ghost:hover { background: var(--border); }
+.explore-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 0.85em; margin: 0.8em 0 1.6em; }
+.explore-card { border: 1px solid var(--border); border-radius: 6px; padding: 0.85em 1em; background: var(--bg-secondary); display: flex; flex-direction: column; gap: 0.35em; }
+.explore-card h3 { margin: 0; font-size: 1.05em; }
+.explore-card h3 a { text-decoration: none; color: var(--color); }
+.explore-card h3 a:hover { text-decoration: underline; }
+.explore-card p { margin: 0; font-size: 0.86em; color: var(--muted); line-height: 1.45; }
+.explore-links { display: flex; flex-wrap: wrap; gap: 0.4em 0.75em; margin-top: 0.25em; font-size: 0.82em; }
+.section-head { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 0.5em; margin: 1.6em 0 0.4em; }
+.section-head h2 { margin: 0; }
+.js-bar-cell { min-width: 110px; }
+.js-bar-wrap { display: flex; align-items: center; gap: 0.5em; }
+.js-bar-track { flex: 1; height: 0.55em; border-radius: 999px; background: var(--bg-secondary); border: 1px solid var(--border); overflow: hidden; min-width: 48px; }
+.js-bar-fill { height: 100%; background: #2f855a; }
 @media (prefers-color-scheme: dark) {
+  .js-bar-fill { background: #4ade80; }
   .badge.anomaly { background: #3b2a08; color: #fcd34d; border-color: #92600a; }
   .progress-fill { background: #8ab4f8; }
   .delta-pos { color: #9cd4a1; }
@@ -415,8 +484,8 @@ const ICON: Record<string, string> = {
     '<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0a8 8 0 00-2.5 15.6c.4.07.55-.17.55-.38v-1.3c-2.2.48-2.67-1.07-2.67-1.07-.36-.92-.88-1.16-.88-1.16-.72-.5.05-.48.05-.48.8.05 1.22.82 1.22.82.71 1.2 1.87.86 2.33.66.07-.52.28-.86.5-1.06-1.76-.2-3.6-.88-3.6-3.9 0-.86.3-1.57.82-2.12-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.81a7.6 7.6 0 014 0c1.53-1.02 2.2-.8 2.2-.8.44 1.1.16 1.9.08 2.1.5.56.82 1.27.82 2.13 0 3.03-1.85 3.7-3.6 3.9.28.24.54.72.54 1.46v2.16c0 .21.15.46.55.38A8 8 0 008 0z"/></svg>',
 };
 
-function quickLinks(opts: { currentId?: string; origin?: string }): string {
-  const { currentId } = opts;
+function quickLinks(opts: { currentId?: string; origin?: string; build?: BuildInfo }): string {
+  const { currentId, build } = opts;
   const pill = (href: string, icon: string, label: string, primary = false) =>
     `<a class="qn-pill${primary ? " qn-primary" : ""}" href="${href}">${
       ICON[icon] ?? ""
@@ -470,13 +539,19 @@ function quickLinks(opts: { currentId?: string; origin?: string }): string {
     </div>
   </div>`;
 
+  const commitPill =
+    build?.commitUrl && build?.shortCommit
+      ? pill(escapeHtml(build.commitUrl), "github", `Commit ${escapeHtml(build.shortCommit)}`)
+      : "";
+
   const metaGroup = `
   <div class="qn-group">
     <span class="qn-label">Meta</span>
     <div class="qn-pills">
       ${pill("/api/health", "health", "Health")}
       ${pill("/api/stats", "chart", "API stats")}
-      ${pill("https://github.com/PaulKinlan/ua-tracer", "github", "Source")}
+      ${pill(REPO_URL, "github", "Source")}
+      ${commitPill}
     </div>
   </div>`;
 
@@ -493,6 +568,7 @@ export function pageShell(
   body: string,
   canonicalPath = "/",
   extraHead = "",
+  build?: BuildInfo,
 ): string {
   const navLink = (href: string, label: string, active: boolean) =>
     `<a href="${href}"${active ? ' class="is-active" aria-current="page"' : ""}>${label}</a>`;
@@ -504,6 +580,30 @@ export function pageShell(
     ${navLink("/security", "Security", canonicalPath.startsWith("/security"))}
     ${navLink("/about", "About", canonicalPath === "/about")}
   </nav>`;
+
+  const buildParts: string[] = [];
+  if (build?.commit && build.commitUrl && build.shortCommit) {
+    buildParts.push(
+      `build <a href="${escapeHtml(build.commitUrl)}" title="Git commit ${escapeHtml(build.commit)}"><code>${escapeHtml(build.shortCommit)}</code></a>`,
+    );
+    if (build.versionId) {
+      buildParts.push(
+        `<span class="mono" title="Cloudflare Worker version ${escapeHtml(build.versionId)}">cf ${escapeHtml(build.versionId.slice(0, 8))}</span>`,
+      );
+    }
+  } else if (build?.versionId) {
+    buildParts.push(
+      `build <span class="mono" title="Cloudflare Worker version ${escapeHtml(build.versionId)}">cf ${escapeHtml(build.versionId.slice(0, 8))}</span>`,
+    );
+  }
+  if (build?.timestamp && buildParts.length > 0) {
+    buildParts.push(
+      `<time datetime="${escapeHtml(build.timestamp)}">${escapeHtml(formatBuildTimestamp(build.timestamp))}</time>`,
+    );
+  }
+  const buildMetaLine = buildParts.length
+    ? `\n  <p class="build-meta">${buildParts.join(" &middot; ")}</p>`
+    : "";
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -530,7 +630,7 @@ ${extraHead}
 </header>
 ${body}
 <footer>
-  <p>ua-tracer &middot; <a href="/reports">reports</a> &middot; <a href="/traces">traces</a> &middot; <a href="/compare">compare</a> &middot; <a href="/security">security</a> &middot; <a href="/about">about</a> &middot; <a href="https://paul.kinlan.me">paul.kinlan.me</a> &middot; <a href="https://aifoc.us">aifoc.us</a> &middot; <a href="https://github.com/PaulKinlan/ua-tracer">source on GitHub</a></p>
+  <p>ua-tracer &middot; <a href="/reports">reports</a> &middot; <a href="/traces">traces</a> &middot; <a href="/compare">compare</a> &middot; <a href="/security">security</a> &middot; <a href="/about">about</a> &middot; <a href="/api/health">health</a> &middot; <a href="https://paul.kinlan.me">paul.kinlan.me</a> &middot; <a href="https://aifoc.us">aifoc.us</a> &middot; <a href="${REPO_URL}">source on GitHub</a></p>${buildMetaLine}
 </footer>
 </main>
 </body>
@@ -706,6 +806,8 @@ function pager(page: number, total: number, size: number, href: (p: number) => s
 
 const UA_PAGE_SIZE = 25;
 const REQ_PAGE_SIZE = 50;
+const HOMEPAGE_RECENT_LIMIT = 15;
+const HOMEPAGE_UA_LIMIT = 12;
 
 interface HomepageOpts {
   id: string;
@@ -715,10 +817,11 @@ interface HomepageOpts {
   uaGroups: Map<string, { count: number; jsRan: number }>;
   uaFilter: string;
   totalTraces: number;
+  build?: BuildInfo;
 }
 
 export function homepageHtml(opts: HomepageOpts): string {
-  const { id, origin, secret, traces, uaGroups, uaFilter, totalTraces } = opts;
+  const { id, origin, secret, traces, uaGroups, uaFilter, totalTraces, build } = opts;
   const base = assetBase(id, secret);
   const disallowedBase = base.replace(/^\/r\//, "/r-disallowed/");
   const probeHead = `
@@ -741,7 +844,8 @@ export function homepageHtml(opts: HomepageOpts): string {
 <meta name="twitter:description" content="See what a user agent downloads, follows, and executes.">
 <meta name="twitter:image" content="${CANONICAL_ORIGIN}${base}/twitter-image.png">
 `;
-  const shownTraces = traces.slice(0, REQ_PAGE_SIZE);
+  const recentLimit = uaFilter ? REQ_PAGE_SIZE : HOMEPAGE_RECENT_LIMIT;
+  const shownTraces = traces.slice(0, recentLimit);
   const rows = traceRows(shownTraces);
 
   const tracesHref = uaFilter ? `/traces?ua=${encodeURIComponent(uaFilter)}` : "/traces";
@@ -750,7 +854,7 @@ export function homepageHtml(opts: HomepageOpts): string {
 ${REQ_TABLE_HEAD}
 <tbody>${rows}</tbody>
 </table></div>${
-        traces.length > REQ_PAGE_SIZE
+        traces.length > shownTraces.length
           ? `<p class="see-all"><a href="${tracesHref}">View all recent requests (paged) →</a></p>`
           : ""
       }`
@@ -763,11 +867,12 @@ ${REQ_TABLE_HEAD}
       }</p>`;
 
   const uaEntries = [...uaGroups.entries()].sort((a, b) => b[1].count - a[1].count);
-  const uaRows = uaEntries
-    .slice(0, UA_PAGE_SIZE)
+  const shownUas = uaEntries.slice(0, HOMEPAGE_UA_LIMIT);
+  const uaRows = shownUas
     .map(([ua, g]) => {
       const isNoUa = !ua || ua === "(no user-agent)";
       const fullSafe = escapeHtml(ua);
+      const jsPctRow = g.count > 0 ? Math.round((g.jsRan / g.count) * 100) : 0;
       const uaCell = isNoUa
         ? `<div class="ua-headline"><span class="muted">(no user-agent)</span></div>`
         : `<div class="ua-headline"><a href="/traces?ua=${encodeURIComponent(
@@ -778,21 +883,43 @@ ${REQ_TABLE_HEAD}
       return `<tr>
   <td class="ua-cell">${uaCell}</td>
   <td class="mono">${g.count}</td>
-  <td class="mono">${g.jsRan}</td>
+  <td class="js-bar-cell">
+    <div class="js-bar-wrap">
+      <div class="js-bar-track" aria-hidden="true"><div class="js-bar-fill" style="width:${jsPctRow}%"></div></div>
+      <span class="mono">${g.jsRan} (${jsPctRow}%)</span>
+    </div>
+  </td>
 </tr>`;
     })
     .join("\n");
 
   const uaSummary = uaGroups.size
     ? `<div class="scrollx"><table>
-<thead><tr><th scope="col">User Agent</th><th scope="col">Requests</th><th scope="col">JS ran</th></tr></thead>
+<thead><tr><th scope="col">User Agent</th><th scope="col">Requests</th><th scope="col">JS execution</th></tr></thead>
 <tbody>${uaRows}</tbody>
 </table></div>${
-        uaEntries.length > UA_PAGE_SIZE
-          ? `<p class="see-all"><a href="/traces">View all ${uaEntries.length} user agents (paged) →</a></p>`
+        uaEntries.length > shownUas.length
+          ? `<p class="see-all"><a href="/traces#by-user-agent">View all ${uaEntries.length} user agents →</a></p>`
           : ""
       }`
     : `<p class="empty">No user agents seen yet.</p>`;
+
+  let totalJsRan = 0;
+  for (const g of uaGroups.values()) totalJsRan += g.jsRan;
+  const jsPct = totalTraces > 0 ? Math.round((totalJsRan / totalTraces) * 100) : 0;
+  const recentVerified = traces.filter((t) => t.verified?.status === "verified").length;
+  const fourthKpi =
+    recentVerified > 0 || traces.length === 0
+      ? `<div class="kpi-card">
+    <span class="kpi-label">Verified bots (recent)</span>
+    <span class="kpi-val">${traces.length ? `${recentVerified} / ${traces.length}` : "0"}</span>
+    <span class="muted" style="font-size:0.8em"><a href="/traces?verified=verified">Verified traces →</a></span>
+  </div>`
+      : `<div class="kpi-card">
+    <span class="kpi-label">Tracked agent families</span>
+    <span class="kpi-val">${KNOWN_AGENT_FAMILIES.length}</span>
+    <span class="muted" style="font-size:0.8em"><a href="/compare">Compare agents →</a></span>
+  </div>`;
 
   const filterBar = `
 <form method="get" action="/traces" class="filter-bar">
@@ -803,37 +930,126 @@ ${REQ_TABLE_HEAD}
   ${uaFilter ? `<a href="/" class="clear-filter">clear</a>` : ""}
 </form>`;
 
+  const filterChips = `<nav class="quick-nav" aria-label="Quick filters" style="margin-bottom:1em"><div class="qn-pills">
+  <a class="qn-pill" href="/traces?ua=bot"><span>All bots</span></a>
+  <a class="qn-pill" href="/traces?ua=Googlebot"><span>Googlebot</span></a>
+  <a class="qn-pill" href="/traces?ua=GPTBot"><span>GPTBot</span></a>
+  <a class="qn-pill" href="/traces?ua=ClaudeBot"><span>ClaudeBot</span></a>
+  <a class="qn-pill" href="/traces?ua=OAI-SearchBot"><span>OAI-SearchBot</span></a>
+  <a class="qn-pill" href="/traces?js=1"><span>JS ran only</span></a>
+</div></nav>`;
+
+  const commitExploreLink =
+    build?.commitUrl && build?.shortCommit
+      ? `<a href="${escapeHtml(build.commitUrl)}">Commit <code>${escapeHtml(build.shortCommit)}</code></a>`
+      : "";
+
   const body = `
-<section class="explainer">
-<p>This page just minted a fresh trace id <code>${escapeHtml(id)}</code>. Every asset it references
-lives under <code>${escapeHtml(
-    base,
-  )}/…</code>, so each fetch is tied back to <em>this</em> request and
-your User-Agent. Layered probes inside the CSS, JS, WebAssembly, and Web Worker reveal whether your UA
-parses CSS, follows nested assets, and executes runtime code.</p>
-<p class="current-trace-link" style="text-align:left"><a href="/trace/${escapeHtml(
-    id,
-  )}" ping="${base}/ping">See what your user agent just did →</a></p>
-<p><strong>Try it:</strong> point a crawler at this URL, or run a fresh trace with curl —
-each load is its own trace:</p>
-<pre class="headers">curl -A "${escapeHtml(randomBotName())}" ${escapeHtml(origin)}/</pre>
-<p style="margin-bottom:0">…then open the matching row below. A plain <code>curl</code> only records the homepage
-hit (it parses no CSS and runs no JS) — that contrast is the whole point.</p>
+<section class="hero-grid" aria-label="Live trace and CLI test">
+  <div class="hero-card hero-primary">
+    <div>
+      <span class="hero-eyebrow">Live trace &middot; <code>${escapeHtml(id)}</code></span>
+      <h2>See what your user agent just did</h2>
+      <p>Every visit mints isolated probe URLs under <code>${escapeHtml(
+        base,
+      )}/…</code> so we can measure whether a visitor only reads HTML or parses CSS, follows nested assets, evaluates media queries, runs JS/Wasm/Workers, and actuates forms.</p>
+    </div>
+    <div class="hero-actions">
+      <a class="btn-primary" href="/trace/${escapeHtml(id)}" ping="${base}/ping">Inspect your trace →</a>
+      <a class="btn-ghost" href="/">New trace</a>
+      <a class="btn-ghost" href="/about">Why this exists</a>
+    </div>
+  </div>
+  <div class="hero-card">
+    <div>
+      <span class="hero-eyebrow">Try it with any client</span>
+      <h2>Test a crawler, AI agent, or curl</h2>
+      <pre class="headers" style="margin:0 0 0.7em">curl -A "${escapeHtml(randomBotName())}" ${escapeHtml(origin)}/</pre>
+    </div>
+    <p class="muted" style="margin:0;font-size:0.86em">Point an AI fetcher, search bot, or headless browser at this URL — every load mints its own trace so you can compare raw HTML fetches against full execution.</p>
+  </div>
 </section>
-${quickLinks({ currentId: id, origin })}
 
-<h2>By user agent</h2>
-<p>Running counts across all ${totalTraces} homepage requests, grouped by user agent.
-Click one to filter the list below.</p>
-${uaSummary}
+<section class="kpi-grid" aria-label="Corpus summary">
+  <div class="kpi-card">
+    <span class="kpi-label">Traces recorded</span>
+    <span class="kpi-val">${totalTraces.toLocaleString()}</span>
+    <span class="muted" style="font-size:0.8em"><a href="/traces">Browse all →</a></span>
+  </div>
+  <div class="kpi-card">
+    <span class="kpi-label">Distinct user agents</span>
+    <span class="kpi-val">${uaGroups.size.toLocaleString()}</span>
+    <span class="muted" style="font-size:0.8em"><a href="/traces#by-user-agent">Full directory →</a></span>
+  </div>
+  <div class="kpi-card">
+    <span class="kpi-label">Executed JavaScript</span>
+    <span class="kpi-val">${jsPct}%</span>
+    <span class="muted" style="font-size:0.8em">${totalJsRan.toLocaleString()} of ${totalTraces.toLocaleString()} &middot; <a href="/reports">Matrix →</a></span>
+  </div>
+  ${fourthKpi}
+</section>
 
-<h2>Recent homepage requests</h2>
-<p>Newest first. Each row is a single load of <code>/</code> by some user agent.${
+<section class="explore-grid" aria-label="Explore ua-tracer">
+  <div class="explore-card">
+    <h3><a href="/traces">Traces &amp; unsolicited files</a></h3>
+    <p>Filter loads by user agent, IP verification, ASN, or inspect unsolicited <code>robots.txt</code> and <code>llms.txt</code> fetches.</p>
+    <div class="explore-links">
+      <a href="/traces">All traces</a>
+      <a href="/traces?path=${encodeURIComponent("/robots.txt")}#unsolicited">robots.txt</a>
+      <a href="/traces?path=${encodeURIComponent("/llms.txt")}#unsolicited">llms.txt</a>
+      <a href="/traces?path=${encodeURIComponent("/.well-known/")}#unsolicited">.well-known/*</a>
+    </div>
+  </div>
+  <div class="explore-card">
+    <h3><a href="/reports">Crawler capability reports</a></h3>
+    <p>Heatmap of HTML, CSS, JS, Wasm, modern media queries, Client Hints, and bot spoofing trends.</p>
+    <div class="explore-links">
+      <a href="/reports">Heatmap</a>
+      <a href="/reports#media-env">Media queries</a>
+      <a href="/api/stats">API stats</a>
+    </div>
+  </div>
+  <div class="explore-card">
+    <h3><a href="/compare">Compare two agents</a></h3>
+    <p>Side-by-side capability breakdown between search indexers, training crawlers, and live AI fetchers.</p>
+    <div class="explore-links">
+      <a href="/compare?a=googlebot&amp;b=claudebot">Googlebot vs ClaudeBot</a>
+      <a href="/compare?a=gptbot&amp;b=oai-searchbot">GPTBot vs OAI-SearchBot</a>
+    </div>
+  </div>
+  <div class="explore-card">
+    <h3><a href="/security">Security recon sensor</a></h3>
+    <p>Live 404 reconnaissance spikes and automated scanner campaigns (<code>.env</code>, CMS, metadata).</p>
+    <div class="explore-links">
+      <a href="/security">Recon dashboard</a>
+      <a href="/api/health">Health</a>
+      ${commitExploreLink}
+    </div>
+  </div>
+</section>
+
+<div class="section-head">
+  <h2>Recent homepage requests</h2>
+  <a class="see-all" href="${tracesHref}">Browse all ${totalTraces.toLocaleString()} traces →</a>
+</div>
+<p>Newest first. Showing up to ${recentLimit} recent loads of <code>/</code>.${
     uaFilter ? ` Filtered to user agents containing <code>${escapeHtml(uaFilter)}</code>.` : ""
   }</p>
 ${filterBar}
+${filterChips}
 ${table}
 
+<div class="section-head">
+  <h2>Top user agents</h2>
+  <a class="see-all" href="/traces#by-user-agent">View all ${uaEntries.length.toLocaleString()} user agents →</a>
+</div>
+<p>Highest-volume user agents across all ${totalTraces.toLocaleString()} homepage requests. Click any agent to filter its traces.</p>
+${uaSummary}
+
+<div class="section-head">
+  <h2>Active probe instrumentation</h2>
+  <span class="muted" style="font-size:0.86em">Live DOM, media query, asset, script, and WebMCP probes embedded for the current visit (<code>${escapeHtml(id)}</code>)</span>
+</div>
 <!-- ua-tracer probe assets below: real CSS, JS, image, font, all carrying the trace id -->
 <section class="probe-panel" aria-hidden="true">
   <h3>Live probe assets</h3>
@@ -915,7 +1131,7 @@ ${table}
 <script type="module" src="${base}/module.js"></script>
 `;
 
-  return pageShell("ua-tracer", body, "/", probeHead);
+  return pageShell("ua-tracer", body, "/", probeHead, build);
 }
 
 export interface TracesFilterState {
@@ -992,6 +1208,7 @@ interface TracesOpts {
   filters?: TracesFilterState;
   securityProbes?: SecurityProbeRecord[];
   securitySummary?: SecurityProbeSummary;
+  build?: BuildInfo;
 }
 
 export function tracesPageHtml(opts: TracesOpts): string {
@@ -1011,6 +1228,7 @@ export function tracesPageHtml(opts: TracesOpts): string {
     filters = {},
     securityProbes = [],
     securitySummary,
+    build,
   } = opts;
 
   const probeFilterUrl = (ua: string, path: string) => {
@@ -1252,7 +1470,7 @@ ${
 }`;
 
   const body = `
-${quickLinks({})}
+${quickLinks({ build })}
 <section class="explainer">
 <p>All recent homepage requests, newest first. This page does <strong>not</strong> mint a new
 trace (unlike <a href="/">/</a>), so you can browse the log without adding noise.</p>
@@ -1297,7 +1515,7 @@ user agent and IP within 30 minutes.</p>
 ${probesSection}
 ${securitySection}
 <p style="margin-top:1.5em"><a href="/">← back to the live tracer (mints a new trace)</a></p>`;
-  return pageShell("recent traces · ua-tracer", body, "/traces");
+  return pageShell("recent traces · ua-tracer", body, "/traces", "", build);
 }
 
 const KIND_LABEL: Record<AssetKind, string> = {
@@ -1649,7 +1867,7 @@ function parseJsonEvidence(raw: string | undefined): Record<string, unknown> | n
 export function traceDetailHtml(
   trace: TraceRecord,
   hits: HitRecord[],
-  opts?: { baseline?: TraceBaselineComparison | null },
+  opts?: { baseline?: TraceBaselineComparison | null; build?: BuildInfo },
 ): string {
   const id = trace.id;
   const t0 = trace.ts;
@@ -2088,7 +2306,7 @@ ${serverWaterfallSvg(hits, t0)}
 ${waterfall}
 <script src="/static/trace-live.js" defer></script>
 `;
-  return pageShell(`trace ${id}`, body, `/trace/${encodedId}`, extraHead);
+  return pageShell(`trace ${id}`, body, `/trace/${encodedId}`, extraHead, opts?.build);
 }
 
 function heatClass(pct: number): string {
@@ -2217,6 +2435,7 @@ export interface ReportsPageOpts {
   groupBy?: "family" | "raw";
   filter?: string;
   hideEmpty?: boolean;
+  build?: BuildInfo;
 }
 
 function pctCountStr(count: number, total: number): string {
@@ -2363,6 +2582,7 @@ export function reportsPageHtml(opts: ReportsPageOpts): string {
     groupBy = "family",
     filter = "all",
     hideEmpty = false,
+    build,
   } = opts;
 
   const activeFilter = (filter || "all").toLowerCase();
@@ -2526,7 +2746,7 @@ ${cohortDailyStackedSvg(cohorts)}`
     : "";
 
   const body = `
-${quickLinks({})}
+${quickLinks({ build })}
 <section class="explainer">
 <p>Analytics across <strong>${totalTraces}</strong> recorded trace(s) and <strong>${securitySummary.totalHits}</strong> security recon hit(s).
 JSON API: <a href="/api/stats?window=${win}">/api/stats?window=${win}</a></p>
@@ -2616,7 +2836,7 @@ ${
     : ""
 }
 `;
-  return pageShell("reports · ua-tracer", body, "/reports");
+  return pageShell("reports · ua-tracer", body, "/reports", "", build);
 }
 
 const SEC_CATEGORY_COLORS: Record<string, string> = {
@@ -2699,8 +2919,9 @@ export function securityPageHtml(opts: {
   hourly: SecurityProbeHourlyPoint[];
   campaigns: SecurityProbeCampaign[];
   activeCategory?: string;
+  build?: BuildInfo;
 }): string {
-  const { window: win, summary, probes, hourly, campaigns, activeCategory } = opts;
+  const { window: win, summary, probes, hourly, campaigns, activeCategory, build } = opts;
 
   const secHref = (w: TimeWindow, cat?: string) => {
     const params = new URLSearchParams();
@@ -2830,7 +3051,7 @@ export function securityPageHtml(opts: {
     .join("\n");
 
   const body = `
-${quickLinks({})}
+${quickLinks({ build })}
 <section class="explainer">
 <p>404 vulnerability-scanner &amp; recon sensor across <strong>${summary.totalHits}</strong> hit(s).
 Export: <a href="${escapeHtml(csvHref)}">CSV</a> &middot; <a href="${escapeHtml(jsonHref)}">JSON</a></p>
@@ -2896,7 +3117,7 @@ ${
 }
 </section>
 `;
-  return pageShell("security · ua-tracer", body, "/security");
+  return pageShell("security · ua-tracer", body, "/security", "", build);
 }
 
 const EXTRA_CAPABILITY_STAGES: readonly { kind: AssetKind; label: string }[] = [
@@ -2917,8 +3138,9 @@ export function agentPageHtml(opts: {
   profile: AgentProfileReport;
   window: TimeWindow;
   otherFamilies: AgentFamilyInfo[];
+  build?: BuildInfo;
 }): string {
-  const { profile, window: win, otherFamilies } = opts;
+  const { profile, window: win, otherFamilies, build } = opts;
   const slug = profile.family.slug;
   const encodedSlug = encodeURIComponent(slug);
   const jsPct = profile.total > 0 ? Math.round((profile.jsRan / profile.total) * 100) : 0;
@@ -3084,6 +3306,7 @@ ${REQ_TABLE_HEAD}
     body,
     `/agent/${encodedSlug}`,
     extraHead,
+    build,
   );
 }
 
@@ -3111,8 +3334,9 @@ export function comparePageHtml(opts: {
   slugB: string;
   window: TimeWindow;
   availableFamilies: AgentFamilyInfo[];
+  build?: BuildInfo;
 }): string {
-  const { comparison, slugA, slugB, window: win, availableFamilies } = opts;
+  const { comparison, slugA, slugB, window: win, availableFamilies, build } = opts;
 
   const optionsFor = (selected: string) =>
     availableFamilies
@@ -3220,12 +3444,12 @@ export function comparePageHtml(opts: {
   }
 
   const body = `
-${quickLinks({})}
+${quickLinks({ build })}
 <h2>Compare agent families</h2>
 ${selectorForm}
 ${content}
 `;
-  return pageShell("compare agents · ua-tracer", body, "/compare");
+  return pageShell("compare agents · ua-tracer", body, "/compare", "", build);
 }
 
 function svgText(raw: string, maxLen: number): string {
@@ -3395,7 +3619,7 @@ export function agentOgSvg(profile: AgentProfileReport): string {
 </svg>`;
 }
 
-export function aboutPageHtml(): string {
+export function aboutPageHtml(build?: BuildInfo): string {
   const body = `
 <section class="explainer">
   <h2 style="margin-top:0">About ua-tracer</h2>
@@ -3404,8 +3628,9 @@ export function aboutPageHtml(): string {
 </section>
 
 <h2>Why this was created</h2>
-<p>HTTP <code>User-Agent</code> strings are trivially self-reported and say almost nothing about what a client can actually do. Today the web is visited simultaneously by classic search indexers, LLM training crawlers, live AI retrieval agents, social preview unfurlers, headless browser harnesses, security scanners, and real human browsers.</p>
-<p><strong>ua-tracer</strong> measures capabilities directly rather than trusting labels: whether a visitor parses HTML only, follows nested CSS and <code>&lt;iframe&gt;</code> links, respects <code>robots.txt</code>, evaluates modern CSS media queries, negotiates Client Hints and media codecs, executes JavaScript / ES modules / WebAssembly / Web Workers, maintains realtime WebSockets or <code>fetchLater()</code> beacons, or actuates forms and WebMCP tools.</p>
+<p>I created this site because almost no one is talking about &mdash; or measuring &mdash; what AI agents actually do when they visit a page.</p>
+<p>In practice, I noticed that the background crawlers behind many AI agents wouldn&apos;t execute JavaScript, which made it impossible for client-rendered sites like <a href="https://chromestatus.com">chromestatus.com</a> to be indexed properly inside an LLM &mdash; even though a live ping / fetch to the exact same site worked fine.</p>
+<p>That contrast made me question what we actually know about how crawlers, live fetchers, and AI agents behave on the web. Because there didn&apos;t seem to be a public tool built to answer this, I built <strong>ua-tracer</strong> to turn every page load into an observable trace and open up real data: whether an agent only reads raw HTML, follows nested CSS and <code>&lt;iframe&gt;</code> links, respects <code>robots.txt</code>, evaluates modern media queries, executes JavaScript / WebAssembly / Web Workers, or actuates forms and WebMCP tools.</p>
 
 <h2>How it works</h2>
 <div class="grid-2">
@@ -3437,5 +3662,5 @@ export function aboutPageHtml(): string {
 
 <p style="margin-top:1.5em">Explore the live corpus: <a href="/">Mint a trace</a> &middot; <a href="/traces">Browse traces</a> &middot; <a href="/reports">Reports &amp; Media Queries</a> &middot; <a href="/compare">Compare agents</a> &middot; <a href="/security">Security recon</a></p>
 `;
-  return pageShell("about · ua-tracer", body, "/about");
+  return pageShell("about · ua-tracer", body, "/about", "", build);
 }

@@ -381,6 +381,8 @@ describe("http", () => {
       [`/r/${id}/${secret}/not-an-asset`, 404, "text/plain;charset=UTF-8"],
       ["/missing-security-test", 404, "text/plain;charset=UTF-8"],
       ["/api/health", 200, "application/json"],
+      ["/health", 200, "application/json"],
+      ["/healthz", 200, "application/json"],
       ["/favicon.ico", 200, "image/x-icon"],
       ["/static/trace-live.js", 200, "text/javascript; charset=utf-8"],
     ] as const;
@@ -424,10 +426,12 @@ describe("http", () => {
       expect(res.headers.get("location")).toBe("https://uatracer.com/traces?ua=x");
       await res.text();
 
-      const health = await handler(req("/api/health", { host: deployHost }), testEnv());
-      expect(health.status).toBe(200);
-      const body = (await health.json()) as { ok: boolean; ts: number };
-      expect(body.ok).toBe(true);
+      for (const healthPath of ["/api/health", "/health", "/healthz"]) {
+        const health = await handler(req(healthPath, { host: deployHost }), testEnv());
+        expect(health.status, healthPath).toBe(200);
+        const body = (await health.json()) as { ok: boolean; ts: number };
+        expect(body.ok).toBe(true);
+      }
     }
   });
 
@@ -1300,6 +1304,26 @@ describe("http", () => {
       expect(await reportsHit.text()).toContain("Crawler capability matrix");
 
       expect(cacheHits).toBe(2);
+
+      // Deploying a new GIT_COMMIT busts edgeCached HTML keys so UI pages reflect the new commit immediately.
+      const commitA = "1111111111111111111111111111111111111111";
+      const commitB = "2222222222222222222222222222222222222222";
+      const aboutA = await handler(req("/about"), testEnv({ GIT_COMMIT: commitA }));
+      expect(await aboutA.text()).toContain(
+        `https://github.com/PaulKinlan/ua-tracer/commit/${commitA}`,
+      );
+      const aboutB = await handler(req("/about"), testEnv({ GIT_COMMIT: commitB }));
+      const aboutBText = await aboutB.text();
+      expect(aboutBText).toContain(`https://github.com/PaulKinlan/ua-tracer/commit/${commitB}`);
+      expect(aboutBText).not.toContain(commitA);
+
+      const homeRes = await handler(req("/"), testEnv({ GIT_COMMIT: commitB }));
+      const homeText = await homeRes.text();
+      expect(homeText).toContain(`https://github.com/PaulKinlan/ua-tracer/commit/${commitB}`);
+      const reportsRes = await handler(req("/reports"), testEnv({ GIT_COMMIT: commitB }));
+      expect(await reportsRes.text()).toContain(
+        `https://github.com/PaulKinlan/ua-tracer/commit/${commitB}`,
+      );
     } finally {
       if (origCaches === undefined) {
         delete (globalThis as Record<string, unknown>).caches;

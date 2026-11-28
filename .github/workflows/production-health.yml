@@ -40,12 +40,24 @@ jobs:
           set -eu
           body=$(curl -fsS https://uatracer.com/api/health)
           printf '%s\n' "$body" | jq -e . >/dev/null
-          printf 'build: %s\nrepair: %s\n' "$(printf '%s' "$body" | jq -r '.build // "null"')" "$(printf '%s' "$body" | jq -c '.repair')"
+          printf 'build: %s\ncommit: %s\ncommitUrl: %s\nrepair: %s\n' \
+            "$(printf '%s' "$body" | jq -r '.build // "null"')" \
+            "$(printf '%s' "$body" | jq -r '.commit // "null"')" \
+            "$(printf '%s' "$body" | jq -r '.commitUrl // "null"')" \
+            "$(printf '%s' "$body" | jq -c '.repair')"
           expected=$(printf '%s' "$body" | jq -r '.repair.expected')
+          commit=$(printf '%s' "$body" | jq -r '.commit // empty')
+          short_commit=$(printf '%s' "$body" | jq -r '.shortCommit // empty')
+          commit_url=$(printf '%s' "$body" | jq -r '.commitUrl // empty')
           {
             echo "### Production health"
             echo ""
             echo "- build: \`$(printf '%s' "$body" | jq -r '.build // "null"')\`"
+            if [ -n "$commit" ] && [ -n "$commit_url" ]; then
+              echo "- commit: [\`${short_commit:-$commit}\`](${commit_url}) (\`${commit}\`)"
+            else
+              echo "- commit: \`null\`"
+            fi
             echo "- repair: \`$(printf '%s' "$body" | jq -c '.repair')\`"
           } >> "$GITHUB_STEP_SUMMARY"
           if [ "$expected" != "true" ]; then

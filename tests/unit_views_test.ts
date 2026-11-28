@@ -20,10 +20,12 @@ import {
   agentOgSvg,
   agentPageHtml,
   comparePageHtml,
+  createBuildInfo,
   homepageHtml,
   KIND_ORDER,
   NON_BADGE_KINDS,
   pageShell,
+  parseGitCommit,
   reportsPageHtml,
   securityPageHtml,
   traceDetailHtml,
@@ -976,6 +978,8 @@ describe("unit_views", () => {
 
     const about = aboutPageHtml();
     expect(about).toContain("Paul Kinlan");
+    expect(about).toContain("chromestatus.com");
+    expect(about).toContain("AI agents actually do");
     expect(about).toContain("How it works");
     expect(about).toContain('href="https://paul.kinlan.me"');
     expect(about).toContain('href="https://aifoc.us"');
@@ -1386,5 +1390,80 @@ describe("unit_views", () => {
     // Orphan child renders safely without a parent link
     expect(html).not.toContain("← worker");
     expect(html).not.toContain("NaN");
+  });
+
+  test("parseGitCommit, createBuildInfo, pageShell, and homepageHtml render GitHub commit metadata and IA", () => {
+    const sha = "A1B2C3D4e5f60718293a4b5c6d7e8f9012345678";
+    expect(parseGitCommit(`  ${sha}  `)).toBe(sha.toLowerCase());
+    expect(parseGitCommit("abc1234")).toBe("abc1234");
+    expect(parseGitCommit("")).toBeNull();
+    expect(parseGitCommit("short")).toBeNull();
+    expect(parseGitCommit("xyz1234")).toBeNull();
+    expect(parseGitCommit("https://evil.example/commit/abc1234")).toBeNull();
+    expect(parseGitCommit("<script>")).toBeNull();
+
+    const build = createBuildInfo({
+      commit: sha,
+      versionId: "11b0f7c3-8794-42ec-afbb-8aa908a7764e",
+      timestamp: "2026-11-28T22:40:12.000Z",
+    });
+    expect(build.commit).toBe(sha.toLowerCase());
+    expect(build.shortCommit).toBe("a1b2c3d");
+    expect(build.commitUrl).toBe(
+      `https://github.com/PaulKinlan/ua-tracer/commit/${sha.toLowerCase()}`,
+    );
+
+    const withBuild = pageShell("t", "<p>x</p>", "/", "", build);
+    expect(withBuild).toContain('<a href="/api/health">health</a>');
+    expect(withBuild).toContain('<p class="build-meta">');
+    expect(withBuild).toContain(
+      `<a href="https://github.com/PaulKinlan/ua-tracer/commit/${sha.toLowerCase()}" title="Git commit ${sha.toLowerCase()}"><code>a1b2c3d</code></a>`,
+    );
+    expect(withBuild).toContain("cf 11b0f7c3");
+    expect(withBuild).toContain("2026-11-28 22:40 UTC");
+
+    const noCommitBuild = createBuildInfo({ commit: "bad!<script>", versionId: "cf-12345678" });
+    const withoutCommit = pageShell("t", "<p>x</p>", "/", "", noCommitBuild);
+    expect(withoutCommit).not.toContain("/commit/");
+    expect(withoutCommit).toContain("cf cf-12345");
+
+    const bare = pageShell("t", "<p>x</p>", "/");
+    expect(bare).toContain('<a href="/api/health">health</a>');
+    expect(bare).not.toContain('<p class="build-meta">');
+
+    const uaGroups = new Map<string, { count: number; jsRan: number }>([
+      ["Mozilla/5.0 Chrome/135.0.0.0", { count: 10, jsRan: 8 }],
+      ["GPTBot/1.0", { count: 4, jsRan: 0 }],
+    ]);
+    const home = homepageHtml({
+      id: "home-ia-1",
+      secret: "sec-1",
+      origin: "https://uatracer.com",
+      traces: [
+        {
+          id: "home-ia-1",
+          ts: 1_700_000_000_000,
+          ua: "GPTBot/1.0",
+          ip: "20.15.133.1",
+          assetCount: 1,
+          jsRan: false,
+          kinds: ["homepage"],
+          verified: { bot: "GPTBot", status: "verified", note: "OpenAI CIDR" },
+        },
+      ],
+      uaGroups,
+      uaFilter: "",
+      totalTraces: 14,
+      build,
+    });
+    expect(home).toContain('class="hero-grid"');
+    expect(home).toContain('class="kpi-grid"');
+    expect(home).toContain('class="explore-grid"');
+    expect(home).toContain("Recent homepage requests");
+    expect(home).toContain("Top user agents");
+    expect(home).toContain("Active probe instrumentation");
+    expect(home).toContain(`https://github.com/PaulKinlan/ua-tracer/commit/${sha.toLowerCase()}`);
+    expect(home).toContain("57%");
+    expect(home).toContain("8 (80%)");
   });
 });

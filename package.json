@@ -4,8 +4,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
+    "dev": "node tools/deploy.mjs dev",
+    "deploy": "node tools/deploy.mjs deploy",
     "db:migrate:local": "wrangler d1 migrations apply ua-tracer-db --local",
     "db:migrate:remote": "wrangler d1 migrations apply ua-tracer-db --remote",
     "backfill": "node tools/run-backfill.ts",

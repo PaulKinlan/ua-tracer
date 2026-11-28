@@ -78,11 +78,14 @@ import {
   aboutPageHtml,
   agentOgSvg,
   agentPageHtml,
+  type BuildInfo,
   CANONICAL_ORIGIN,
   comparePageHtml,
+  createBuildInfo,
   escapeHtml,
   homepageHtml,
   pageShell,
+  parseGitCommit,
   reportsPageHtml,
   securityPageHtml,
   traceDetailHtml,
@@ -117,6 +120,8 @@ export interface Env {
     timestamp?: string;
   };
   UA_TRACER_CRON?: string;
+  GIT_COMMIT?: string;
+  WORKERS_CI_COMMIT_SHA?: string;
 }
 
 export interface HandlerContext {
@@ -258,6 +263,7 @@ async function edgeCached(
   req: Request,
   ttlSeconds: number,
   build: () => Promise<Response>,
+  versionTag?: string,
 ): Promise<Response> {
   if (req.method !== "GET" || typeof caches === "undefined") {
     return await build();
@@ -268,7 +274,13 @@ async function edgeCached(
   } catch {
     cache = undefined;
   }
-  const cacheKey = new Request(req.url, { method: "GET" });
+  let cacheKeyUrl = req.url;
+  if (versionTag) {
+    const tagged = new URL(req.url);
+    tagged.searchParams.set("__v", versionTag);
+    cacheKeyUrl = tagged.toString();
+  }
+  const cacheKey = new Request(cacheKeyUrl, { method: "GET" });
   if (cache) {
     try {
       const hit = await cache.match(cacheKey);
@@ -890,6 +902,7 @@ async function handleHomepage(
   ip: string,
   trustedIp: string | null,
   cf?: CfEdgeMeta,
+  build?: BuildInfo,
 ): Promise<Response> {
   const ua = req.headers.get("user-agent") ?? "";
   const headers = clientHeaders(req.headers);
@@ -1007,12 +1020,13 @@ async function handleHomepage(
       uaGroups,
       uaFilter,
       totalTraces: totalTracesAll,
+      build,
     }),
     { headers: noStore(reportHeaders) },
   );
 }
 
-async function handleTraces(req: Request, db: D1Database): Promise<Response> {
+async function handleTraces(req: Request, db: D1Database, build?: BuildInfo): Promise<Response> {
   const url = new URL(req.url);
   const uaFilter = url.searchParams.get("ua")?.trim() ?? "";
   const pathFilter = url.searchParams.get("path")?.trim() ?? "";
@@ -1104,12 +1118,13 @@ async function handleTraces(req: Request, db: D1Database): Promise<Response> {
       },
       securityProbes: secProbes,
       securitySummary: secSummary,
+      build,
     }),
     { headers: noStore({ "content-type": "text/html; charset=utf-8" }) },
   );
 }
 
-function traceNotFoundHtml(id: string): Response {
+function traceNotFoundHtml(id: string, build?: BuildInfo): Response {
   return new Response(
     pageShell(
       "trace not found",
@@ -1117,15 +1132,17 @@ function traceNotFoundHtml(id: string): Response {
         id,
       )}</code>.</p><p><a href="/">← back</a></p>`,
       "/traces",
+      "",
+      build,
     ),
     { status: 404, headers: { "content-type": "text/html; charset=utf-8" } },
   );
 }
 
-async function handleTrace(db: D1Database, id: string): Promise<Response> {
-  if (!PROBE_SEGMENT.test(id)) return traceNotFoundHtml(id);
+async function handleTrace(db: D1Database, id: string, build?: BuildInfo): Promise<Response> {
+  if (!PROBE_SEGMENT.test(id)) return traceNotFoundHtml(id, build);
   const trace = await getTrace(db, id);
-  if (!trace) return traceNotFoundHtml(id);
+  if (!trace) return traceNotFoundHtml(id, build);
   const hits = await listHits(db, id);
   const baseline = await traceBaselineComparison(db, {
     ua: trace.ua,
@@ -1133,7 +1150,7 @@ async function handleTrace(db: D1Database, id: string): Promise<Response> {
     assetCount: hits.filter((h) => h.kind !== "homepage").length,
     jsRan: hits.some((h) => h.kind === "js-ran"),
   });
-  return new Response(traceDetailHtml(trace, hits, { baseline }), {
+  return new Response(traceDetailHtml(trace, hits, { baseline, build }), {
     headers: noStore({ "content-type": "text/html; charset=utf-8" }),
   });
 }
@@ -1273,28 +1290,39 @@ async function fetchStatsSnapshot(db: D1Database, url: URL) {
   };
 }
 
-async function handleReports(req: Request, db: D1Database): Promise<Response> {
-  return edgeCached(req, 60, async () => {
-    const s = await fetchStatsSnapshot(db, new URL(req.url));
-    return new Response(
-      reportsPageHtml({
-        window: s.win,
-        totalTraces: s.agg.total,
-        matrix: s.matrix,
-        spoofing: s.spoofing,
-        series: s.series,
-        network: s.network,
-        securitySummary: s.secSummary,
-        cohorts: s.cohorts,
-        asnBreakdown: s.asnBreakdown,
-        mediaEnv: s.mediaEnv,
-        groupBy: s.groupBy,
-        filter: s.filter,
-        hideEmpty: s.hideEmpty,
-      }),
-      { headers: { "content-type": "text/html; charset=utf-8" } },
-    );
-  });
+async function handleReports(
+  req: Request,
+  db: D1Database,
+  build?: BuildInfo,
+  cacheVersion?: string,
+): Promise<Response> {
+  return edgeCached(
+    req,
+    60,
+    async () => {
+      const s = await fetchStatsSnapshot(db, new URL(req.url));
+      return new Response(
+        reportsPageHtml({
+          window: s.win,
+          totalTraces: s.agg.total,
+          matrix: s.matrix,
+          spoofing: s.spoofing,
+          series: s.series,
+          network: s.network,
+          securitySummary: s.secSummary,
+          cohorts: s.cohorts,
+          asnBreakdown: s.asnBreakdown,
+          mediaEnv: s.mediaEnv,
+          groupBy: s.groupBy,
+          filter: s.filter,
+          hideEmpty: s.hideEmpty,
+          build,
+        }),
+        { headers: { "content-type": "text/html; charset=utf-8" } },
+      );
+    },
+    cacheVersion,
+  );
 }
 
 async function handleApiStats(req: Request, db: D1Database): Promise<Response> {
@@ -1358,57 +1386,80 @@ async function handleApiSecurityProbes(req: Request, db: D1Database): Promise<Re
   });
 }
 
-async function handleSecurity(req: Request, db: D1Database): Promise<Response> {
-  return edgeCached(req, 60, async () => {
-    const url = new URL(req.url);
-    const win = parseTimeWindow(url.searchParams.get("window"));
-    const sinceMs = windowToSinceMs(win);
-    const hours = win === "24h" ? 24 : win === "7d" ? 72 : 168;
-    const category = parseSecurityCategoryParam(url.searchParams.get("category")?.trim() ?? null);
+async function handleSecurity(
+  req: Request,
+  db: D1Database,
+  build?: BuildInfo,
+  cacheVersion?: string,
+): Promise<Response> {
+  return edgeCached(
+    req,
+    60,
+    async () => {
+      const url = new URL(req.url);
+      const win = parseTimeWindow(url.searchParams.get("window"));
+      const sinceMs = windowToSinceMs(win);
+      const hours = win === "24h" ? 24 : win === "7d" ? 72 : 168;
+      const category = parseSecurityCategoryParam(url.searchParams.get("category")?.trim() ?? null);
 
-    const [summary, probes, hourly, campaigns] = await Promise.all([
-      securityProbeSummary(db, { sinceMs }),
-      recentSecurityProbes(db, { category, sinceMs, limit: 100 }),
-      securityProbeHourlySeries(db, { sinceMs, hours }),
-      securityProbeCampaigns(db, { sinceMs, limit: 30 }),
-    ]);
+      const [summary, probes, hourly, campaigns] = await Promise.all([
+        securityProbeSummary(db, { sinceMs }),
+        recentSecurityProbes(db, { category, sinceMs, limit: 100 }),
+        securityProbeHourlySeries(db, { sinceMs, hours }),
+        securityProbeCampaigns(db, { sinceMs, limit: 30 }),
+      ]);
 
-    return new Response(
-      securityPageHtml({
-        window: win,
-        summary,
-        probes,
-        hourly,
-        campaigns,
-        activeCategory: category,
-      }),
-      { headers: { "content-type": "text/html; charset=utf-8" } },
-    );
-  });
+      return new Response(
+        securityPageHtml({
+          window: win,
+          summary,
+          probes,
+          hourly,
+          campaigns,
+          activeCategory: category,
+          build,
+        }),
+        { headers: { "content-type": "text/html; charset=utf-8" } },
+      );
+    },
+    cacheVersion,
+  );
 }
 
-async function handleAgent(req: Request, db: D1Database, rawSlug: string): Promise<Response> {
+async function handleAgent(
+  req: Request,
+  db: D1Database,
+  rawSlug: string,
+  build?: BuildInfo,
+  cacheVersion?: string,
+): Promise<Response> {
   const slug = rawSlug.trim().toLowerCase();
   if (!resolveAgentFamilyBySlug(slug)) {
     return new Response("Not found", { status: 404 });
   }
-  return edgeCached(req, 120, async () => {
-    const url = new URL(req.url);
-    const win = parseTimeWindow(url.searchParams.get("window") ?? "30d");
-    const sinceMs = windowToSinceMs(win);
-    const profile = await agentProfileReport(db, slug, { sinceMs });
-    if (!profile) {
-      return new Response("Not found", { status: 404 });
-    }
-    return new Response(
-      agentPageHtml({
-        profile,
-        window: win,
-        otherFamilies: [...KNOWN_AGENT_FAMILIES],
-      }),
-      { headers: { "content-type": "text/html; charset=utf-8" } },
-    );
-  });
+  return edgeCached(
+    req,
+    120,
+    async () => {
+      const url = new URL(req.url);
+      const win = parseTimeWindow(url.searchParams.get("window") ?? "30d");
+      const sinceMs = windowToSinceMs(win);
+      const profile = await agentProfileReport(db, slug, { sinceMs });
+      if (!profile) {
+        return new Response("Not found", { status: 404 });
+      }
+      return new Response(
+        agentPageHtml({
+          profile,
+          window: win,
+          otherFamilies: [...KNOWN_AGENT_FAMILIES],
+          build,
+        }),
+        { headers: { "content-type": "text/html; charset=utf-8" } },
+      );
+    },
+    cacheVersion,
+  );
 }
 
 async function handleApiAgent(req: Request, db: D1Database, rawSlug: string): Promise<Response> {
@@ -1436,25 +1487,36 @@ async function handleApiAgent(req: Request, db: D1Database, rawSlug: string): Pr
   });
 }
 
-async function handleCompare(req: Request, db: D1Database): Promise<Response> {
-  return edgeCached(req, 120, async () => {
-    const url = new URL(req.url);
-    const slugA = (url.searchParams.get("a")?.trim() || "googlebot").toLowerCase();
-    const slugB = (url.searchParams.get("b")?.trim() || "claudebot").toLowerCase();
-    const win = parseTimeWindow(url.searchParams.get("window") ?? "30d");
-    const sinceMs = windowToSinceMs(win);
-    const comparison = await compareAgentsReport(db, slugA, slugB, { sinceMs });
-    return new Response(
-      comparePageHtml({
-        comparison,
-        slugA,
-        slugB,
-        window: win,
-        availableFamilies: [...KNOWN_AGENT_FAMILIES],
-      }),
-      { headers: { "content-type": "text/html; charset=utf-8" } },
-    );
-  });
+async function handleCompare(
+  req: Request,
+  db: D1Database,
+  build?: BuildInfo,
+  cacheVersion?: string,
+): Promise<Response> {
+  return edgeCached(
+    req,
+    120,
+    async () => {
+      const url = new URL(req.url);
+      const slugA = (url.searchParams.get("a")?.trim() || "googlebot").toLowerCase();
+      const slugB = (url.searchParams.get("b")?.trim() || "claudebot").toLowerCase();
+      const win = parseTimeWindow(url.searchParams.get("window") ?? "30d");
+      const sinceMs = windowToSinceMs(win);
+      const comparison = await compareAgentsReport(db, slugA, slugB, { sinceMs });
+      return new Response(
+        comparePageHtml({
+          comparison,
+          slugA,
+          slugB,
+          window: win,
+          availableFamilies: [...KNOWN_AGENT_FAMILIES],
+          build,
+        }),
+        { headers: { "content-type": "text/html; charset=utf-8" } },
+      );
+    },
+    cacheVersion,
+  );
 }
 
 async function handleOgTrace(req: Request, db: D1Database, id: string): Promise<Response> {
@@ -1485,14 +1547,19 @@ async function handleOgAgent(req: Request, db: D1Database, rawSlug: string): Pro
   });
 }
 
-async function handleAbout(req: Request): Promise<Response> {
+async function handleAbout(
+  req: Request,
+  build?: BuildInfo,
+  cacheVersion?: string,
+): Promise<Response> {
   return edgeCached(
     req,
     3600,
     async () =>
-      new Response(aboutPageHtml(), {
+      new Response(aboutPageHtml(build), {
         headers: { "content-type": "text/html; charset=utf-8" },
       }),
+    cacheVersion,
   );
 }
 
@@ -1640,10 +1707,28 @@ ${body}
 `;
 }
 
+function buildInfoFromEnv(env: Env): BuildInfo {
+  const commit =
+    parseGitCommit(env.GIT_COMMIT) ??
+    parseGitCommit(env.WORKERS_CI_COMMIT_SHA) ??
+    parseGitCommit(env.CF_VERSION_METADATA?.tag);
+  return createBuildInfo({
+    commit,
+    versionId: env.CF_VERSION_METADATA?.id ?? null,
+    timestamp: env.CF_VERSION_METADATA?.timestamp ?? null,
+  });
+}
+
+function cacheVersionFor(build: BuildInfo): string | undefined {
+  return build.commit ?? build.versionId ?? undefined;
+}
+
 async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promise<Response> {
   const url = new URL(req.url);
   const path = url.pathname;
   const ip = clientIp(req, ctx);
+  const build = buildInfoFromEnv(env);
+  const cacheVersion = cacheVersionFor(build);
   console.log(
     `[req] ${req.method} ${path} ip=${ip.slice(0, 80)} ua="${(
       req.headers.get("user-agent") ?? ""
@@ -1651,16 +1736,20 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
   );
 
   // Health check. Exempt from canonical redirect and method gate.
-  if (path === "/api/health") {
+  if (path === "/api/health" || path === "/health" || path === "/healthz") {
     const repair = await repairHealth(env.DB, { env });
     return new Response(
       JSON.stringify({
         ok: !repair.stale,
         ts: Date.now(),
-        build: env.CF_VERSION_METADATA?.id ?? null,
+        build: build.versionId,
+        commit: build.commit,
+        shortCommit: build.shortCommit,
+        commitUrl: build.commitUrl,
+        buildTimestamp: build.timestamp,
         repair,
       }),
-      { headers: { "content-type": "application/json" } },
+      { headers: noStore({ "content-type": "application/json" }) },
     );
   }
 
@@ -1727,7 +1816,7 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
   // Trace detail, agent profile, comparison, OG cards, & JSON endpoints.
   const traceMatch = path.match(/^\/trace\/([^/]+)$/);
   if (traceMatch) {
-    return await handleTrace(env.DB, traceMatch[1]);
+    return await handleTrace(env.DB, traceMatch[1], build);
   }
   const apiTraceMatch = path.match(/^\/api\/trace\/([^/]+)$/);
   if (apiTraceMatch) {
@@ -1735,7 +1824,7 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
   }
   const agentMatch = path.match(/^\/agent\/([^/]+)$/);
   if (agentMatch) {
-    return await handleAgent(req, env.DB, agentMatch[1]);
+    return await handleAgent(req, env.DB, agentMatch[1], build, cacheVersion);
   }
   const apiAgentMatch = path.match(/^\/api\/agent\/([^/]+)$/);
   if (apiAgentMatch) {
@@ -1751,19 +1840,19 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
   }
 
   if (path === "/traces" || path === "/traces/") {
-    return await handleTraces(req, env.DB);
+    return await handleTraces(req, env.DB, build);
   }
   if (path === "/reports") {
-    return await handleReports(req, env.DB);
+    return await handleReports(req, env.DB, build, cacheVersion);
   }
   if (path === "/security") {
-    return await handleSecurity(req, env.DB);
+    return await handleSecurity(req, env.DB, build, cacheVersion);
   }
   if (path === "/compare") {
-    return await handleCompare(req, env.DB);
+    return await handleCompare(req, env.DB, build, cacheVersion);
   }
   if (path === "/about" || path === "/about/") {
-    return await handleAbout(req);
+    return await handleAbout(req, build, cacheVersion);
   }
   if (path === "/api/traces") {
     return await handleApiTraces(req, env.DB);
@@ -1776,7 +1865,7 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
   }
 
   if (path === "/") {
-    return await handleHomepage(req, env.DB, ip, trustedPeerIp(ctx), ctx?.cf);
+    return await handleHomepage(req, env.DB, ip, trustedPeerIp(ctx), ctx?.cf, build);
   }
 
   const host = req.headers.get("x-forwarded-host") ?? req.headers.get("host") ?? url.host;

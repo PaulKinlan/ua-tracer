@@ -198,34 +198,76 @@ describe("cron", () => {
     }
   });
 
-  test("/api/health reports CF_VERSION_METADATA.id and repair status", async () => {
-    const offPlatform = (await (await handler(req("/api/health"), testEnv())).json()) as {
+  test("/api/health, /health, and /healthz report build/commit metadata and repair status", async () => {
+    const offPlatformRes = await handler(req("/api/health"), testEnv());
+    expect(offPlatformRes.headers.get("cache-control")).toContain("no-store");
+    const offPlatform = (await offPlatformRes.json()) as {
       ok: boolean;
       ts: number;
       build: string | null;
+      commit: string | null;
+      shortCommit: string | null;
+      commitUrl: string | null;
+      buildTimestamp: string | null;
       repair: { expected: boolean; status: string };
     };
     expect(offPlatform.ok).toBe(true);
     expect(offPlatform.build).toBeNull();
+    expect(offPlatform.commit).toBeNull();
+    expect(offPlatform.shortCommit).toBeNull();
+    expect(offPlatform.commitUrl).toBeNull();
+    expect(offPlatform.buildTimestamp).toBeNull();
     expect(offPlatform.repair.expected).toBe(false);
 
+    const sha = "0123456789abcdef0123456789abcdef01234567";
     const prod = (await (
       await handler(
         req("/api/health"),
         testEnv({
           UA_TRACER_CRON: "1",
-          CF_VERSION_METADATA: { id: "cf-ver-42" },
+          GIT_COMMIT: sha.toUpperCase(),
+          CF_VERSION_METADATA: {
+            id: "cf-ver-42",
+            tag: "abcdef1",
+            timestamp: "2026-11-28T22:00:00.000Z",
+          },
         }),
       )
-    ).json()) as {
-      ok: boolean;
-      ts: number;
-      build: string | null;
-      repair: { expected: boolean; status: string };
-    };
+    ).json()) as typeof offPlatform;
     expect(prod.ok).toBe(false);
     expect(prod.build).toBe("cf-ver-42");
+    expect(prod.commit).toBe(sha);
+    expect(prod.shortCommit).toBe("0123456");
+    expect(prod.commitUrl).toBe(`https://github.com/PaulKinlan/ua-tracer/commit/${sha}`);
+    expect(prod.buildTimestamp).toBe("2026-11-28T22:00:00.000Z");
     expect(prod.repair.expected).toBe(true);
     expect(prod.repair.status).toBe("never-ran");
+
+    const invalidCommitFallback = (await (
+      await handler(
+        req("/health"),
+        testEnv({
+          GIT_COMMIT: "not-a-sha!",
+          WORKERS_CI_COMMIT_SHA: "fedcba9876543210",
+          CF_VERSION_METADATA: { id: "cf-ver-43" },
+        }),
+      )
+    ).json()) as typeof offPlatform;
+    expect(invalidCommitFallback.commit).toBe("fedcba9876543210");
+    expect(invalidCommitFallback.shortCommit).toBe("fedcba9");
+    expect(invalidCommitFallback.commitUrl).toBe(
+      "https://github.com/PaulKinlan/ua-tracer/commit/fedcba9876543210",
+    );
+
+    const healthzRes = await handler(
+      req("/healthz"),
+      testEnv({ CF_VERSION_METADATA: { id: "cf-ver-44", tag: "1234abc" } }),
+    );
+    expect(healthzRes.status).toBe(200);
+    expect(healthzRes.headers.get("content-type")).toBe("application/json");
+    expect(healthzRes.headers.get("cache-control")).toContain("no-store");
+    const healthz = (await healthzRes.json()) as typeof offPlatform;
+    expect(healthz.commit).toBe("1234abc");
+    expect(healthz.shortCommit).toBe("1234abc");
   });
 });

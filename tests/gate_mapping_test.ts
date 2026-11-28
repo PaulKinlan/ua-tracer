@@ -835,21 +835,21 @@ describe("gate_mapping", () => {
     const cases: { name: string; from: string; to: string; expect: RegExp }[] = [
       {
         name: "wrong line far from the named symbol",
-        from: "(`trustedPeerIp`, server.ts:127)",
+        from: "(`trustedPeerIp`, server.ts:139)",
         to: "(`trustedPeerIp`, server.ts:260)",
         expect: /cites server\.ts:260 for `trustedPeerIp`/,
       },
       {
         name: "wrong file that does not exist",
-        from: "(`trustedPeerIp`, server.ts:127)",
-        to: "(`trustedPeerIp`, servre.ts:127)",
-        expect: /cites servre\.ts:127, but servre\.ts does not exist/,
+        from: "(`trustedPeerIp`, server.ts:139)",
+        to: "(`trustedPeerIp`, servre.ts:139)",
+        expect: /cites servre\.ts:139, but servre\.ts does not exist/,
       },
       {
         name: "wrong existing file where named symbol is absent",
-        from: "(`trustedPeerIp`, server.ts:127)",
-        to: "(`trustedPeerIp`, bot-verification.ts:127)",
-        expect: /cites bot-verification\.ts:127, but nothing it names is on that line/,
+        from: "(`trustedPeerIp`, server.ts:139)",
+        to: "(`trustedPeerIp`, bot-verification.ts:139)",
+        expect: /cites bot-verification\.ts:139, but nothing it names is on that line/,
       },
       {
         name: "in-range wrong line on literal-anchored config citation",
@@ -859,15 +859,15 @@ describe("gate_mapping", () => {
       },
       {
         name: "range narrowed to single line leaving symbol outside slack",
-        from: "(`repairHealth`, server.ts:1654-1665)",
-        to: "(`repairHealth`, server.ts:1665)",
-        expect: /cites server\.ts:1665 for `repairHealth`/,
+        from: "(`repairHealth`, server.ts:1739-1754)",
+        to: "(`repairHealth`, server.ts:1754)",
+        expect: /cites server\.ts:1754 for `repairHealth`/,
       },
       {
         name: "range narrowed so symbol sits outside explicit range",
-        from: "(`repairHealth`, server.ts:1654-1665)",
-        to: "(`repairHealth`, server.ts:1658-1665)",
-        expect: /cites server\.ts:1658-1665 for `repairHealth`/,
+        from: "(`repairHealth`, server.ts:1739-1754)",
+        to: "(`repairHealth`, server.ts:1744-1754)",
+        expect: /cites server\.ts:1744-1754 for `repairHealth`/,
       },
     ];
 

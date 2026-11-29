@@ -19,6 +19,7 @@ import {
   aboutPageHtml,
   agentOgSvg,
   agentPageHtml,
+  changesPageHtml,
   comparePageHtml,
   createBuildInfo,
   homepageHtml,
@@ -28,6 +29,7 @@ import {
   parseGitCommit,
   reportsPageHtml,
   securityPageHtml,
+  subscriptionResultPageHtml,
   traceDetailHtml,
   traceOgSvg,
   tracesPageHtml,
@@ -1522,5 +1524,70 @@ describe("unit_views", () => {
     expect(home).toContain(`https://github.com/PaulKinlan/ua-tracer/commit/${sha.toLowerCase()}`);
     expect(home).toContain("57%");
     expect(home).toContain("8 (80%)");
+  });
+
+  test("changesPageHtml and subscriptionResultPageHtml escape untrusted inputs and include Atom & subscription forms without inline JS", () => {
+    const html = changesPageHtml({
+      total: 1,
+      filters: { family: "oai-searchbot" },
+      warmingUpKinds: [
+        {
+          kind: "wasm-ran",
+          label: "WebAssembly execution",
+          category: "execution",
+          major: true,
+          breakthroughEligible: true,
+          rareProbe: false,
+          introducedAtMs: 1_700_000_000_000,
+        },
+      ],
+      changes: [
+        {
+          id: "chg-1",
+          detectedAt: 1_700_100_000_000,
+          familySlug: "oai-searchbot",
+          botName: "OAI<script>alert(1)</script>",
+          kind: "js-ran",
+          changeType: "breakthrough",
+          severity: "major",
+          baselineRate: 0,
+          recentRate: 1,
+          baselineCount: 0,
+          baselineTotal: 10,
+          recentCount: 4,
+          recentTotal: 4,
+          deltaPp: 100,
+          windowDays: 14,
+          baselineDays: 30,
+          sampleTraceIds: ["tr-1"],
+          summary: "Summary <img src=x>",
+          dedupKey: "oai:js:1",
+          notifiedAt: null,
+        },
+      ],
+    });
+    expect(html).not.toContain("<script>");
+    expect(html).not.toContain("<img src=x>");
+    expect(html).toContain("OAI&lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(html).toContain("Summary &lt;img src=x&gt;");
+    expect(html).toContain('href="/changes.xml"');
+    expect(html).toContain('action="/api/subscriptions"');
+    expect(html).toContain("wasm-ran");
+    expect(html).toContain("/trace/tr-1");
+
+    const subHtml = subscriptionResultPageHtml({
+      heading: "Webhook activated",
+      message: "Saved",
+      ok: true,
+      subscriptionResult: {
+        ok: true,
+        statusCode: 201,
+        signingSecret: "whsec_<escaped>",
+        unsubscribeUrl: "https://uatracer.com/changes/unsubscribe/tok123",
+        message: "Saved",
+      },
+    });
+    expect(subHtml).toContain("whsec_&lt;escaped&gt;");
+    expect(subHtml).toContain("/changes/unsubscribe/tok123");
   });
 });

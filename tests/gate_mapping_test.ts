@@ -835,21 +835,21 @@ describe("gate_mapping", () => {
     const cases: { name: string; from: string; to: string; expect: RegExp }[] = [
       {
         name: "wrong line far from the named symbol",
-        from: "(`trustedPeerIp`, server.ts:139)",
-        to: "(`trustedPeerIp`, server.ts:260)",
-        expect: /cites server\.ts:260 for `trustedPeerIp`/,
+        from: "(`trustedPeerIp`, server.ts:153)",
+        to: "(`trustedPeerIp`, server.ts:274)",
+        expect: /cites server\.ts:274 for `trustedPeerIp`/,
       },
       {
         name: "wrong file that does not exist",
-        from: "(`trustedPeerIp`, server.ts:139)",
-        to: "(`trustedPeerIp`, servre.ts:139)",
-        expect: /cites servre\.ts:139, but servre\.ts does not exist/,
+        from: "(`trustedPeerIp`, server.ts:153)",
+        to: "(`trustedPeerIp`, servre.ts:153)",
+        expect: /cites servre\.ts:153, but servre\.ts does not exist/,
       },
       {
         name: "wrong existing file where named symbol is absent",
-        from: "(`trustedPeerIp`, server.ts:139)",
-        to: "(`trustedPeerIp`, bot-verification.ts:139)",
-        expect: /cites bot-verification\.ts:139, but nothing it names is on that line/,
+        from: "(`trustedPeerIp`, server.ts:153)",
+        to: "(`trustedPeerIp`, bot-verification.ts:153)",
+        expect: /cites bot-verification\.ts:153, but nothing it names is on that line/,
       },
       {
         name: "in-range wrong line on literal-anchored config citation",
@@ -859,15 +859,15 @@ describe("gate_mapping", () => {
       },
       {
         name: "range narrowed to single line leaving symbol outside slack",
-        from: "(`repairHealth`, server.ts:1750-1765)",
-        to: "(`repairHealth`, server.ts:1765)",
-        expect: /cites server\.ts:1765 for `repairHealth`/,
+        from: "(`repairHealth`, server.ts:2037-2052)",
+        to: "(`repairHealth`, server.ts:2052)",
+        expect: /cites server\.ts:2052 for `repairHealth`/,
       },
       {
         name: "range narrowed so symbol sits outside explicit range",
-        from: "(`repairHealth`, server.ts:1750-1765)",
-        to: "(`repairHealth`, server.ts:1755-1765)",
-        expect: /cites server\.ts:1755-1765 for `repairHealth`/,
+        from: "(`repairHealth`, server.ts:2037-2052)",
+        to: "(`repairHealth`, server.ts:2042-2052)",
+        expect: /cites server\.ts:2042-2052 for `repairHealth`/,
       },
     ];
 

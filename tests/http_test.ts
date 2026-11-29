@@ -481,6 +481,12 @@ describe("http", () => {
       ["/", "POST", read],
       [`/trace/${id}`, "POST", read],
       ["/reports", "POST", read],
+      ["/changes", "POST", read],
+      ["/changes.xml", "POST", read],
+      ["/api/changes", "DELETE", read],
+      ["/api/subscriptions", "GET", "POST, OPTIONS"],
+      ["/changes/confirm/token1234567890123", "POST", read],
+      ["/changes/unsubscribe/token1234567890123", "PUT", probe],
       ["/static/trace-live.js", "DELETE", read],
       ["/api/traces", "POST", read],
       [`/api/trace/${id}`, "PUT", read],
@@ -501,6 +507,11 @@ describe("http", () => {
       ["/traces", read],
       ["/traces/", read],
       ["/reports", read],
+      ["/changes", read],
+      ["/changes.xml", read],
+      ["/api/changes", read],
+      ["/api/subscriptions", "POST, OPTIONS"],
+      ["/changes/unsubscribe/token1234567890123", probe],
       ["/static/trace-live.js", read],
       ["/api/traces", read],
       [`/api/trace/${id}`, read],
@@ -880,6 +891,8 @@ describe("http", () => {
     ).toBe("GET, HEAD, OPTIONS");
     const sitemap = await (await handler(req("/sitemap.xml"), testEnv())).text();
     expect(sitemap).toContain("https://uatracer.com/about");
+    expect(sitemap).toContain("https://uatracer.com/changes");
+    expect(sitemap).toContain("https://uatracer.com/changes.xml");
 
     // GET / returns expanded Accept-CH hints without Critical-CH, plus WebMCP & agent form markup
     const {
@@ -1324,6 +1337,24 @@ describe("http", () => {
       expect(await reportsRes.text()).toContain(
         `https://github.com/PaulKinlan/ua-tracer/commit/${commitB}`,
       );
+
+      const changesRes = await handler(req("/changes"), testEnv({ GIT_COMMIT: commitB }));
+      expect(changesRes.status).toBe(200);
+      expect(await changesRes.text()).toContain("/changes.xml");
+
+      const xmlRes = await handler(req("/changes.xml"), testEnv());
+      expect(xmlRes.status).toBe(200);
+      expect(xmlRes.headers.get("content-type")).toBe("application/atom+xml; charset=utf-8");
+
+      const oversizedSub = await handler(
+        req("/api/subscriptions", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: "x".repeat(9000),
+        }),
+        testEnv(),
+      );
+      expect(oversizedSub.status).toBe(413);
     } finally {
       if (origCaches === undefined) {
         delete (globalThis as Record<string, unknown>).caches;

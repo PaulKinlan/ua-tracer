@@ -9,11 +9,11 @@ in-memory SQLite D1 adapter (`tests/testenv.ts`).
 | Tier              | Command                                     | Budget                  | Notes                                                                    |
 | ----------------- | ------------------------------------------- | ----------------------- | ------------------------------------------------------------------------ |
 | Fast              | `npm run test:fast` (`= npm run check:fast`)| **<= 60 s** (fleet R2)  | `npm run check:all` + 2 gate guards + affected fast suites (~1–2 s warm) |
-| Full              | `npm run test:full` (`= npm run check`)     | **<= 300 s** (fleet R1) | `check:all` + guards + all 16 fast suites + headless Chrome (~5 s total) |
+| Full              | `npm run test:full` (`= npm run check`)     | **<= 300 s** (fleet R1) | `check:all` + guards + all 17 fast suites + headless Chrome (~5 s total) |
 | Changed file only | `npm run test:file -- tests/<suite>.ts`     | —                       | Single-suite iteration via Vitest                                        |
 
 Both tiers run `npm run check:all` (`fmt:check` + `lint:check` + `typecheck`). On an empty delta,
-`tools/fast-gate.sh` runs all 16 fast suites + guards (skipping headless Chrome).
+`tools/fast-gate.sh` runs all 17 fast suites + guards (skipping headless Chrome).
 
 ### On-demand live scripts (never in any gate tier)
 
@@ -48,6 +48,7 @@ bash tools/check-cmd.sh --install
 | `tests/reports_test.ts`            | Multi-filter `queryTraces`, family/filtered capability heatmap, agent scorecards, comparisons, cohorts, ASN spoofing, daily rollups         |
 | `tests/backfill_test.ts`           | Recomputing trace counts from `hits`, verdict preservation, settle-window deferral, `ua_aggregates` reconciliation, idempotency           |
 | `tests/backfill_verified_test.ts`  | `storedIpSource` for Cloudflare `ip_source` vs legacy `NULL`, withholding forged `verified` badges, preserving hit counters               |
+| `tests/changes_test.ts`            | Verified-only capability change detector, v2 probe-age guard, historical scan, Atom XML feed, email double opt-in & HMAC webhooks         |
 | `tests/cron_test.ts`               | `handleScheduledRepair` `UA_TRACER_CRON` guard, daily rollup refresh, probe TTL pruning, `repair_status`, `repairHealth`, `/api/health`   |
 | `tests/http_test.ts`               | Routing, security headers, CSP (`'wasm-unsafe-eval'`), `/robots.txt` trap, `Speculation-Rules`, `/security`, `/agent/*`, `/compare`, OGs  |
 | `tests/scale_and_profiles_test.ts` | Multi-profile crawler tier separation (CLI, social, JS-off, JS-on, robots-ignoring) + 5,000-row SQLite scale & `EXPLAIN QUERY PLAN` check |
@@ -73,11 +74,12 @@ bash tools/check-cmd.sh --install
 | `reports.ts`                                                                                                                                                       | `reports_test`, `http_test`, `scale_and_profiles_test`                                                          |
 | `views.ts`                                                                                                                                                         | `unit_views_test`, `unit_format_test`, `reports_test`, `http_test`                                              |
 | `crons.ts`                                                                                                                                                         | `cron_test`, `http_test`, `gate_mapping_test`                                                                   |
+| `changes.ts`                                                                                                                                                       | `changes_test`, `cron_test`, `unit_views_test`, `http_test`                                                     |
 | `backfill.ts`, `tools/run-backfill.ts`                                                                                                                             | `backfill_test`                                                                                                 |
 | `backfill-verified.ts`                                                                                                                                             | `backfill_verified_test`, `unit_bot_test`                                                                       |
 | `tools/run-backfill-verified.ts`                                                                                                                                   | `backfill_verified_test`                                                                                        |
 | `deploy-check.ts`                                                                                                                                                  | `deploy_check_test`                                                                                             |
-| `migrations/*`                                                                                                                                                     | `unit_keys_test`, `storage_behaviour_test`, `security_probes_test`, `reports_test`, `migration_test`            |
+| `migrations/*`                                                                                                                                                     | `unit_keys_test`, `storage_behaviour_test`, `security_probes_test`, `reports_test`, `migration_test`, `changes_test` |
 | `tools/migration-lib.ts`, `tools/deno-kv-to-d1.ts`, `tools/import-d1.ts`, `tools/verify-migration.ts`                                                              | `migration_test`                                                                                                |
 | `tools/prod-probe-loop.ts`, `tools/export-deno-kv.ts`                                                                                                              | `gate_mapping_test`                                                                                             |
 | `tests/<suite>.ts`                                                                                                                                                 | that suite                                                                                                      |

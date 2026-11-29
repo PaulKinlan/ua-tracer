@@ -1,5 +1,13 @@
 // Pure HTML rendering; storage and network access belong to the entrypoint.
 import type { BotVerification } from "./bot-verification.ts";
+import {
+  type CapabilityChangeRecord,
+  type ChangeSeverity,
+  type ChangeType,
+  type CreateSubscriptionResult,
+  type TrackedKindSpec,
+  trackedKindSpec,
+} from "./changes.ts";
 import { assetBase } from "./probes.ts";
 import {
   type BotSpoofingRow,
@@ -449,65 +457,8 @@ section[id] { scroll-margin-top: 1.25rem; }
 .js-bar-wrap { display: flex; align-items: center; gap: 0.5em; }
 .js-bar-track { flex: 1; height: 0.55em; border-radius: 999px; background: var(--bg-secondary); border: 1px solid var(--border); overflow: hidden; min-width: 48px; }
 .js-bar-fill { height: 100%; background: #2f855a; }
-.me-section { container-type: inline-size; margin-block: 2.2em 2em; padding-block-start: 0.25em; }
-.me-intro { color: var(--muted); font-size: 0.94em; margin-block: 0.2em 1.1em; }
-.me-grid { display: grid; grid-template-columns: 1fr; gap: 1em; margin-block: 1em 1.25em; }
-@media (min-width: 680px) { .me-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-@supports (container-type: inline-size) {
-  @container (min-width: 640px) { .me-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-  @container (max-width: 639px) { .me-grid { grid-template-columns: 1fr; } }
-}
-.me-card { border: 1px solid var(--border); border-radius: 8px; padding: 1.15em 1.3em; background: var(--bg-secondary); min-inline-size: 0; display: flex; flex-direction: column; gap: 0.75em; }
-.me-card-head { display: flex; justify-content: space-between; align-items: baseline; gap: 0.5em; flex-wrap: wrap; border-bottom: 1px solid var(--border); padding-block-end: 0.5em; }
-.me-card-head h3 { margin: 0; font-size: 1.05em; }
-.me-card-meta { font-size: 0.78em; color: var(--muted); }
-.me-subhead { font-size: 0.72em; text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted); font-weight: 600; margin-block: 0.35em 0.1em; }
-.me-dl { display: flex; flex-direction: column; gap: 0; margin: 0; }
-.me-row { display: flex; justify-content: space-between; align-items: baseline; gap: 0.75em; padding-block: 0.36em; border-bottom: 1px dashed var(--border); font-size: 0.89em; }
-.me-row:last-child { border-bottom: none; padding-block-end: 0; }
-.me-row dt { color: var(--color); min-inline-size: 0; }
-.me-row dd { margin: 0; font-family: SFMono-Regular, Consolas, Menlo, monospace; font-size: 0.92em; font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--color); font-weight: 600; }
-.me-row dd .muted { font-weight: 400; }
-.me-row.is-zero dt, .me-row.is-zero dd { color: var(--muted); font-weight: 400; }
-.me-row.is-warn dd { color: #92400e; }
-.me-split { display: flex; flex-direction: column; gap: 0.3em; padding-block: 0.2em 0.35em; }
-.me-split-head { display: flex; justify-content: space-between; align-items: baseline; gap: 0.5em; font-size: 0.84em; }
-.me-split-bar { display: flex; height: 0.55em; border-radius: 999px; overflow: hidden; background: var(--background); border: 1px solid var(--border); }
-.me-seg-a { background: #1a56b0; }
-.me-seg-b { background: #2f855a; }
-.me-seg-c { background: #c97a16; }
-.me-split-legend { display: flex; flex-wrap: wrap; gap: 0.35em 0.9em; font-size: 0.78em; color: var(--muted); font-variant-numeric: tabular-nums; }
-.me-dot { display: inline-block; width: 0.6em; height: 0.6em; border-radius: 999px; margin-inline-end: 0.3em; vertical-align: baseline; }
-.me-hints-body { display: grid; grid-template-columns: 1fr; gap: 1.25em; }
-@media (min-width: 680px) { .me-hints-body { grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); } }
-@supports (container-type: inline-size) {
-  @container (min-width: 640px) { .me-hints-body { grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); } }
-  @container (max-width: 639px) { .me-hints-body { grid-template-columns: 1fr; } }
-}
-.me-bar-list { display: flex; flex-direction: column; gap: 0.42em; }
-.me-bar-row { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(60px, 1fr) auto; gap: 0.6em; align-items: center; font-size: 0.84em; }
-.me-bar-row code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.me-bar-track { height: 0.5em; border-radius: 999px; background: var(--background); border: 1px solid var(--border); overflow: hidden; }
-.me-bar-fill { height: 100%; background: #1a56b0; }
-.me-chip-group { display: flex; flex-direction: column; gap: 0.6em; }
-.me-chip-row { display: flex; flex-direction: column; gap: 0.25em; }
-.me-chip-label { font-size: 0.76em; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); font-weight: 600; }
-.me-chips { display: flex; flex-wrap: wrap; gap: 0.35em; }
-.me-chip { display: inline-flex; align-items: center; gap: 0.35em; padding: 0.18em 0.55em; border-radius: 999px; border: 1px solid var(--border); background: var(--background); font-size: 0.82em; }
-.me-chip code { background: transparent; padding: 0; font-size: 0.95em; }
-.me-chip .mono { color: var(--muted); font-size: 0.88em; }
-.me-table-head { margin-block: 1.4em 0.35em; }
-.me-table-head h3 { margin: 0 0 0.2em; font-size: 1.15em; }
-.me-table th.me-group-th { text-align: center; border-bottom: 1px solid var(--border); background: var(--bg-secondary); font-size: 0.7em; padding-block: 0.4em; }
-.me-table th, .me-table td { white-space: nowrap; font-variant-numeric: tabular-nums; }
-.me-table td.me-zero { color: var(--muted); opacity: 0.55; }
-.me-table tr.me-quiet-row td:first-child { opacity: 0.82; }
 @media (prefers-color-scheme: dark) {
   .js-bar-fill { background: #4ade80; }
-  .me-row.is-warn dd { color: #fcd34d; }
-  .me-seg-a, .me-bar-fill { background: #8ab4f8; }
-  .me-seg-b { background: #4ade80; }
-  .me-seg-c { background: #f59e0b; }
   .badge.anomaly { background: #3b2a08; color: #fcd34d; border-color: #92600a; }
   .progress-fill { background: #8ab4f8; }
   .delta-pos { color: #9cd4a1; }
@@ -570,6 +521,7 @@ function quickLinks(opts: { currentId?: string; origin?: string; build?: BuildIn
     <div class="qn-pills">
       ${pill("/traces", "list", "All recent requests")}
       ${pill("/reports", "chart", "Reports & matrix")}
+      ${pill("/changes", "health", "Capability changes")}
       ${pill("/compare", "chart", "Compare agents")}
       ${pill("/security", "shield", "Security dashboard")}
       ${pill("/traces#by-user-agent", "bot", "By user agent")}
@@ -636,6 +588,7 @@ export function pageShell(
     ${navLink("/", "Live", canonicalPath === "/")}
     ${navLink("/traces", "Traces", canonicalPath === "/traces" || canonicalPath.startsWith("/trace/"))}
     ${navLink("/reports", "Reports", canonicalPath === "/reports" || canonicalPath.startsWith("/agent/"))}
+    ${navLink("/changes", "Changes", canonicalPath === "/changes" || canonicalPath.startsWith("/changes/"))}
     ${navLink("/compare", "Compare", canonicalPath.startsWith("/compare"))}
     ${navLink("/security", "Security", canonicalPath.startsWith("/security"))}
     ${navLink("/about", "About", canonicalPath === "/about")}
@@ -673,6 +626,7 @@ export function pageShell(
 <title>${escapeHtml(title)}</title>
 <meta name="description" content="ua-tracer — see what a user agent downloads, follows, and executes.">
 <link rel="canonical" href="${CANONICAL_ORIGIN}${escapeHtml(canonicalPath)}">
+<link rel="alternate" type="application/atom+xml" title="ua-tracer Verified Bot Capability Changes" href="/changes.xml">
 <style>${INLINE_STYLE}</style>
 ${extraHead}
 </head>
@@ -690,7 +644,7 @@ ${extraHead}
 </header>
 ${body}
 <footer>
-  <p>ua-tracer &middot; <a href="/reports">reports</a> &middot; <a href="/traces">traces</a> &middot; <a href="/compare">compare</a> &middot; <a href="/security">security</a> &middot; <a href="/about">about</a> &middot; <a href="/api/health">health</a> &middot; <a href="https://paul.kinlan.me">paul.kinlan.me</a> &middot; <a href="https://aifoc.us">aifoc.us</a> &middot; <a href="${REPO_URL}">source on GitHub</a></p>${buildMetaLine}
+  <p>ua-tracer &middot; <a href="/reports">reports</a> &middot; <a href="/changes">changes</a> &middot; <a href="/traces">traces</a> &middot; <a href="/compare">compare</a> &middot; <a href="/security">security</a> &middot; <a href="/about">about</a> &middot; <a href="/api/health">health</a> &middot; <a href="https://paul.kinlan.me">paul.kinlan.me</a> &middot; <a href="https://aifoc.us">aifoc.us</a> &middot; <a href="${REPO_URL}">source on GitHub</a></p>${buildMetaLine}
 </footer>
 </main>
 </body>
@@ -1066,6 +1020,7 @@ ${REQ_TABLE_HEAD}
     <div class="explore-links">
       <a href="/reports">Heatmap</a>
       <a href="/reports#media-env">Media queries</a>
+      <a href="/changes">Capability changes</a>
       <a href="/api/stats">API stats</a>
     </div>
   </div>
@@ -3103,7 +3058,74 @@ ${
     : ""
 }
 `;
-  return pageShell("reports · ua-tracer", body, "/reports", "", build);
+  const REPORTS_EXTRA_STYLE = `
+.me-section { container-type: inline-size; margin-block: 2.2em 2em; padding-block-start: 0.25em; }
+.me-intro { color: var(--muted); font-size: 0.94em; margin-block: 0.2em 1.1em; }
+.me-grid { display: grid; grid-template-columns: 1fr; gap: 1em; margin-block: 1em 1.25em; }
+@media (min-width: 680px) { .me-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@supports (container-type: inline-size) {
+  @container (min-width: 640px) { .me-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @container (max-width: 639px) { .me-grid { grid-template-columns: 1fr; } }
+}
+.me-card { border: 1px solid var(--border); border-radius: 8px; padding: 1.15em 1.3em; background: var(--bg-secondary); min-inline-size: 0; display: flex; flex-direction: column; gap: 0.75em; }
+.me-card-head { display: flex; justify-content: space-between; align-items: baseline; gap: 0.5em; flex-wrap: wrap; border-bottom: 1px solid var(--border); padding-block-end: 0.5em; }
+.me-card-head h3 { margin: 0; font-size: 1.05em; }
+.me-card-meta { font-size: 0.78em; color: var(--muted); }
+.me-subhead { font-size: 0.72em; text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted); font-weight: 600; margin-block: 0.35em 0.1em; }
+.me-dl { display: flex; flex-direction: column; gap: 0; margin: 0; }
+.me-row { display: flex; justify-content: space-between; align-items: baseline; gap: 0.75em; padding-block: 0.36em; border-bottom: 1px dashed var(--border); font-size: 0.89em; }
+.me-row:last-child { border-bottom: none; padding-block-end: 0; }
+.me-row dt { color: var(--color); min-inline-size: 0; }
+.me-row dd { margin: 0; font-family: SFMono-Regular, Consolas, Menlo, monospace; font-size: 0.92em; font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--color); font-weight: 600; }
+.me-row dd .muted { font-weight: 400; }
+.me-row.is-zero dt, .me-row.is-zero dd { color: var(--muted); font-weight: 400; }
+.me-row.is-warn dd { color: #92400e; }
+.me-split { display: flex; flex-direction: column; gap: 0.3em; padding-block: 0.2em 0.35em; }
+.me-split-head { display: flex; justify-content: space-between; align-items: baseline; gap: 0.5em; font-size: 0.84em; }
+.me-split-bar { display: flex; height: 0.55em; border-radius: 999px; overflow: hidden; background: var(--background); border: 1px solid var(--border); }
+.me-seg-a { background: #1a56b0; }
+.me-seg-b { background: #2f855a; }
+.me-seg-c { background: #c97a16; }
+.me-split-legend { display: flex; flex-wrap: wrap; gap: 0.35em 0.9em; font-size: 0.78em; color: var(--muted); font-variant-numeric: tabular-nums; }
+.me-dot { display: inline-block; width: 0.6em; height: 0.6em; border-radius: 999px; margin-inline-end: 0.3em; vertical-align: baseline; }
+.me-hints-body { display: grid; grid-template-columns: 1fr; gap: 1.25em; }
+@media (min-width: 680px) { .me-hints-body { grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); } }
+@supports (container-type: inline-size) {
+  @container (min-width: 640px) { .me-hints-body { grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); } }
+  @container (max-width: 639px) { .me-hints-body { grid-template-columns: 1fr; } }
+}
+.me-bar-list { display: flex; flex-direction: column; gap: 0.42em; }
+.me-bar-row { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(60px, 1fr) auto; gap: 0.6em; align-items: center; font-size: 0.84em; }
+.me-bar-row code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.me-bar-track { height: 0.5em; border-radius: 999px; background: var(--background); border: 1px solid var(--border); overflow: hidden; }
+.me-bar-fill { height: 100%; background: #1a56b0; }
+.me-chip-group { display: flex; flex-direction: column; gap: 0.6em; }
+.me-chip-row { display: flex; flex-direction: column; gap: 0.25em; }
+.me-chip-label { font-size: 0.76em; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); font-weight: 600; }
+.me-chips { display: flex; flex-wrap: wrap; gap: 0.35em; }
+.me-chip { display: inline-flex; align-items: center; gap: 0.35em; padding: 0.18em 0.55em; border-radius: 999px; border: 1px solid var(--border); background: var(--background); font-size: 0.82em; }
+.me-chip code { background: transparent; padding: 0; font-size: 0.95em; }
+.me-chip .mono { color: var(--muted); font-size: 0.88em; }
+.me-table-head { margin-block: 1.4em 0.35em; }
+.me-table-head h3 { margin: 0 0 0.2em; font-size: 1.15em; }
+.me-table th.me-group-th { text-align: center; border-bottom: 1px solid var(--border); background: var(--bg-secondary); font-size: 0.7em; padding-block: 0.4em; }
+.me-table th, .me-table td { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.me-table td.me-zero { color: var(--muted); opacity: 0.55; }
+.me-table tr.me-quiet-row td:first-child { opacity: 0.82; }
+@media (prefers-color-scheme: dark) {
+  .me-row.is-warn dd { color: #fcd34d; }
+  .me-seg-a, .me-bar-fill { background: #8ab4f8; }
+  .me-seg-b { background: #4ade80; }
+  .me-seg-c { background: #f59e0b; }
+}
+`;
+  return pageShell(
+    "reports · ua-tracer",
+    body,
+    "/reports",
+    `<style>${REPORTS_EXTRA_STYLE}</style>`,
+    build,
+  );
 }
 
 const SEC_CATEGORY_COLORS: Record<string, string> = {
@@ -3927,7 +3949,334 @@ export function aboutPageHtml(build?: BuildInfo): string {
   </div>
 </div>
 
-<p style="margin-top:1.5em">Explore the live corpus: <a href="/">Mint a trace</a> &middot; <a href="/traces">Browse traces</a> &middot; <a href="/reports">Reports &amp; Media Queries</a> &middot; <a href="/compare">Compare agents</a> &middot; <a href="/security">Security recon</a></p>
+<p style="margin-top:1.5em">Explore the live corpus: <a href="/">Mint a trace</a> &middot; <a href="/traces">Browse traces</a> &middot; <a href="/reports">Reports &amp; Media Queries</a> &middot; <a href="/changes">Capability changes</a> &middot; <a href="/compare">Compare agents</a> &middot; <a href="/security">Security recon</a></p>
 `;
   return pageShell("about · ua-tracer", body, "/about", "", build);
+}
+
+export interface ChangesPageOpts {
+  changes: CapabilityChangeRecord[];
+  total: number;
+  warmingUpKinds: TrackedKindSpec[];
+  filters: {
+    family?: string;
+    severity?: ChangeSeverity;
+    changeType?: ChangeType;
+  };
+  emailConfigured?: boolean;
+  build?: BuildInfo;
+}
+
+function changesFilterUrl(
+  base: ChangesPageOpts["filters"],
+  overrides: Partial<ChangesPageOpts["filters"]>,
+): string {
+  const merged = { ...base, ...overrides };
+  const qs = new URLSearchParams();
+  if (merged.family) qs.set("bot", merged.family);
+  if (merged.severity) qs.set("severity", merged.severity);
+  if (merged.changeType) qs.set("type", merged.changeType);
+  const str = qs.toString();
+  return str ? `/changes?${str}` : "/changes";
+}
+
+function changeTypeBadge(type: ChangeType, deltaPp: number): string {
+  const signed = deltaPp > 0 ? `+${deltaPp} pp` : `${deltaPp} pp`;
+  if (type === "breakthrough") {
+    return `<span class="badge chg-badge-breakthrough">First-ever breakthrough (${escapeHtml(
+      signed,
+    )})</span>`;
+  }
+  if (type === "increase") {
+    return `<span class="badge chg-badge-up">${escapeHtml(signed)}</span>`;
+  }
+  return `<span class="badge chg-badge-down">${escapeHtml(signed)}</span>`;
+}
+
+const CHANGES_EXTRA_STYLE = `
+.chg-list { display: flex; flex-direction: column; gap: 0.9em; margin: 1em 0 1.6em; }
+.chg-card { border: 1px solid var(--border); border-radius: 8px; padding: 1.05em 1.25em; background: var(--bg-secondary); display: flex; flex-direction: column; gap: 0.6em; }
+.chg-card.chg-major { border-color: var(--accent-border); }
+.chg-head { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 0.5em; }
+.chg-title { display: flex; flex-wrap: wrap; align-items: center; gap: 0.45em; }
+.chg-summary { margin: 0; font-size: 0.96em; }
+.chg-bars { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 0.8em; align-items: center; }
+.chg-rate-box { display: flex; flex-direction: column; gap: 0.25em; font-size: 0.85em; }
+.chg-rate-label { display: flex; justify-content: space-between; gap: 0.5em; color: var(--muted); font-variant-numeric: tabular-nums; }
+.chg-bar-track { height: 0.5em; border-radius: 999px; background: var(--background); border: 1px solid var(--border); overflow: hidden; }
+.chg-bar-fill { height: 100%; background: #1a56b0; }
+.chg-evidence { display: flex; flex-wrap: wrap; gap: 0.4em; align-items: center; font-size: 0.84em; color: var(--muted); }
+.chg-badge-breakthrough { background: #dbeafe; color: #1e3a8a; border-color: #93c5fd; }
+.chg-badge-up { background: #d8f5d8; color: #14532d; border-color: #9fd9a0; }
+.chg-badge-down { background: #f5dada; color: #7f1d1d; border-color: #e0a3a3; }
+.sub-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 1em; margin: 1em 0 1.5em; }
+.sub-card { border: 1px solid var(--border); border-radius: 8px; padding: 1.15em 1.3em; background: var(--bg-secondary); display: flex; flex-direction: column; gap: 0.7em; }
+.sub-card h3 { margin: 0; font-size: 1.1em; }
+.sub-form { display: flex; flex-direction: column; gap: 0.65em; }
+.sub-form label { font-size: 0.84em; font-weight: 600; display: flex; flex-direction: column; gap: 0.3em; }
+.sub-form input, .sub-form select { padding: 0.5em 0.7em; font-size: 0.92em; border: 1px solid var(--border); border-radius: 6px; background: var(--background); color: var(--color); width: 100%; }
+.sub-form button { align-self: flex-start; padding: 0.5em 1.05em; border-radius: 999px; border: 1px solid #1a56b0; background: #1a56b0; color: #fff; font-weight: 600; font-size: 0.9em; cursor: pointer; }
+.sub-form button:hover { opacity: 0.92; }
+.sub-note { font-size: 0.82em; color: var(--muted); margin: 0; }
+.secret-box { border: 1px solid var(--accent-border); background: var(--accent-bg); border-radius: 6px; padding: 0.9em 1.1em; margin: 0.8em 0; }
+.warming-note { border: 1px dashed var(--border); border-radius: 6px; padding: 0.85em 1.05em; margin: 1em 0; font-size: 0.88em; color: var(--muted); }
+@media (prefers-color-scheme: dark) {
+  .chg-bar-fill { background: #8ab4f8; }
+  .chg-badge-breakthrough { background: #1e3a8a; color: #dbeafe; border-color: #3b82f6; }
+  .chg-badge-up { background: #16351a; color: #b6e8bb; border-color: #2f6b35; }
+  .chg-badge-down { background: #3a1717; color: #f0b4b4; border-color: #6b2f2f; }
+  .sub-form button { background: #8ab4f8; border-color: #8ab4f8; color: #111; }
+}
+`;
+
+export function changesPageHtml(opts: ChangesPageOpts): string {
+  const { changes, total, warmingUpKinds, filters, build } = opts;
+  const botFamilies = KNOWN_AGENT_FAMILIES.filter(
+    (f) => f.category === "verified-crawler" || f.category === "ai-bot",
+  );
+
+  const filterPill = (label: string, href: string, active: boolean) =>
+    `<a class="qn-pill${active ? " qn-primary" : ""}" href="${escapeHtml(href)}">${escapeHtml(
+      label,
+    )}</a>`;
+
+  const botFilterLinks = [
+    filterPill(
+      "All verified bots",
+      changesFilterUrl(filters, { family: undefined }),
+      !filters.family,
+    ),
+    ...botFamilies.map((f) =>
+      filterPill(f.label, changesFilterUrl(filters, { family: f.slug }), filters.family === f.slug),
+    ),
+  ].join("");
+
+  const severityLinks = [
+    filterPill(
+      "All severities",
+      changesFilterUrl(filters, { severity: undefined }),
+      !filters.severity,
+    ),
+    filterPill(
+      "Major",
+      changesFilterUrl(filters, { severity: "major" }),
+      filters.severity === "major",
+    ),
+    filterPill(
+      "Notable",
+      changesFilterUrl(filters, { severity: "notable" }),
+      filters.severity === "notable",
+    ),
+  ].join("");
+
+  const typeLinks = [
+    filterPill(
+      "All types",
+      changesFilterUrl(filters, { changeType: undefined }),
+      !filters.changeType,
+    ),
+    filterPill(
+      "Breakthroughs",
+      changesFilterUrl(filters, { changeType: "breakthrough" }),
+      filters.changeType === "breakthrough",
+    ),
+    filterPill(
+      "Increases",
+      changesFilterUrl(filters, { changeType: "increase" }),
+      filters.changeType === "increase",
+    ),
+    filterPill(
+      "Decreases",
+      changesFilterUrl(filters, { changeType: "decrease" }),
+      filters.changeType === "decrease",
+    ),
+  ].join("");
+
+  const cardsHtml =
+    changes.length > 0
+      ? `<div class="chg-list">
+${changes
+  .map((c) => {
+    const spec = trackedKindSpec(c.kind);
+    const kindLabel = spec?.label ?? c.kind;
+    const basePct = Math.round(c.baselineRate * 100);
+    const recPct = Math.round(c.recentRate * 100);
+    const tracesHtml = c.sampleTraceIds.length
+      ? c.sampleTraceIds
+          .map(
+            (tid) =>
+              `<a href="/trace/${encodeURIComponent(tid)}"><code>${escapeHtml(tid)}</code></a>`,
+          )
+          .join(" &middot; ")
+      : '<span class="muted">none sampled</span>';
+
+    return `<article class="chg-card${c.severity === "major" ? " chg-major" : ""}" id="change-${escapeHtml(
+      c.id,
+    )}">
+  <div class="chg-head">
+    <div class="chg-title">
+      <a class="badge verified" href="/agent/${encodeURIComponent(c.familySlug)}">&#x2713; ${escapeHtml(
+        c.botName,
+      )}</a>
+      <span class="badge meta">${escapeHtml(kindLabel)}</span>
+      ${changeTypeBadge(c.changeType, c.deltaPp)}
+      <span class="badge meta">${escapeHtml(c.severity)}</span>
+    </div>
+    <time class="mono muted" datetime="${escapeHtml(
+      new Date(c.detectedAt).toISOString(),
+    )}">${fmtTs(c.detectedAt)}</time>
+  </div>
+  <p class="chg-summary">${escapeHtml(c.summary)}</p>
+  <div class="chg-bars">
+    <div class="chg-rate-box">
+      <div class="chg-rate-label"><span>Prior ${c.baselineDays}d baseline</span><span>${basePct}% (${c.baselineCount}/${c.baselineTotal})</span></div>
+      <div class="chg-bar-track"><div class="chg-bar-fill" style="width:${basePct}%"></div></div>
+    </div>
+    <div class="chg-rate-box">
+      <div class="chg-rate-label"><span>${c.windowDays}d detection window</span><span>${recPct}% (${c.recentCount}/${c.recentTotal})</span></div>
+      <div class="chg-bar-track"><div class="chg-bar-fill" style="width:${recPct}%"></div></div>
+    </div>
+  </div>
+  <div class="chg-evidence">
+    <span>Evidence traces:</span>
+    ${tracesHtml}
+  </div>
+</article>`;
+  })
+  .join("\n")}
+</div>`
+      : `<div class="explainer"><p style="margin:0">No verified bot capability changes match the current filter yet. The detector runs hourly over CIDR and Web Bot Auth verified traffic (requires &ge; 3 baseline traces, &ge; 3 recent traces, and a &ge; 30 percentage-point shift or &ge; 2 confirming breakthrough traces).</p></div>`;
+
+  const warmupHtml =
+    warmingUpKinds.length > 0
+      ? `<div class="warming-note"><strong>Probes warming up baseline (ignored for change alerts until 14d post-launch corpus history exists):</strong> ${warmingUpKinds
+          .map((k) => `<code>${escapeHtml(k.kind)}</code>`)
+          .join(", ")}.</div>`
+      : "";
+
+  const selectOptions = [
+    '<option value="">All verified bots</option>',
+    ...botFamilies.map(
+      (f) => `<option value="${escapeHtml(f.slug)}">${escapeHtml(f.label)}</option>`,
+    ),
+  ].join("");
+
+  const emailNotice =
+    opts.emailConfigured === false
+      ? '<p class="sub-note"><strong>Note:</strong> Email delivery requires a Cloudflare Email Sending binding (<code>EMAIL</code>). Atom RSS and Webhooks are active immediately.</p>'
+      : '<p class="sub-note">Double opt-in confirmation required. Includes grouped digests and one-click unsubscribe.</p>';
+
+  const body = `
+<section class="explainer">
+  <h2 style="margin-top:0">Verified Bot Capability Change Detector</h2>
+  <p style="margin-bottom:0.6em">Tracks significant capability shifts across <strong>CIDR and Web Bot Auth verified crawlers</strong> only &mdash; spoofed or unverified User-Agents cannot trigger alerts. Flags <strong>&ge; 30 percentage-point shifts</strong> (14-day window vs prior 30-day baseline, n &ge; 3) and <strong>first-ever breakthroughs</strong> (&ge; 2 confirmed traces). Newly added probes wait 14 days so instrumentation updates never trigger false alarms.</p>
+  <p style="margin-bottom:0">Subscribe via <a href="/changes.xml">Atom feed (<code>/changes.xml</code>)</a> &middot; <a href="/api/changes">JSON API (<code>/api/changes</code>)</a> &middot; <a href="#subscribe">Email &amp; Webhook alerts &darr;</a></p>
+</section>
+
+<div class="section-head">
+  <h2>Detected shifts (${total.toLocaleString()})</h2>
+  <span class="muted" style="font-size:0.86em">Showing ${changes.length} most recent</span>
+</div>
+
+<nav class="quick-nav" aria-label="Change filters">
+  <div class="qn-group">
+    <span class="qn-label">Severity &amp; change type</span>
+    <div class="qn-pills">${severityLinks} ${typeLinks}</div>
+  </div>
+  <div class="qn-group">
+    <span class="qn-label">Verified bot family</span>
+    <div class="qn-pills">${botFilterLinks}</div>
+  </div>
+</nav>
+
+${cardsHtml}
+${warmupHtml}
+
+<section id="subscribe">
+  <div class="section-head">
+    <h2>Subscribe to capability change alerts</h2>
+    <a class="see-all" href="/changes.xml">Prefer RSS? Subscribe to <code>/changes.xml</code></a>
+  </div>
+  <div class="sub-grid">
+    <div class="sub-card">
+      <h3>Email alerts</h3>
+      <form class="sub-form" method="post" action="/api/subscriptions">
+        <input type="hidden" name="channel" value="email">
+        <label>Email address
+          <input type="email" name="target" required maxlength="254" placeholder="you@example.com" autocomplete="email">
+        </label>
+        <label>Filter to bot family
+          <select name="botFilter">${selectOptions}</select>
+        </label>
+        <button type="submit">Send confirmation email</button>
+      </form>
+      ${emailNotice}
+    </div>
+    <div class="sub-card">
+      <h3>Webhook alerts (Slack / Discord / JSON)</h3>
+      <form class="sub-form" method="post" action="/api/subscriptions">
+        <input type="hidden" name="channel" value="webhook">
+        <label>Public HTTPS webhook URL
+          <input type="url" name="target" required maxlength="512" placeholder="https://hooks.slack.com/services/...">
+        </label>
+        <label>Filter to bot family
+          <select name="botFilter">${selectOptions}</select>
+        </label>
+        <button type="submit">Verify &amp; activate webhook</button>
+      </form>
+      <p class="sub-note">Verified immediately with a signed <code>subscription.verify</code> POST (must return HTTP 2xx). Subsequent alerts include an HMAC-SHA256 <code>X-UATracer-Signature</code> header.</p>
+    </div>
+  </div>
+</section>
+`;
+  return pageShell(
+    "changes · ua-tracer",
+    body,
+    "/changes",
+    `<style>${CHANGES_EXTRA_STYLE}</style>`,
+    build,
+  );
+}
+
+export function subscriptionResultPageHtml(opts: {
+  heading: string;
+  message: string;
+  ok: boolean;
+  subscriptionResult?: CreateSubscriptionResult;
+  build?: BuildInfo;
+}): string {
+  const { heading, message, ok, subscriptionResult, build } = opts;
+  const secretSection =
+    subscriptionResult?.signingSecret && subscriptionResult?.unsubscribeUrl
+      ? `<div class="secret-box">
+  <p style="margin-bottom:0.5em"><strong>Save these credentials now &mdash; they will not be shown again:</strong></p>
+  <p style="margin-bottom:0.4em">Signing secret (<code>X-UATracer-Signature</code> HMAC-SHA256):<br><code>${escapeHtml(
+    subscriptionResult.signingSecret,
+  )}</code></p>
+  <p style="margin-bottom:0">One-click unsubscribe / revoke URL:<br><a href="${escapeHtml(
+    subscriptionResult.unsubscribeUrl,
+  )}"><code>${escapeHtml(subscriptionResult.unsubscribeUrl)}</code></a></p>
+</div>`
+      : "";
+
+  const badge = ok
+    ? '<span class="badge verified">ok</span>'
+    : '<span class="badge unverified">action failed</span>';
+
+  const body = `
+<section class="explainer">
+  <div style="margin-bottom:0.6em">${badge}</div>
+  <h2 style="margin-top:0">${escapeHtml(heading)}</h2>
+  <p>${escapeHtml(message)}</p>
+  ${secretSection}
+  <p style="margin-bottom:0"><a href="/changes">&larr; Back to capability changes</a></p>
+</section>
+`;
+  return pageShell(
+    `${heading} · ua-tracer`,
+    body,
+    "/changes",
+    `<style>${CHANGES_EXTRA_STYLE}</style>`,
+    build,
+  );
 }

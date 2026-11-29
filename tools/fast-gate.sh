@@ -47,6 +47,7 @@ FAST_SUITES=(
   tests/reports_test.ts
   tests/backfill_test.ts
   tests/backfill_verified_test.ts
+  tests/changes_test.ts
   tests/cron_test.ts
   tests/http_test.ts
   tests/scale_and_profiles_test.ts
@@ -161,6 +162,13 @@ map_one() {
     crons.ts)
       printf '%s\n' tests/cron_test.ts tests/http_test.ts tests/gate_mapping_test.ts
       ;;
+    changes.ts)
+      printf '%s\n' \
+        tests/changes_test.ts \
+        tests/cron_test.ts \
+        tests/unit_views_test.ts \
+        tests/http_test.ts
+      ;;
     backfill-verified.ts)
       printf '%s\n' tests/backfill_verified_test.ts tests/unit_bot_test.ts
       ;;
@@ -173,7 +181,8 @@ map_one() {
         tests/storage_behaviour_test.ts \
         tests/security_probes_test.ts \
         tests/reports_test.ts \
-        tests/migration_test.ts
+        tests/migration_test.ts \
+        tests/changes_test.ts
       ;;
     tools/migration-lib.ts | tools/deno-kv-to-d1.ts | tools/import-d1.ts | tools/verify-migration.ts)
       printf '%s\n' tests/migration_test.ts

@@ -1,4 +1,15 @@
 import { classifyBot } from "./bot-verification.ts";
+import {
+  type ChangeSeverity,
+  type ChangeType,
+  changesAtomXml,
+  confirmSubscription,
+  createSubscription,
+  type EmailSenderBinding,
+  listCapabilityChanges,
+  TRACKED_CHANGE_KINDS,
+  unsubscribeByToken,
+} from "./changes.ts";
 import { handleScheduledRepair, repairHealth } from "./crons.ts";
 import {
   assetBase,
@@ -80,6 +91,7 @@ import {
   agentPageHtml,
   type BuildInfo,
   CANONICAL_ORIGIN,
+  changesPageHtml,
   comparePageHtml,
   createBuildInfo,
   escapeHtml,
@@ -88,6 +100,7 @@ import {
   parseGitCommit,
   reportsPageHtml,
   securityPageHtml,
+  subscriptionResultPageHtml,
   traceDetailHtml,
   traceOgSvg,
   tracesPageHtml,
@@ -114,6 +127,7 @@ export type {
 
 export interface Env {
   DB: D1Database;
+  EMAIL?: EmailSenderBinding;
   CF_VERSION_METADATA?: {
     id: string;
     tag?: string;
@@ -1574,6 +1588,266 @@ async function handleAbout(
   );
 }
 
+function parseChangeSeverityParam(raw: string | null): ChangeSeverity | undefined {
+  if (raw === "major" || raw === "notable") return raw;
+  return undefined;
+}
+
+function parseChangeTypeParam(raw: string | null): ChangeType | undefined {
+  if (raw === "breakthrough" || raw === "increase" || raw === "decrease") return raw;
+  return undefined;
+}
+
+async function handleChanges(
+  req: Request,
+  env: Env,
+  build?: BuildInfo,
+  cacheVersion?: string,
+): Promise<Response> {
+  return edgeCached(
+    req,
+    60,
+    async () => {
+      const url = new URL(req.url);
+      const rawFamily = url.searchParams.get("bot")?.trim().toLowerCase();
+      const family = rawFamily && resolveAgentFamilyBySlug(rawFamily) ? rawFamily : undefined;
+      const severity = parseChangeSeverityParam(url.searchParams.get("severity")?.trim() ?? null);
+      const changeType = parseChangeTypeParam(url.searchParams.get("type")?.trim() ?? null);
+      const data = await listCapabilityChanges(env.DB, {
+        family,
+        severity,
+        changeType,
+        limit: 50,
+      });
+      return new Response(
+        changesPageHtml({
+          changes: data.changes,
+          total: data.total,
+          warmingUpKinds: data.warmingUpKinds,
+          filters: { family, severity, changeType },
+          emailConfigured: Boolean(env.EMAIL),
+          build,
+        }),
+        { headers: { "content-type": "text/html; charset=utf-8" } },
+      );
+    },
+    cacheVersion,
+  );
+}
+
+async function handleChangesXml(
+  req: Request,
+  db: D1Database,
+  cacheVersion?: string,
+): Promise<Response> {
+  return edgeCached(
+    req,
+    60,
+    async () => {
+      const url = new URL(req.url);
+      const rawFamily = url.searchParams.get("bot")?.trim().toLowerCase();
+      const family = rawFamily && resolveAgentFamilyBySlug(rawFamily) ? rawFamily : undefined;
+      const data = await listCapabilityChanges(db, { family, limit: 50 });
+      return new Response(changesAtomXml(data.changes, CANONICAL_ORIGIN), {
+        headers: { "content-type": "application/atom+xml; charset=utf-8" },
+      });
+    },
+    cacheVersion,
+  );
+}
+
+async function handleApiChanges(
+  req: Request,
+  db: D1Database,
+  cacheVersion?: string,
+): Promise<Response> {
+  return edgeCached(
+    req,
+    60,
+    async () => {
+      const url = new URL(req.url);
+      const rawFamily = url.searchParams.get("bot")?.trim().toLowerCase();
+      const family = rawFamily && resolveAgentFamilyBySlug(rawFamily) ? rawFamily : undefined;
+      const severity = parseChangeSeverityParam(url.searchParams.get("severity")?.trim() ?? null);
+      const changeType = parseChangeTypeParam(url.searchParams.get("type")?.trim() ?? null);
+      const limit = Math.min(
+        Math.max(1, parseInt(url.searchParams.get("limit") ?? "50", 10) || 50),
+        100,
+      );
+      const offset = Math.max(0, parseInt(url.searchParams.get("offset") ?? "0", 10) || 0);
+      const data = await listCapabilityChanges(db, {
+        family,
+        severity,
+        changeType,
+        limit,
+        offset,
+      });
+      return new Response(
+        JSON.stringify({
+          total: data.total,
+          limit,
+          offset,
+          changes: data.changes,
+          warmingUpKinds: data.warmingUpKinds.map((k) => ({
+            kind: k.kind,
+            label: k.label,
+            introducedAt: new Date(k.introducedAtMs).toISOString(),
+          })),
+          trackedKinds: TRACKED_CHANGE_KINDS.map((k) => k.kind),
+        }),
+        { headers: { "content-type": "application/json" } },
+      );
+    },
+    cacheVersion,
+  );
+}
+
+async function handleApiSubscriptions(
+  req: Request,
+  env: Env,
+  ip: string,
+  trustedIp: string | null,
+  build?: BuildInfo,
+): Promise<Response> {
+  const ct = (req.headers.get("content-type") ?? "").toLowerCase();
+  const accept = (req.headers.get("accept") ?? "").toLowerCase();
+  const wantsJson = ct.includes("application/json") || accept.includes("application/json");
+
+  const bodyText = await readBoundedBody(req, 8192);
+  if (bodyText === null) {
+    if (wantsJson) return payloadTooLarge(8192);
+    return new Response(
+      subscriptionResultPageHtml({
+        heading: "Subscription request too large",
+        message: "Request body exceeded the 8 KiB limit.",
+        ok: false,
+        build,
+      }),
+      { status: 413, headers: noStore({ "content-type": "text/html; charset=utf-8" }) },
+    );
+  }
+
+  let channel = "";
+  let target = "";
+  let botFilter: string | string[] | undefined;
+
+  if (ct.includes("application/json")) {
+    try {
+      const parsed = JSON.parse(bodyText) as Record<string, unknown>;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        if (typeof parsed.channel === "string") channel = parsed.channel;
+        if (typeof parsed.target === "string") target = parsed.target;
+        if (typeof parsed.botFilter === "string" || Array.isArray(parsed.botFilter)) {
+          botFilter = parsed.botFilter as string | string[];
+        }
+      }
+    } catch {
+      return new Response(JSON.stringify({ ok: false, message: "Invalid JSON body." }), {
+        status: 400,
+        headers: noStore({ "content-type": "application/json" }),
+      });
+    }
+  } else {
+    const params = new URLSearchParams(bodyText);
+    channel = params.get("channel") ?? "";
+    target = params.get("target") ?? "";
+    botFilter = params.get("botFilter") ?? undefined;
+  }
+
+  const result = await createSubscription(
+    env.DB,
+    { channel, target, botFilter },
+    {
+      email: env.EMAIL,
+      peerIp: trustedIp ?? ip,
+      origin: CANONICAL_ORIGIN,
+    },
+  );
+
+  if (wantsJson) {
+    return new Response(JSON.stringify(result), {
+      status: result.statusCode,
+      headers: noStore({ "content-type": "application/json" }),
+    });
+  }
+
+  const heading = result.ok
+    ? result.channel === "webhook"
+      ? "Webhook activated"
+      : "Check your email"
+    : "Could not create subscription";
+  return new Response(
+    subscriptionResultPageHtml({
+      heading,
+      message: result.message,
+      ok: result.ok,
+      subscriptionResult: result,
+      build,
+    }),
+    {
+      status: result.statusCode,
+      headers: noStore({ "content-type": "text/html; charset=utf-8" }),
+    },
+  );
+}
+
+async function handleChangeConfirm(
+  db: D1Database,
+  token: string,
+  build?: BuildInfo,
+): Promise<Response> {
+  const res = await confirmSubscription(db, token);
+  if (!res.ok) {
+    return new Response(
+      subscriptionResultPageHtml({
+        heading: "Confirmation link invalid or already used",
+        message:
+          "This confirmation token is invalid, expired, or has already been confirmed. You can request a fresh subscription on /changes.",
+        ok: false,
+        build,
+      }),
+      { status: 404, headers: noStore({ "content-type": "text/html; charset=utf-8" }) },
+    );
+  }
+  const scopeDesc = res.botFilter ? `filtered to ${res.botFilter}` : "all verified bots";
+  return new Response(
+    subscriptionResultPageHtml({
+      heading: "Email subscription confirmed",
+      message: `Your alert subscription (${scopeDesc}) is now active. Every alert email includes a one-click unsubscribe link.`,
+      ok: true,
+      build,
+    }),
+    { status: 200, headers: noStore({ "content-type": "text/html; charset=utf-8" }) },
+  );
+}
+
+async function handleChangeUnsubscribe(
+  req: Request,
+  db: D1Database,
+  token: string,
+  build?: BuildInfo,
+): Promise<Response> {
+  const ok = await unsubscribeByToken(db, token);
+  const status = ok ? 200 : 404;
+  if (req.method === "POST") {
+    return new Response(JSON.stringify({ ok, unsubscribed: ok }), {
+      status,
+      headers: noStore({ "content-type": "application/json" }),
+    });
+  }
+  return new Response(
+    subscriptionResultPageHtml({
+      heading: ok ? "Unsubscribed" : "Unsubscribe link not found",
+      message: ok
+        ? "Your alert subscription has been deactivated. No further alerts will be sent."
+        : "This unsubscribe token is invalid or no longer recognized.",
+      ok,
+      build,
+    }),
+    { status, headers: noStore({ "content-type": "text/html; charset=utf-8" }) },
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Router
 // ---------------------------------------------------------------------------
@@ -1586,6 +1860,9 @@ function allowedMethodsFor(path: string): string[] | null {
     path === "/" ||
     path === "/about" ||
     path === "/about/" ||
+    path === "/changes" ||
+    path === "/changes/" ||
+    path === "/changes.xml" ||
     path === "/favicon.ico" ||
     path === "/reports" ||
     path === "/security" ||
@@ -1593,9 +1870,13 @@ function allowedMethodsFor(path: string): string[] | null {
     path === "/static/trace-live.js" ||
     path === "/api/traces" ||
     path === "/api/stats" ||
+    path === "/api/changes" ||
     path === "/api/security-probes"
   ) {
     return READ_METHODS;
+  }
+  if (path === "/api/subscriptions") {
+    return ["POST", "OPTIONS"];
   }
   if (path === "/traces" || path === "/traces/") return READ_METHODS;
   if (
@@ -1604,9 +1885,13 @@ function allowedMethodsFor(path: string): string[] | null {
     /^\/agent\/[^/]+$/.test(path) ||
     /^\/api\/agent\/[^/]+$/.test(path) ||
     /^\/og\/trace\/[^/]+\.svg$/.test(path) ||
-    /^\/og\/agent\/[^/]+\.svg$/.test(path)
+    /^\/og\/agent\/[^/]+\.svg$/.test(path) ||
+    /^\/changes\/confirm\/[^/]+$/.test(path)
   ) {
     return READ_METHODS;
+  }
+  if (/^\/changes\/unsubscribe\/[^/]+$/.test(path)) {
+    return ["GET", "HEAD", "POST", "OPTIONS"];
   }
   if (/^\/r\/[^/]+\/.+/.test(path) || /^\/r-disallowed\/[^/]+\/.+/.test(path)) {
     return PROBE_METHODS;
@@ -1652,6 +1937,8 @@ async function buildSitemap(db: D1Database, origin: string): Promise<string> {
   urls.push({ loc: `${origin}/`, priority: "1.0", lastmod: now });
   urls.push({ loc: `${origin}/traces`, priority: "0.9", lastmod: now });
   urls.push({ loc: `${origin}/reports`, priority: "0.8", lastmod: now });
+  urls.push({ loc: `${origin}/changes`, priority: "0.8", lastmod: now });
+  urls.push({ loc: `${origin}/changes.xml`, priority: "0.6", lastmod: now });
   urls.push({ loc: `${origin}/compare`, priority: "0.7", lastmod: now });
   urls.push({ loc: `${origin}/security`, priority: "0.7", lastmod: now });
   urls.push({ loc: `${origin}/about`, priority: "0.7", lastmod: now });
@@ -1856,6 +2143,20 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
   if (path === "/reports") {
     return await handleReports(req, env.DB, build, cacheVersion);
   }
+  if (path === "/changes" || path === "/changes/") {
+    return await handleChanges(req, env, build, cacheVersion);
+  }
+  if (path === "/changes.xml") {
+    return await handleChangesXml(req, env.DB, cacheVersion);
+  }
+  const confirmMatch = path.match(/^\/changes\/confirm\/([^/]+)$/);
+  if (confirmMatch) {
+    return await handleChangeConfirm(env.DB, confirmMatch[1], build);
+  }
+  const unsubMatch = path.match(/^\/changes\/unsubscribe\/([^/]+)$/);
+  if (unsubMatch) {
+    return await handleChangeUnsubscribe(req, env.DB, unsubMatch[1], build);
+  }
   if (path === "/security") {
     return await handleSecurity(req, env.DB, build, cacheVersion);
   }
@@ -1870,6 +2171,12 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
   }
   if (path === "/api/stats") {
     return await handleApiStats(req, env.DB, cacheVersion);
+  }
+  if (path === "/api/changes") {
+    return await handleApiChanges(req, env.DB, cacheVersion);
+  }
+  if (path === "/api/subscriptions") {
+    return await handleApiSubscriptions(req, env, ip, trustedPeerIp(ctx), build);
   }
   if (path === "/api/security-probes") {
     return await handleApiSecurityProbes(req, env.DB);
@@ -1903,7 +2210,8 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
     !path.startsWith("/r-disallowed/") &&
     !path.startsWith("/trace/") &&
     !path.startsWith("/agent/") &&
-    !path.startsWith("/og/")
+    !path.startsWith("/og/") &&
+    !path.startsWith("/changes/")
   ) {
     const secMatch = classifySecurityProbe(path, url.search);
     if (secMatch) {

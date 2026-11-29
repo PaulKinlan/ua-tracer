@@ -15,7 +15,7 @@ Live at uatracer.com, **Cloudflare Workers + Cloudflare D1** (`wrangler.jsonc`).
 The **entrypoint is `server.ts`** (exported `handler` + Cloudflare Worker `default` export with
 `fetch` and `scheduled`). All runtime Worker modules (`server.ts`, `storage.ts`,
 `bot-verification.ts`, `signals.ts`, `probes.ts`, `security-probes.ts`, `reports.ts`, `views.ts`,
-`crons.ts`, `backfill.ts`, `backfill-verified.ts`) are free of `node:*` imports so they bundle
+`crons.ts`, `changes.ts`, `backfill.ts`, `backfill-verified.ts`) are free of `node:*` imports so they bundle
 cleanly for Cloudflare Workers. Node-only SQLite/REST adapters live in `d1-client.ts` and CLI
 scripts live under `tools/` and `deploy-check.ts`. Every tracked top-level `.ts` module must appear
 in `map_one()` in `tools/fast-gate.sh` and in the table below (`tests/gate_mapping_test.ts`
@@ -31,13 +31,14 @@ enforces both):
 | `probes.ts`                           | Probe URL contract, memoized PNGs, CSS/JS/Wasm/Worker/module/manifest/Markdown/Speculation-Rules generators, `TRACE_LIVE_JS`, `PROBE_KINDS`.    |
 | `security-probes.ts`                  | Unknown-404 recon classifier (6 categories), burst-deduplicated D1 writer, hourly spike series, campaigns, CSV export, 30-day pruning.           |
 | `reports.ts`                          | Multi-filter trace queries, crawler capability heatmap, agent scorecards & comparisons, cohorts, ASN spoofing breakdown, daily rollups, CSV export. |
-| `views.ts`                            | Pure HTML + inline SVG rendering (`homepageHtml`, `tracesPageHtml`, `traceDetailHtml`, `reportsPageHtml`, `/security`, `/agent/*`, `/compare`, OG SVGs). |
-| `crons.ts`                            | Cloudflare Cron Trigger repair handler (`handleScheduledRepair`), rollup refresh, expired probe pruning, `/api/health` repair telemetry.         |
+| `views.ts`                            | Pure HTML + inline SVG rendering (`homepageHtml`, `tracesPageHtml`, `traceDetailHtml`, `reportsPageHtml`, `/changes`, `/security`, `/agent/*`, `/compare`, OG SVGs). |
+| `crons.ts`                            | Cloudflare Cron Trigger repair handler (`handleScheduledRepair`), rollup refresh, expired probe pruning, change detection dispatch, `/api/health` repair telemetry. |
+| `changes.ts`                          | Verified-bot capability change detector, Atom XML feed builder (`/changes.xml`), double-opt-in email (`send_email`) & SSRF-safe HMAC webhook subscriptions. Pure Worker code. |
 | `backfill.ts`                         | Recomputes trace stats & reconciles `ua_aggregates` in D1; imported by `crons.ts` and `tools/run-backfill.ts`.                                  |
 | `backfill-verified.ts`                | Re-tags traces with IPv4/IPv6 CIDR verdicts respecting explicit `ip_source` vs legacy Deno provenance; imported by `tools/run-backfill-verified.ts`.|
 | `deploy-check.ts`                     | Standalone deploy verification (`node deploy-check.ts`): samples `/api/health` for `CF_VERSION_METADATA.id`.                                      |
 | `vitest.config.ts`                    | Vitest runner configuration (Node environment, `tests/*_test.ts`).                                                                               |
-| `migrations/`                         | D1 SQL schema migrations (`0001_initial.sql`, `0002_rollups_and_signals.sql`).                                                                  |
+| `migrations/`                         | D1 SQL schema migrations (`0001_initial.sql`, `0002_rollups_and_signals.sql`, `0003_change_detector.sql`).                                    |
 | `tools/`                              | Gate dispatchers (`fast-gate.sh`, `full-gate.sh`, `check.conf`, `check-cmd.sh`), Deno KV export/SQL/verify scripts, CLI backfill runners, and `tools/prod-probe-loop.ts`. |
 | `tests/`                              | Vitest suites + `tests/testenv.ts` (hermetic `:memory:` SQLite D1 + fail-closed `globalThis.fetch` blocker).                                    |
 | `docs/`                               | Gate budgets & mapping ([docs/speed.md](docs/speed.md)) and Deno KV cutover runbook ([docs/cloudflare-migration.md](docs/cloudflare-migration.md)).|
@@ -54,7 +55,7 @@ enforces both):
 | Guards only | `npm run test:guards`                     | —              | When touching the gate, config, docs, or `THREAT_MODEL.md`.    |
 
 `npm run check:all` (`fmt:check` via Biome + `lint:check` via Biome + `tsc --noEmit`) runs in both
-tiers. The tiers run across 19 suite files: 2 gate guards, 16 code suites, 1 real-browser journey
+tiers. The tiers run across 20 suite files: 2 gate guards, 17 code suites, 1 real-browser journey
 plus `tests/testenv.ts`.
 
 `CHECK_CMD` in `tools/check.conf` is empty so `fleet-check` auto-detects `npm test` from
@@ -80,11 +81,12 @@ verifies all three):
 | `reports.ts`                                                                                                                                                       | `reports_test`, `http_test`, `scale_and_profiles_test`                                                          |
 | `views.ts`                                                                                                                                                         | `unit_views_test`, `unit_format_test`, `reports_test`, `http_test`                                              |
 | `crons.ts`                                                                                                                                                         | `cron_test`, `http_test`, `gate_mapping_test` (`/api/health` and scheduled repair contract)                     |
+| `changes.ts`                                                                                                                                                       | `changes_test`, `cron_test`, `unit_views_test`, `http_test`                                                     |
 | `backfill.ts`, `tools/run-backfill.ts`                                                                                                                             | `backfill_test`                                                                                                 |
 | `backfill-verified.ts`                                                                                                                                             | `backfill_verified_test`, `unit_bot_test`                                                                       |
 | `tools/run-backfill-verified.ts`                                                                                                                                   | `backfill_verified_test`                                                                                        |
 | `deploy-check.ts`                                                                                                                                                  | `deploy_check_test`                                                                                             |
-| `migrations/*`                                                                                                                                                     | `unit_keys_test`, `storage_behaviour_test`, `security_probes_test`, `reports_test`, `migration_test`            |
+| `migrations/*`                                                                                                                                                     | `unit_keys_test`, `storage_behaviour_test`, `security_probes_test`, `reports_test`, `migration_test`, `changes_test` |
 | `tools/migration-lib.ts`, `tools/deno-kv-to-d1.ts`, `tools/import-d1.ts`, `tools/verify-migration.ts`                                                              | `migration_test`                                                                                                |
 | `tools/prod-probe-loop.ts`, `tools/export-deno-kv.ts`                                                                                                              | `gate_mapping_test` (on-demand live scripts; excluded from all automated tiers)                                 |
 | `tests/<suite>.ts`                                                                                                                                                 | that suite (a changed browser suite runs the browser journey)                                                   |

@@ -2,6 +2,7 @@
 
 import { beforeEach, describe, expect, test } from "vitest";
 import type { BackfillResult } from "../backfill.ts";
+import { createSubscription, DAY_MS, V2_PROBE_INTRODUCED_AT_MS } from "../changes.ts";
 import {
   handleScheduledRepair,
   REPAIR_STALE_AFTER_MS,
@@ -269,5 +270,101 @@ describe("cron", () => {
     const healthz = (await healthzRes.json()) as typeof offPlatform;
     expect(healthz.commit).toBe("1234abc");
     expect(healthz.shortCommit).toBe("1234abc");
+  });
+
+  test("runRepairPass detects capability changes and dispatches email alerts while preserving RepairHealth shape", async () => {
+    const db = testDb();
+    const now = V2_PROBE_INTRODUCED_AT_MS + 40 * DAY_MS;
+
+    // Seed verified OAI-SearchBot baseline without js-ran and recent with js-ran
+    for (let i = 0; i < 4; i++) {
+      await seedTrace(
+        db,
+        {
+          id: `c-b-${i}`,
+          ts: now - (20 + i) * DAY_MS,
+          ua: "OAI-SearchBot/1.0",
+          ip: "20.15.133.1",
+          ipSource: "peer",
+          method: "GET",
+          headers: {},
+          verified: { bot: "OAI-SearchBot", status: "verified", note: "ok" },
+        },
+        {
+          id: `c-b-${i}`,
+          ts: now - (20 + i) * DAY_MS,
+          ua: "OAI-SearchBot/1.0",
+          ip: "20.15.133.1",
+          assetCount: 1,
+          jsRan: false,
+          kinds: ["css"],
+          verified: { bot: "OAI-SearchBot", status: "verified", note: "ok" },
+        },
+      );
+      await seedTrace(
+        db,
+        {
+          id: `c-r-${i}`,
+          ts: now - (1 + i) * DAY_MS,
+          ua: "OAI-SearchBot/1.0",
+          ip: "20.15.133.1",
+          ipSource: "peer",
+          method: "GET",
+          headers: {},
+          verified: { bot: "OAI-SearchBot", status: "verified", note: "ok" },
+        },
+        {
+          id: `c-r-${i}`,
+          ts: now - (1 + i) * DAY_MS,
+          ua: "OAI-SearchBot/1.0",
+          ip: "20.15.133.1",
+          assetCount: 2,
+          jsRan: true,
+          kinds: ["css", "js-ran"],
+          verified: { bot: "OAI-SearchBot", status: "verified", note: "ok" },
+        },
+      );
+    }
+
+    const sent: string[] = [];
+    const mockEmail = {
+      async send(msg: { subject: string; text?: string }) {
+        sent.push(msg.subject);
+      },
+    };
+    await createSubscription(
+      db,
+      { channel: "email", target: "ops@example.com" },
+      { email: mockEmail, now: now - 1000 },
+    );
+    await db.prepare("UPDATE change_subscriptions SET status = 'active'").run();
+    // Skip historical backfill so live cron detects the fresh capability change cleanly
+    await db
+      .prepare(
+        "INSERT INTO repair_status (id, status_json) VALUES ('changes_seeded', '{\"ts\":1}')",
+      )
+      .run();
+
+    const status = await runRepairPass(db, {
+      backfill: () => Promise.resolve(EMPTY_RESULT),
+      now: () => now,
+      log: () => {},
+      email: mockEmail,
+    });
+    expect(status.detectedChanges).toBeGreaterThanOrEqual(1);
+    expect(status.notifiedDeliveries).toBe(1);
+    expect(sent.length).toBe(2); // confirm + alert digest
+
+    const health = await repairHealth(db, { now: () => now, env: { UA_TRACER_CRON: "1" } });
+    expect(Object.keys(health).sort()).toEqual([
+      "ageMs",
+      "error",
+      "expected",
+      "lastRun",
+      "schedule",
+      "stale",
+      "status",
+      "unsettled",
+    ]);
   });
 });

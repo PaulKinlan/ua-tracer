@@ -2,6 +2,12 @@
 // repairs settled trace stats, prunes expired unsolicited & security probes,
 // records run evidence in D1, and drives /api/health's `repair` status.
 import { type BackfillResult, runBackfill } from "./backfill.ts";
+import {
+  detectCapabilityChanges,
+  dispatchChangeNotifications,
+  type EmailSenderBinding,
+  scanHistoricalChangesIfNeeded,
+} from "./changes.ts";
 import { refreshDailyRollups } from "./reports.ts";
 import { pruneExpiredSecurityProbes } from "./security-probes.ts";
 import { getRepairStatus, pruneExpiredProbes, setRepairStatus } from "./storage.ts";
@@ -25,6 +31,9 @@ export interface RepairStatus {
   prunedProbes?: number;
   prunedSecurityProbes?: number;
   rollupRows?: number;
+  historicalChanges?: number;
+  detectedChanges?: number;
+  notifiedDeliveries?: number;
   error?: string;
 }
 
@@ -49,6 +58,8 @@ export async function runRepairPass(
     backfill?: (db: D1Database) => Promise<BackfillResult>;
     now?: () => number;
     log?: (line: string) => void;
+    email?: EmailSenderBinding;
+    fetchImpl?: typeof fetch;
   } = {},
 ): Promise<RepairStatus> {
   const now = opts.now ?? (() => Date.now());
@@ -61,6 +72,13 @@ export async function runRepairPass(
     const rollups = await refreshDailyRollups(db, tsNow);
     const prunedProbes = await pruneExpiredProbes(db, tsNow);
     const prunedSecurityProbes = await pruneExpiredSecurityProbes(db, tsNow);
+    const historical = await scanHistoricalChangesIfNeeded(db, tsNow);
+    const detected = await detectCapabilityChanges(db, { now: tsNow });
+    const dispatched = await dispatchChangeNotifications(db, {
+      now: tsNow,
+      email: opts.email,
+      fetchImpl: opts.fetchImpl,
+    });
     status = {
       ts: tsNow,
       durationMs: Math.round(performance.now() - started),
@@ -74,6 +92,9 @@ export async function runRepairPass(
       prunedProbes,
       prunedSecurityProbes,
       rollupRows: rollups.traceRollupRows + rollups.securityRollupRows,
+      historicalChanges: historical.inserted,
+      detectedChanges: detected.inserted,
+      notifiedDeliveries: dispatched.emailsSent + dispatched.webhooksSent,
     };
   } catch (err) {
     status = {
@@ -147,11 +168,13 @@ export interface CronRunOutcome {
  * Gated on `UA_TRACER_CRON === "1"` so non-production workers skip scheduled runs.
  */
 export async function handleScheduledRepair(
-  env: { DB: D1Database; UA_TRACER_CRON?: string },
+  env: { DB: D1Database; UA_TRACER_CRON?: string; EMAIL?: EmailSenderBinding },
   opts: {
     backfill?: (db: D1Database) => Promise<BackfillResult>;
     now?: () => number;
     log?: (line: string) => void;
+    email?: EmailSenderBinding;
+    fetchImpl?: typeof fetch;
   } = {},
 ): Promise<CronRunOutcome> {
   if (env.UA_TRACER_CRON !== "1") {
@@ -160,7 +183,10 @@ export async function handleScheduledRepair(
       reason: `${REPAIR_ENV_VAR} is not 1 in this context (Production only)`,
     };
   }
-  const status = await runRepairPass(env.DB, opts);
+  const status = await runRepairPass(env.DB, {
+    ...opts,
+    email: opts.email ?? env.EMAIL,
+  });
   if (status.error || status.unsettled > 0) {
     throw new Error(
       `snapshot repair left ${status.unsettled} unsettled trace(s)${

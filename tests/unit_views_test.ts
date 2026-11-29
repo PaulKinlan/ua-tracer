@@ -926,6 +926,47 @@ describe("unit_views", () => {
         },
         byFamily: [
           {
+            slug: "googlebot",
+            label: "Googlebot",
+            traces: 10,
+            dark: 0,
+            light: 0,
+            narrow: 0,
+            wide: 0,
+            portrait: 0,
+            landscape: 0,
+            touch: 0,
+            fine: 0,
+            hover: 0,
+            reducedMotion: 0,
+            gamutP3: 0,
+            hdr: 0,
+            scriptingOn: 0,
+            scriptingOff: 0,
+            avif: 0,
+            webp: 0,
+            fallbackImg: 0,
+            dpr1x: 0,
+            dpr2x: 0,
+            printCss: 0,
+            printBg: 0,
+            cssHas: 0,
+            cssAnchor: 0,
+            cssScrollTimeline: 0,
+            mqTrap: 0,
+            videoPoster: 0,
+            videoSrc: 0,
+            ws: 0,
+            sse: 0,
+            fetchLater: 0,
+            pagehide: 0,
+            ping: 0,
+            harness: 0,
+            webmcpApi: 0,
+            webmcpTool: 0,
+            agentForm: 0,
+          },
+          {
             slug: "chrome-desktop",
             label: "Chrome<XSS>",
             traces: 4,
@@ -975,6 +1016,20 @@ describe("unit_views", () => {
     expect(reportsWithMedia).toContain("Chrome&lt;XSS&gt;");
     expect(reportsWithMedia).toContain("&quot;&lt;evil&gt;&quot;");
     expect(reportsWithMedia).not.toContain("<evil>");
+    expect(reportsWithMedia).toContain('id="media-env" class="heavy-section-deferred me-section"');
+    expect(reportsWithMedia).toContain('class="me-grid"');
+    expect(reportsWithMedia).toContain('class="me-split-bar"');
+    expect(reportsWithMedia).toContain('class="me-hints-body"');
+    expect(reportsWithMedia).toContain('class="me-bar-list"');
+    expect(reportsWithMedia).toContain('class="me-chip"');
+    expect(reportsWithMedia).toContain("Breakdown by agent family");
+    expect(reportsWithMedia).toContain('class="me-table"');
+    expect(reportsWithMedia).toContain('class="me-quiet-row"');
+    expect(reportsWithMedia).toContain('class="mono me-zero"');
+    // Active rows sort before quiet all-zero rows
+    expect(reportsWithMedia.indexOf("Chrome&lt;XSS&gt;")).toBeLessThan(
+      reportsWithMedia.indexOf('class="me-quiet-row"'),
+    );
 
     const about = aboutPageHtml();
     expect(about).toContain("Paul Kinlan");

@@ -42,8 +42,8 @@ JS?". It runs on Cloudflare Workers + Cloudflare D1 (live at uatracer.com):
   reports.ts:1495), daily rollups (`refreshDailyRollups`, reports.ts:1186), and CSV exports
   (`tracesToCsv`, reports.ts:699).
 - `views.ts` renders all HTML and dynamic `1200×630` OpenGraph SVG cards (`homepageHtml`,
-  views.ts:823; `aboutPageHtml`, views.ts:3622; `traceOgSvg`, views.ts:3466; `agentOgSvg`,
-  views.ts:3564); `probes.ts` generates probe assets and the external live-poller script
+  views.ts:883; `aboutPageHtml`, views.ts:3881; `traceOgSvg`, views.ts:3725; `agentOgSvg`,
+  views.ts:3823); `probes.ts` generates probe assets and the external live-poller script
   `TRACE_LIVE_JS` (probes.ts:639).
 - `crons.ts` runs the hourly D1 snapshot-repair & rollup pass via `handleScheduledRepair` (crons.ts:149)
   when `UA_TRACER_CRON` is enabled (wrangler.jsonc:14). `backfill.ts` / `backfill-verified.ts` are
@@ -97,7 +97,7 @@ Actors:
 - **Server-minted identifiers**: `shortId()` (storage.ts:556, `crypto.getRandomValues`, 12 bytes
   mapped onto a 62-char alphabet) and the per-trace secret minted beside it (`shortId`,
   storage.ts:556). Interpolating these into HTML or probe bodies is safe by construction.
-- **Server-owned constants in templates**: `KIND_LABEL` (views.ts:1521), badge classes,
+- **Server-owned constants in templates**: `KIND_LABEL` (views.ts:1581), badge classes,
   `INLINE_STYLE` (views.ts:187), fixed route templates, build commit SHAs validated via
   `parseGitCommit` (views.ts:135), and static `/static/trace-live.js`
   (`TRACE_LIVE_JS`, probes.ts:639). Only client-derived values need escaping (invariant I3).
@@ -235,10 +235,10 @@ Actors:
 
 - All client strings (UA, headers, Client Hints, probe paths, query filters, report/form bodies,
   security recon paths, Web Bot Auth notes, anomaly flags, baseline comparisons) pass through `escapeHtml`
-  (views.ts:78) across `traceDetailHtml` (views.ts:1867), `serverWaterfallSvg` (views.ts:1718),
-  `reportsPageHtml` (views.ts:2570), `securityPageHtml` (views.ts:2915), `agentPageHtml`
-  (views.ts:3137), `comparePageHtml` (views.ts:3331), `traceOgSvg` (views.ts:3466), and
-  `agentOgSvg` (views.ts:3564).
+  (views.ts:78) across `traceDetailHtml` (views.ts:1927), `serverWaterfallSvg` (views.ts:1778),
+  `reportsPageHtml` (views.ts:2829), `securityPageHtml` (views.ts:3174), `agentPageHtml`
+  (views.ts:3396), `comparePageHtml` (views.ts:3590), `traceOgSvg` (views.ts:3725), and
+  `agentOgSvg` (views.ts:3823).
 - Client-side live updates load only from static first-party `/static/trace-live.js` (`TRACE_LIVE_JS`,
   probes.ts:639) using DOM node text construction.
 
@@ -280,7 +280,7 @@ does the same shape recur at the next ingress?"**
   from wire headers (`clientHeaders`, storage.ts:62; `withEvidence`, storage.ts:961); annotations come
   only from `EVIDENCE_KEYS` (storage.ts:42).
 - **I3 — Escape HTML/SVG & neutralize CSV.** All untrusted strings go through `escapeHtml`
-  (views.ts:78) in HTML/SVG cards (`traceOgSvg`, views.ts:3466; `agentOgSvg`, views.ts:3564) and CSV
+  (views.ts:78) in HTML/SVG cards (`traceOgSvg`, views.ts:3725; `agentOgSvg`, views.ts:3823) and CSV
   formula escaping (`csvCell`, reports.ts:689; `securityProbesToCsv`, security-probes.ts:645).
 - **I4 — Unenumerable trace secrets.** Wrong/missing secrets on `/r/`, `speculation.json`, and
   `/r-disallowed/` return indistinguishable 404s via `storedSecret` (server.ts:567-575);

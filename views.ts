@@ -390,8 +390,11 @@ tr.pills-row:hover td { background: transparent; }
   .heat-4 { background: #2a6a30; color: #e6fae8; font-weight: 700; }
 }
 .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 1em; margin: 1em 0; }
-.stat-card { border: 1px solid var(--border); border-radius: 6px; padding: 0.8em 1em; background: var(--bg-secondary); }
-.stat-card h3 { margin-top: 0; font-size: 1.05em; }
+.stat-card { border: 1px solid var(--border); border-radius: 6px; padding: 1.05em 1.25em; background: var(--bg-secondary); min-inline-size: 0; }
+.stat-card h3 { margin: 0 0 0.55em; font-size: 1.05em; }
+.stat-card ul, .stat-card ol { padding-inline-start: 1.25em; margin-block: 0.4em 0; }
+.stat-card li { margin-block: 0.25em; }
+section[id] { scroll-margin-top: 1.25rem; }
 .site-nav { display: flex; justify-content: center; flex-wrap: wrap; gap: 0.45em; margin-top: 0.9em; }
 .site-nav a {
   display: inline-block; padding: 0.25em 0.8em; border: 1px solid var(--border);
@@ -446,8 +449,65 @@ tr.pills-row:hover td { background: transparent; }
 .js-bar-wrap { display: flex; align-items: center; gap: 0.5em; }
 .js-bar-track { flex: 1; height: 0.55em; border-radius: 999px; background: var(--bg-secondary); border: 1px solid var(--border); overflow: hidden; min-width: 48px; }
 .js-bar-fill { height: 100%; background: #2f855a; }
+.me-section { container-type: inline-size; margin-block: 2.2em 2em; padding-block-start: 0.25em; }
+.me-intro { color: var(--muted); font-size: 0.94em; margin-block: 0.2em 1.1em; }
+.me-grid { display: grid; grid-template-columns: 1fr; gap: 1em; margin-block: 1em 1.25em; }
+@media (min-width: 680px) { .me-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@supports (container-type: inline-size) {
+  @container (min-width: 640px) { .me-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @container (max-width: 639px) { .me-grid { grid-template-columns: 1fr; } }
+}
+.me-card { border: 1px solid var(--border); border-radius: 8px; padding: 1.15em 1.3em; background: var(--bg-secondary); min-inline-size: 0; display: flex; flex-direction: column; gap: 0.75em; }
+.me-card-head { display: flex; justify-content: space-between; align-items: baseline; gap: 0.5em; flex-wrap: wrap; border-bottom: 1px solid var(--border); padding-block-end: 0.5em; }
+.me-card-head h3 { margin: 0; font-size: 1.05em; }
+.me-card-meta { font-size: 0.78em; color: var(--muted); }
+.me-subhead { font-size: 0.72em; text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted); font-weight: 600; margin-block: 0.35em 0.1em; }
+.me-dl { display: flex; flex-direction: column; gap: 0; margin: 0; }
+.me-row { display: flex; justify-content: space-between; align-items: baseline; gap: 0.75em; padding-block: 0.36em; border-bottom: 1px dashed var(--border); font-size: 0.89em; }
+.me-row:last-child { border-bottom: none; padding-block-end: 0; }
+.me-row dt { color: var(--color); min-inline-size: 0; }
+.me-row dd { margin: 0; font-family: SFMono-Regular, Consolas, Menlo, monospace; font-size: 0.92em; font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--color); font-weight: 600; }
+.me-row dd .muted { font-weight: 400; }
+.me-row.is-zero dt, .me-row.is-zero dd { color: var(--muted); font-weight: 400; }
+.me-row.is-warn dd { color: #92400e; }
+.me-split { display: flex; flex-direction: column; gap: 0.3em; padding-block: 0.2em 0.35em; }
+.me-split-head { display: flex; justify-content: space-between; align-items: baseline; gap: 0.5em; font-size: 0.84em; }
+.me-split-bar { display: flex; height: 0.55em; border-radius: 999px; overflow: hidden; background: var(--background); border: 1px solid var(--border); }
+.me-seg-a { background: #1a56b0; }
+.me-seg-b { background: #2f855a; }
+.me-seg-c { background: #c97a16; }
+.me-split-legend { display: flex; flex-wrap: wrap; gap: 0.35em 0.9em; font-size: 0.78em; color: var(--muted); font-variant-numeric: tabular-nums; }
+.me-dot { display: inline-block; width: 0.6em; height: 0.6em; border-radius: 999px; margin-inline-end: 0.3em; vertical-align: baseline; }
+.me-hints-body { display: grid; grid-template-columns: 1fr; gap: 1.25em; }
+@media (min-width: 680px) { .me-hints-body { grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); } }
+@supports (container-type: inline-size) {
+  @container (min-width: 640px) { .me-hints-body { grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); } }
+  @container (max-width: 639px) { .me-hints-body { grid-template-columns: 1fr; } }
+}
+.me-bar-list { display: flex; flex-direction: column; gap: 0.42em; }
+.me-bar-row { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(60px, 1fr) auto; gap: 0.6em; align-items: center; font-size: 0.84em; }
+.me-bar-row code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.me-bar-track { height: 0.5em; border-radius: 999px; background: var(--background); border: 1px solid var(--border); overflow: hidden; }
+.me-bar-fill { height: 100%; background: #1a56b0; }
+.me-chip-group { display: flex; flex-direction: column; gap: 0.6em; }
+.me-chip-row { display: flex; flex-direction: column; gap: 0.25em; }
+.me-chip-label { font-size: 0.76em; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); font-weight: 600; }
+.me-chips { display: flex; flex-wrap: wrap; gap: 0.35em; }
+.me-chip { display: inline-flex; align-items: center; gap: 0.35em; padding: 0.18em 0.55em; border-radius: 999px; border: 1px solid var(--border); background: var(--background); font-size: 0.82em; }
+.me-chip code { background: transparent; padding: 0; font-size: 0.95em; }
+.me-chip .mono { color: var(--muted); font-size: 0.88em; }
+.me-table-head { margin-block: 1.4em 0.35em; }
+.me-table-head h3 { margin: 0 0 0.2em; font-size: 1.15em; }
+.me-table th.me-group-th { text-align: center; border-bottom: 1px solid var(--border); background: var(--bg-secondary); font-size: 0.7em; padding-block: 0.4em; }
+.me-table th, .me-table td { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.me-table td.me-zero { color: var(--muted); opacity: 0.55; }
+.me-table tr.me-quiet-row td:first-child { opacity: 0.82; }
 @media (prefers-color-scheme: dark) {
   .js-bar-fill { background: #4ade80; }
+  .me-row.is-warn dd { color: #fcd34d; }
+  .me-seg-a, .me-bar-fill { background: #8ab4f8; }
+  .me-seg-b { background: #4ade80; }
+  .me-seg-c { background: #f59e0b; }
   .badge.anomaly { background: #3b2a08; color: #fcd34d; border-color: #92600a; }
   .progress-fill { background: #8ab4f8; }
   .delta-pos { color: #9cd4a1; }
@@ -2443,109 +2503,308 @@ function pctCountStr(count: number, total: number): string {
   return `${count} (${pct}%)`;
 }
 
-function hintTopItems(label: string, items: Array<{ value: string; count: number }>): string {
+function meRow(
+  labelHtml: string,
+  valueHtml: string,
+  opts?: { zero?: boolean; warn?: boolean },
+): string {
+  const cls = ["me-row", opts?.zero ? "is-zero" : "", opts?.warn ? "is-warn" : ""]
+    .filter(Boolean)
+    .join(" ");
+  return `<div class="${cls}"><dt>${labelHtml}</dt><dd>${valueHtml}</dd></div>`;
+}
+
+function meSplitBar(
+  titleHtml: string,
+  segments: Array<{ label: string; count: number; cls: string }>,
+): string {
+  const total = segments.reduce((sum, s) => sum + s.count, 0);
+  const barSegs =
+    total > 0
+      ? segments
+          .filter((s) => s.count > 0)
+          .map((s) => {
+            const pct = ((s.count / total) * 100).toFixed(1);
+            return `<span class="${s.cls}" style="width:${pct}%" title="${escapeHtml(s.label)}: ${s.count} (${pct}%)"></span>`;
+          })
+          .join("")
+      : "";
+  const legend = segments
+    .map((s) => {
+      const pct = total > 0 ? ` (${Math.round((s.count / total) * 100)}%)` : "";
+      return `<span><span class="me-dot ${s.cls}"></span>${escapeHtml(s.label)} <strong>${s.count}</strong>${pct}</span>`;
+    })
+    .join("");
+  return `<div class="me-split">
+  <div class="me-split-head"><span>${titleHtml}</span><span class="mono muted">n=${total}</span></div>
+  <div class="me-split-bar" role="presentation">${barSegs}</div>
+  <div class="me-split-legend">${legend}</div>
+</div>`;
+}
+
+function hintChipGroup(label: string, items: Array<{ value: string; count: number }>): string {
   if (!items.length) return "";
-  const formatted = items
-    .map((i) => `<code>${escapeHtml(i.value)}</code> <span class="mono">(${i.count})</span>`)
-    .join(", ");
-  return `<li><strong>${escapeHtml(label)}:</strong> ${formatted}</li>`;
+  const chips = items
+    .map(
+      (i) =>
+        `<span class="me-chip"><code>${escapeHtml(i.value)}</code><span class="mono">${i.count}</span></span>`,
+    )
+    .join("");
+  return `<div class="me-chip-row"><span class="me-chip-label">${escapeHtml(label)}</span><div class="me-chips">${chips}</div></div>`;
+}
+
+function meCell(parts: number[]): string {
+  const isZero = parts.every((n) => n === 0);
+  return `<td class="mono${isZero ? " me-zero" : ""}">${parts.join("/")}</td>`;
 }
 
 function renderMediaEnvSection(mediaEnv?: MediaEnvironmentBreakdown): string {
   if (!mediaEnv) return "";
   const base = Math.max(mediaEnv.cssTraces, 0);
   const all = Math.max(mediaEnv.totalTraces, 0);
+  const cssPct = all > 0 ? Math.round((base / all) * 100) : 0;
   const ch = mediaEnv.clientHints;
-  const chHeaderItems = ch.headerCounts
+
+  const kpiStrip = `<div class="kpi-grid" aria-label="Environment &amp; capability summary">
+  <div class="kpi-card">
+    <span class="kpi-label">CSS-capable traces</span>
+    <span class="kpi-val">${base.toLocaleString()}</span>
+    <span class="muted" style="font-size:0.8em">${cssPct}% of ${all.toLocaleString()} traces</span>
+  </div>
+  <div class="kpi-card">
+    <span class="kpi-label">Color scheme</span>
+    <span class="kpi-val">${mediaEnv.colorScheme.dark} / ${mediaEnv.colorScheme.light}</span>
+    <span class="muted" style="font-size:0.8em">dark / light (<code>prefers-color-scheme</code>)</span>
+  </div>
+  <div class="kpi-card">
+    <span class="kpi-label">Client Hints sent</span>
+    <span class="kpi-val">${ch.tracesWithAnyHint.toLocaleString()}</span>
+    <span class="muted" style="font-size:0.8em">of ${ch.sampledTraces} sampled traces</span>
+  </div>
+  <div class="kpi-card">
+    <span class="kpi-label">WebMCP &amp; actuation</span>
+    <span class="kpi-val">${mediaEnv.agentActuation.webmcpApi} <span style="font-size:0.65em;font-weight:400">API</span></span>
+    <span class="muted" style="font-size:0.8em">${mediaEnv.agentActuation.harness} harness &middot; ${mediaEnv.agentActuation.webmcpTool} tool &middot; ${mediaEnv.agentActuation.agentForm} form</span>
+  </div>
+</div>`;
+
+  const cardColorA11y = `<div class="me-card">
+  <div class="me-card-head">
+    <h3>Color scheme &amp; accessibility</h3>
+    <span class="me-card-meta">n=${base} CSS traces</span>
+  </div>
+  ${meSplitBar("<code>prefers-color-scheme</code>", [
+    { label: "Dark", count: mediaEnv.colorScheme.dark, cls: "me-seg-a" },
+    { label: "Light", count: mediaEnv.colorScheme.light, cls: "me-seg-b" },
+  ])}
+  <dl class="me-dl">
+    ${meRow("Reduced motion", escapeHtml(pctCountStr(mediaEnv.preferences.reducedMotion, base)), { zero: mediaEnv.preferences.reducedMotion === 0 })}
+    ${meRow("High contrast", escapeHtml(pctCountStr(mediaEnv.preferences.contrastMore, base)), { zero: mediaEnv.preferences.contrastMore === 0 })}
+    ${meRow("Reduced transparency", escapeHtml(pctCountStr(mediaEnv.preferences.reducedTransparency, base)), { zero: mediaEnv.preferences.reducedTransparency === 0 })}
+    ${meRow("Forced / Inverted colors", `${mediaEnv.preferences.forcedColors} / ${mediaEnv.preferences.invertedColors}`, { zero: mediaEnv.preferences.forcedColors === 0 && mediaEnv.preferences.invertedColors === 0 })}
+    ${meRow("Reduced data (<code>prefers-reduced-data</code>)", String(mediaEnv.preferences.reducedData), { zero: mediaEnv.preferences.reducedData === 0 })}
+  </dl>
+</div>`;
+
+  const cardViewportInput = `<div class="me-card">
+  <div class="me-card-head">
+    <h3>Viewport, input &amp; display</h3>
+    <span class="me-card-meta">CSS Level 4/5 queries</span>
+  </div>
+  ${meSplitBar("Viewport width (&le;600px vs &gt;600px)", [
+    { label: "Narrow", count: mediaEnv.viewport.narrow, cls: "me-seg-a" },
+    { label: "Wide", count: mediaEnv.viewport.wide, cls: "me-seg-b" },
+  ])}
+  ${meSplitBar("Orientation", [
+    { label: "Portrait", count: mediaEnv.viewport.portrait, cls: "me-seg-a" },
+    { label: "Landscape", count: mediaEnv.viewport.landscape, cls: "me-seg-b" },
+  ])}
+  <dl class="me-dl">
+    ${meRow("Pointer (fine / coarse)", `${mediaEnv.pointer.fine} / ${mediaEnv.pointer.coarse}`, { zero: mediaEnv.pointer.fine === 0 && mediaEnv.pointer.coarse === 0 })}
+    ${meRow("Hover capable (<code>hover: hover</code>)", String(mediaEnv.pointer.hover), { zero: mediaEnv.pointer.hover === 0 })}
+    ${meRow("P3 color gamut / HDR display", `${mediaEnv.display.gamutP3} / ${mediaEnv.display.hdr}`, { zero: mediaEnv.display.gamutP3 === 0 && mediaEnv.display.hdr === 0 })}
+    ${meRow("CSS <code>scripting</code> (enabled / none)", `${mediaEnv.display.scriptingEnabled} / ${mediaEnv.display.scriptingNone}`, { zero: mediaEnv.display.scriptingEnabled === 0 && mediaEnv.display.scriptingNone === 0 })}
+    ${meRow("Standalone PWA display", String(mediaEnv.display.standalone), { zero: mediaEnv.display.standalone === 0 })}
+  </dl>
+</div>`;
+
+  const cardCodecsCss = `<div class="me-card">
+  <div class="me-card-head">
+    <h3>Image codecs, DPR &amp; CSS engine</h3>
+    <span class="me-card-meta">Negotiation &amp; <code>@supports</code></span>
+  </div>
+  ${meSplitBar("<code>&lt;picture&gt;</code> codec selection", [
+    { label: "AVIF", count: mediaEnv.imageFormats.avif, cls: "me-seg-b" },
+    { label: "WebP", count: mediaEnv.imageFormats.webp, cls: "me-seg-a" },
+    { label: "Fallback", count: mediaEnv.imageFormats.fallback, cls: "me-seg-c" },
+  ])}
+  ${meSplitBar("<code>srcset</code> DPR", [
+    { label: "1x", count: mediaEnv.dpr.dpr1x, cls: "me-seg-a" },
+    { label: "2x", count: mediaEnv.dpr.dpr2x, cls: "me-seg-b" },
+  ])}
+  <dl class="me-dl">
+    ${meRow("<code>@supports :has()</code>", String(mediaEnv.cssEngine.cssHas), { zero: mediaEnv.cssEngine.cssHas === 0 })}
+    ${meRow("<code>@supports (anchor-name: --a)</code>", String(mediaEnv.cssEngine.cssAnchor), { zero: mediaEnv.cssEngine.cssAnchor === 0 })}
+    ${meRow("<code>@supports (animation-timeline: scroll())</code>", String(mediaEnv.cssEngine.cssScrollTimeline), { zero: mediaEnv.cssEngine.cssScrollTimeline === 0 })}
+    ${meRow("Print CSS / <code>@import</code> / Print BG", `${mediaEnv.cssEngine.printCss} / ${mediaEnv.cssEngine.importPrint} / ${mediaEnv.cssEngine.printBg}`, { zero: mediaEnv.cssEngine.printCss === 0 && mediaEnv.cssEngine.importPrint === 0 && mediaEnv.cssEngine.printBg === 0 })}
+    ${meRow("<code>@media not all</code> scraper trap", String(mediaEnv.cssEngine.mqTrap), { zero: mediaEnv.cssEngine.mqTrap === 0, warn: mediaEnv.cssEngine.mqTrap > 0 })}
+  </dl>
+</div>`;
+
+  const cardMediaActuation = `<div class="me-card">
+  <div class="me-card-head">
+    <h3>Media, realtime &amp; agent actuation</h3>
+    <span class="me-card-meta">Runtime &amp; WebMCP</span>
+  </div>
+  <span class="me-subhead">Media &amp; navigation</span>
+  <dl class="me-dl">
+    ${meRow("Video poster / MP4 / WebVTT", `${mediaEnv.mediaAndProto.videoPoster} / ${mediaEnv.mediaAndProto.videoSrc} / ${mediaEnv.mediaAndProto.videoTrack}`, { zero: mediaEnv.mediaAndProto.videoPoster === 0 && mediaEnv.mediaAndProto.videoSrc === 0 && mediaEnv.mediaAndProto.videoTrack === 0 })}
+    ${meRow("SVG <code>&lt;image&gt;</code> / 302 redirect follow", `${mediaEnv.mediaAndProto.svgImg} / ${mediaEnv.mediaAndProto.redirectFollow}`, { zero: mediaEnv.mediaAndProto.svgImg === 0 && mediaEnv.mediaAndProto.redirectFollow === 0 })}
+    ${meRow("<code>&lt;a ping&gt;</code> beacon", String(mediaEnv.mediaAndProto.ping), { zero: mediaEnv.mediaAndProto.ping === 0 })}
+  </dl>
+  <span class="me-subhead">Realtime &amp; lifecycle</span>
+  <dl class="me-dl">
+    ${meRow("WebSocket upgrade / SSE stream", `${mediaEnv.mediaAndProto.ws} / ${mediaEnv.mediaAndProto.sse}`, { zero: mediaEnv.mediaAndProto.ws === 0 && mediaEnv.mediaAndProto.sse === 0 })}
+    ${meRow("<code>fetchLater()</code> / <code>pagehide</code>", `${mediaEnv.mediaAndProto.fetchLater} / ${mediaEnv.mediaAndProto.pagehide}`, { zero: mediaEnv.mediaAndProto.fetchLater === 0 && mediaEnv.mediaAndProto.pagehide === 0 })}
+  </dl>
+  <span class="me-subhead">Agent &amp; WebMCP</span>
+  <dl class="me-dl">
+    ${meRow("Automation harness detected", String(mediaEnv.agentActuation.harness), { zero: mediaEnv.agentActuation.harness === 0 })}
+    ${meRow("WebMCP <code>modelContext</code> API exposed", String(mediaEnv.agentActuation.webmcpApi), { zero: mediaEnv.agentActuation.webmcpApi === 0 })}
+    ${meRow("WebMCP tool invoked / Agent form", `${mediaEnv.agentActuation.webmcpTool} / ${mediaEnv.agentActuation.agentForm}`, { zero: mediaEnv.agentActuation.webmcpTool === 0 && mediaEnv.agentActuation.agentForm === 0 })}
+  </dl>
+</div>`;
+
+  const maxHeaderCount = ch.headerCounts.length
+    ? Math.max(...ch.headerCounts.slice(0, 12).map((h) => h.count), 1)
+    : 1;
+  const chBars = ch.headerCounts
     .slice(0, 12)
-    .map(
-      (h) => `<li><code>${escapeHtml(h.header)}</code>: <span class="mono">${h.count}</span></li>`,
-    )
+    .map((h) => {
+      const pct = Math.max(4, Math.round((h.count / maxHeaderCount) * 100));
+      return `<div class="me-bar-row">
+  <code title="${escapeHtml(h.header)}">${escapeHtml(h.header)}</code>
+  <div class="me-bar-track" aria-hidden="true"><div class="me-bar-fill" style="width:${pct}%"></div></div>
+  <span class="mono">${h.count}</span>
+</div>`;
+    })
     .join("");
-  const chTopValues = [
-    hintTopItems("Platforms", ch.topPlatforms),
-    hintTopItems("Arch", ch.topArchs),
-    hintTopItems("Form Factors", ch.topFormFactors),
-    hintTopItems("Color Scheme", ch.topColorSchemes),
-    hintTopItems("DPR", ch.topDprs),
-    hintTopItems("Device Memory", ch.topMemories),
-    hintTopItems("ECT", ch.topEcts),
+  const chChips = [
+    hintChipGroup("Platforms", ch.topPlatforms),
+    hintChipGroup("Arch", ch.topArchs),
+    hintChipGroup("Form Factors", ch.topFormFactors),
+    hintChipGroup("Color Scheme", ch.topColorSchemes),
+    hintChipGroup("DPR", ch.topDprs),
+    hintChipGroup("Device Memory", ch.topMemories),
+    hintChipGroup("ECT", ch.topEcts),
   ]
     .filter(Boolean)
     .join("");
 
-  const familyRows = mediaEnv.byFamily
-    .map(
-      (f) => `<tr>
+  const clientHintsCard = `<div class="me-card">
+  <div class="me-card-head">
+    <h3>Client Hints (<code>Sec-CH-*</code>)</h3>
+    <span class="me-card-meta">${ch.tracesWithAnyHint} of ${ch.sampledTraces} sampled traces &middot; ${all.toLocaleString()} window total</span>
+  </div>
+  ${
+    chBars || chChips
+      ? `<div class="me-hints-body">
+    <div>${chBars ? `<div class="me-bar-list">${chBars}</div>` : '<p class="empty">No Client Hint headers recorded.</p>'}</div>
+    <div>${chChips ? `<div class="me-chip-group">${chChips}</div>` : '<p class="empty">No parsed Client Hint values recorded.</p>'}</div>
+  </div>`
+      : '<p class="empty" style="margin:0">No <code>Sec-CH-*</code> headers observed in this time window.</p>'
+  }
+</div>`;
+
+  const isFamilyActive = (f: MediaEnvironmentBreakdown["byFamily"][number]): boolean =>
+    f.dark +
+      f.light +
+      f.narrow +
+      f.wide +
+      f.fine +
+      f.touch +
+      f.hover +
+      f.avif +
+      f.webp +
+      f.fallbackImg +
+      f.dpr1x +
+      f.dpr2x +
+      f.cssHas +
+      f.cssAnchor +
+      f.printCss +
+      f.mqTrap +
+      f.videoSrc +
+      f.ws +
+      f.sse +
+      f.fetchLater +
+      f.pagehide +
+      f.harness +
+      f.webmcpApi +
+      f.webmcpTool +
+      f.agentForm >
+    0;
+
+  const sortedFamilies = [
+    ...mediaEnv.byFamily.filter(isFamilyActive),
+    ...mediaEnv.byFamily.filter((f) => !isFamilyActive(f)),
+  ];
+  const familyRows = sortedFamilies
+    .map((f) => {
+      const quiet = !isFamilyActive(f);
+      return `<tr${quiet ? ' class="me-quiet-row"' : ""}>
   <td><a href="/agent/${escapeHtml(encodeURIComponent(f.slug))}"><strong>${escapeHtml(f.label)}</strong></a></td>
   <td class="mono">${f.traces}</td>
-  <td class="mono">${f.dark}/${f.light}</td>
-  <td class="mono">${f.narrow}/${f.wide}</td>
-  <td class="mono">${f.portrait}/${f.landscape}</td>
-  <td class="mono">${f.touch}/${f.fine}/${f.hover}</td>
-  <td class="mono">${f.avif}/${f.webp}/${f.fallbackImg}</td>
-  <td class="mono">${f.dpr1x}/${f.dpr2x}</td>
-  <td class="mono">${f.cssHas}/${f.cssAnchor}/${f.printCss}/${f.mqTrap}</td>
-  <td class="mono">${f.videoSrc}/${f.ws}/${f.sse}/${f.fetchLater}/${f.pagehide}</td>
-  <td class="mono">${f.harness}/${f.webmcpApi}/${f.webmcpTool}/${f.agentForm}</td>
-</tr>`,
-    )
+  ${meCell([f.dark, f.light])}
+  ${meCell([f.narrow, f.wide])}
+  ${meCell([f.fine, f.touch, f.hover])}
+  ${meCell([f.avif, f.webp, f.fallbackImg])}
+  ${meCell([f.dpr1x, f.dpr2x])}
+  ${meCell([f.cssHas, f.cssAnchor, f.printCss, f.mqTrap])}
+  ${meCell([f.videoSrc, f.ws, f.sse])}
+  ${meCell([f.fetchLater, f.pagehide])}
+  ${meCell([f.harness, f.webmcpApi, f.webmcpTool, f.agentForm])}
+</tr>`;
+    })
     .join("\n");
 
-  return `<section id="media-env" class="heavy-section-deferred">
+  return `<section id="media-env" class="heavy-section-deferred me-section">
 <h2>CSS media queries, viewport, Client Hints &amp; agent actuation</h2>
-<p>Observed across <strong>${mediaEnv.totalTraces}</strong> trace(s) (<strong>${mediaEnv.cssTraces}</strong> parsed CSS).</p>
-<div class="grid-2">
-  <div class="stat-card">
-    <h3>Color scheme &amp; accessibility preferences</h3>
-    <ul>
-      <li>Dark mode (<code>prefers-color-scheme: dark</code>): <span class="mono">${pctCountStr(mediaEnv.colorScheme.dark, base)}</span></li>
-      <li>Light mode (<code>prefers-color-scheme: light</code>): <span class="mono">${pctCountStr(mediaEnv.colorScheme.light, base)}</span></li>
-      <li>Reduced motion: <span class="mono">${pctCountStr(mediaEnv.preferences.reducedMotion, base)}</span></li>
-      <li>High contrast: <span class="mono">${pctCountStr(mediaEnv.preferences.contrastMore, base)}</span></li>
-      <li>Reduced transparency: <span class="mono">${pctCountStr(mediaEnv.preferences.reducedTransparency, base)}</span></li>
-      <li>Forced colors / Inverted colors: <span class="mono">${mediaEnv.preferences.forcedColors} / ${mediaEnv.preferences.invertedColors}</span></li>
-      <li>Reduced data: <span class="mono">${mediaEnv.preferences.reducedData}</span></li>
-    </ul>
-  </div>
-  <div class="stat-card">
-    <h3>Viewport, orientation, pointer &amp; display</h3>
-    <ul>
-      <li>Viewport narrow (&le;600px) / wide (&gt;600px): <span class="mono">${mediaEnv.viewport.narrow} / ${mediaEnv.viewport.wide}</span></li>
-      <li>Orientation portrait / landscape: <span class="mono">${mediaEnv.viewport.portrait} / ${mediaEnv.viewport.landscape}</span></li>
-      <li>Pointer coarse / fine / hover: <span class="mono">${mediaEnv.pointer.coarse} / ${mediaEnv.pointer.fine} / ${mediaEnv.pointer.hover}</span></li>
-      <li>P3 color gamut / HDR: <span class="mono">${mediaEnv.display.gamutP3} / ${mediaEnv.display.hdr}</span></li>
-      <li>CSS <code>scripting: enabled</code> / <code>none</code>: <span class="mono">${mediaEnv.display.scriptingEnabled} / ${mediaEnv.display.scriptingNone}</span></li>
-      <li>Standalone PWA mode: <span class="mono">${mediaEnv.display.standalone}</span></li>
-    </ul>
-  </div>
-  <div class="stat-card">
-    <h3>Image codecs, DPR, print &amp; <code>@supports</code></h3>
-    <ul>
-      <li><code>&lt;picture&gt;</code> AVIF / WebP / Fallback: <span class="mono">${mediaEnv.imageFormats.avif} / ${mediaEnv.imageFormats.webp} / ${mediaEnv.imageFormats.fallback}</span></li>
-      <li><code>srcset</code> DPR 1x / 2x: <span class="mono">${mediaEnv.dpr.dpr1x} / ${mediaEnv.dpr.dpr2x}</span></li>
-      <li><code>@supports :has()</code> / <code>anchor-name</code> / <code>scroll()</code>: <span class="mono">${mediaEnv.cssEngine.cssHas} / ${mediaEnv.cssEngine.cssAnchor} / ${mediaEnv.cssEngine.cssScrollTimeline}</span></li>
-      <li>Print CSS / <code>@import print</code> / Print BG: <span class="mono">${mediaEnv.cssEngine.printCss} / ${mediaEnv.cssEngine.importPrint} / ${mediaEnv.cssEngine.printBg}</span></li>
-      <li><code>@media not all</code> scraper trap: <span class="mono">${mediaEnv.cssEngine.mqTrap}</span></li>
-    </ul>
-  </div>
-  <div class="stat-card">
-    <h3>Media, realtime, agent actuation &amp; <code>Sec-CH-*</code> Hints</h3>
-    <ul>
-      <li>Video poster / MP4 / WebVTT / SVG &lt;image&gt;: <span class="mono">${mediaEnv.mediaAndProto.videoPoster} / ${mediaEnv.mediaAndProto.videoSrc} / ${mediaEnv.mediaAndProto.videoTrack} / ${mediaEnv.mediaAndProto.svgImg}</span></li>
-      <li>302 follow / WebSocket / SSE: <span class="mono">${mediaEnv.mediaAndProto.redirectFollow} / ${mediaEnv.mediaAndProto.ws} / ${mediaEnv.mediaAndProto.sse}</span></li>
-      <li><code>fetchLater</code> / <code>pagehide</code> / <code>&lt;a ping&gt;</code>: <span class="mono">${mediaEnv.mediaAndProto.fetchLater} / ${mediaEnv.mediaAndProto.pagehide} / ${mediaEnv.mediaAndProto.ping}</span></li>
-      <li>Harness / WebMCP API / WebMCP Tool / Agent Form: <span class="mono">${mediaEnv.agentActuation.harness} / ${mediaEnv.agentActuation.webmcpApi} / ${mediaEnv.agentActuation.webmcpTool} / ${mediaEnv.agentActuation.agentForm}</span></li>
-      <li>Traces sending Client Hints (sampled n=${ch.sampledTraces}, total=${all}): <span class="mono">${ch.tracesWithAnyHint}</span></li>
-    </ul>
-    ${chHeaderItems ? `<p style="margin-top:0.5em"><strong>Top Client Hint headers:</strong></p><ul>${chHeaderItems}</ul>` : ""}
-    ${chTopValues ? `<ul>${chTopValues}</ul>` : ""}
-  </div>
+<p class="me-intro">Observed across <strong>${all.toLocaleString()}</strong> trace(s) in this window (<strong>${base.toLocaleString()}</strong> parsed CSS &amp; subresources).</p>
+${kpiStrip}
+<div class="me-grid">
+  ${cardColorA11y}
+  ${cardViewportInput}
+  ${cardCodecsCss}
+  ${cardMediaActuation}
 </div>
+${clientHintsCard}
 ${
-  mediaEnv.byFamily.length
-    ? `<div class="scrollx"><table>
-<thead><tr><th scope="col">Agent Family</th><th scope="col">Traces</th><th scope="col">D/L</th><th scope="col">N/W</th><th scope="col">Port/Land</th><th scope="col">C/F/Hov</th><th scope="col">AVIF/WebP/FB</th><th scope="col">1x/2x</th><th scope="col">:has/Anc/Prt/Trap</th><th scope="col">Vid/WS/SSE/FL/PH</th><th scope="col">Hrn/MCP/Tool/Frm</th></tr></thead>
+  sortedFamilies.length
+    ? `<div class="me-table-head">
+  <h3>Breakdown by agent family</h3>
+  <p class="muted" style="font-size:0.85em;margin:0">Slash-separated counts per family; families with observed signal appear first and zero cells are dimmed.</p>
+</div>
+<div class="scrollx"><table class="me-table">
+<thead>
+  <tr>
+    <th scope="col" rowspan="2">Agent Family</th>
+    <th scope="col" rowspan="2">Traces</th>
+    <th scope="colgroup" colspan="3" class="me-group-th">Environment</th>
+    <th scope="colgroup" colspan="3" class="me-group-th">Media &amp; CSS</th>
+    <th scope="colgroup" colspan="3" class="me-group-th">Realtime &amp; Agents</th>
+  </tr>
+  <tr>
+    <th scope="col" title="Dark / Light color scheme">Dark/Light</th>
+    <th scope="col" title="Narrow (&lt;=600px) / Wide (&gt;600px) viewport">Nar/Wide</th>
+    <th scope="col" title="Fine / Coarse / Hover pointer">F/C/Hov</th>
+    <th scope="col" title="AVIF / WebP / Fallback image">AVIF/WebP/FB</th>
+    <th scope="col" title="DPR 1x / 2x">1x/2x</th>
+    <th scope="col" title=":has() / anchor-name / Print CSS / not-all trap">:has/Anc/Prt/Trap</th>
+    <th scope="col" title="MP4 Video / WebSocket / SSE">Vid/WS/SSE</th>
+    <th scope="col" title="fetchLater / pagehide beacon">FL/PH</th>
+    <th scope="col" title="Harness / WebMCP API / WebMCP Tool / Agent Form">Hrn/API/Tool/Frm</th>
+  </tr>
+</thead>
 <tbody>${familyRows}</tbody>
 </table></div>`
     : ""

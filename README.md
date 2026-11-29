@@ -94,6 +94,8 @@ Claude-SearchBot, Applebot, PerplexityBot, and Perplexity-User**.
   - `/api/traces` — paginated filtered trace query (`&format=csv` returns formula-safe CSV).
   - `/api/trace/{id}` — trace record + hits as JSON (with `secret` stripped and headers redacted).
   - `/api/stats` — full analytics snapshot JSON backing `/reports`.
+  - `/api/drift` — Bot Drift Watchlist JSON comparing verified bot capability rates in the last 7 days vs the prior 30-day baseline (day -37 to day -7).
+  - `/drift.xml` — Atom 1.0 XML feed of notable verified bot capability shifts in the Bot Drift Watchlist.
   - `/api/security-probes` — recon probe summary + recent deduplicated scanner buckets.
   - `/api/health` — `{ ok, ts, build, repair }` (`CF_VERSION_METADATA.id` + cron health).
 

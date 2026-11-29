@@ -627,6 +627,7 @@ export function pageShell(
 <meta name="description" content="ua-tracer — see what a user agent downloads, follows, and executes.">
 <link rel="canonical" href="${CANONICAL_ORIGIN}${escapeHtml(canonicalPath)}">
 <link rel="alternate" type="application/atom+xml" title="ua-tracer Verified Bot Capability Changes" href="/changes.xml">
+<link rel="alternate" type="application/atom+xml" title="ua-tracer Bot Drift Watchlist" href="/drift.xml">
 <style>${INLINE_STYLE}</style>
 ${extraHead}
 </head>
@@ -644,7 +645,8 @@ ${extraHead}
 </header>
 ${body}
 <footer>
-  <p>ua-tracer &middot; <a href="/reports">reports</a> &middot; <a href="/changes">changes</a> &middot; <a href="/traces">traces</a> &middot; <a href="/compare">compare</a> &middot; <a href="/security">security</a> &middot; <a href="/about">about</a> &middot; <a href="/api/health">health</a> &middot; <a href="https://paul.kinlan.me">paul.kinlan.me</a> &middot; <a href="https://aifoc.us">aifoc.us</a> &middot; <a href="${REPO_URL}">source on GitHub</a></p>${buildMetaLine}
+  <p>ua-tracer &middot; <a href="/reports">reports</a> &middot; <a href="/changes">changes</a> &middot; <a href="/traces">traces</a> &middot; <a href="/compare">compare</a> &middot; <a href="/security">security</a> &middot; <a href="/about">about</a> &middot; <a href="/api/health">health</a> &middot; <a href="https://paul.kinlan.me">paul.kinlan.me</a> &middot; <a href="https://aifoc.us">aifoc.us</a> &middot; <a href="${REPO_URL}">source on GitHub</a></p>
+  <p class="observatory-spine">Web Platform Observatory: <a href="https://chromestatuslite.com">ChromeStatusLite</a> &middot; <a href="https://timetostable.com">Time to Stable</a> &middot; <a href="https://iwanttouse.com">iwanttouse.com</a> &middot; <a href="https://gendn.dev">gendn</a> &middot; <a href="https://chrome-platform-showcase.com">Chrome Platform Showcase</a></p>${buildMetaLine}
 </footer>
 </main>
 </body>
@@ -2971,7 +2973,7 @@ ${cohortDailyStackedSvg(cohorts)}`
 ${quickLinks({ build })}
 <section class="explainer">
 <p>Analytics across <strong>${totalTraces.toLocaleString()}</strong> recorded trace(s) in ${winText}${allTimeNote} and <strong>${securitySummary.totalHits.toLocaleString()}</strong> security recon hit(s).
-JSON API: <a href="/api/stats?window=${win}">/api/stats?window=${win}</a></p>
+JSON API: <a href="/api/stats?window=${win}">/api/stats?window=${win}</a> &middot; Bot Drift Watchlist: <a href="/api/drift">/api/drift</a> (<a href="/drift.xml">Atom feed <code>/drift.xml</code></a>)</p>
 <nav class="quick-nav" aria-label="Report window"><div class="qn-pills">${winPills}</div></nav>
 </section>
 

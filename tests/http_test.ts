@@ -483,6 +483,8 @@ describe("http", () => {
       ["/reports", "POST", read],
       ["/changes", "POST", read],
       ["/changes.xml", "POST", read],
+      ["/drift.xml", "POST", read],
+      ["/api/drift", "DELETE", read],
       ["/api/changes", "DELETE", read],
       ["/api/subscriptions", "GET", "POST, OPTIONS"],
       ["/changes/confirm/token1234567890123", "POST", read],
@@ -509,6 +511,8 @@ describe("http", () => {
       ["/reports", read],
       ["/changes", read],
       ["/changes.xml", read],
+      ["/drift.xml", read],
+      ["/api/drift", read],
       ["/api/changes", read],
       ["/api/subscriptions", "POST, OPTIONS"],
       ["/changes/unsubscribe/token1234567890123", probe],
@@ -1362,5 +1366,44 @@ describe("http", () => {
         (globalThis as Record<string, unknown>).caches = origCaches;
       }
     }
+  });
+
+  test("GET /llms.txt, /api/drift, and /drift.xml serve observatory links and bot drift watchlist", async () => {
+    const llmsRes = await handler(req("/llms.txt"), testEnv());
+    expect(llmsRes.status).toBe(200);
+    expect(llmsRes.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    const llmsTxt = await llmsRes.text();
+    expect(llmsTxt).toContain("/api/drift");
+    expect(llmsTxt).toContain("/drift.xml");
+    expect(llmsTxt).toContain("https://chromestatuslite.com");
+    expect(llmsTxt).toContain("https://timetostable.com");
+    expect(llmsTxt).toContain("https://iwanttouse.com");
+    expect(llmsTxt).toContain("https://gendn.dev");
+    expect(llmsTxt).toContain("https://chrome-platform-showcase.com");
+
+    const driftJsonRes = await handler(req("/api/drift"), testEnv());
+    expect(driftJsonRes.status).toBe(200);
+    expect(driftJsonRes.headers.get("content-type")).toBe("application/json");
+    const driftJson = (await driftJsonRes.json()) as {
+      totalOperators: number;
+      notableOperators: number;
+      operators: unknown[];
+      windows: { recentDays: number; baselineDays: number };
+    };
+    expect(driftJson.totalOperators).toBe(0);
+    expect(driftJson.notableOperators).toBe(0);
+    expect(driftJson.operators).toEqual([]);
+    expect(driftJson.windows.recentDays).toBe(7);
+    expect(driftJson.windows.baselineDays).toBe(30);
+
+    const driftXmlRes = await handler(req("/drift.xml"), testEnv());
+    expect(driftXmlRes.status).toBe(200);
+    expect(driftXmlRes.headers.get("content-type")).toBe("application/atom+xml; charset=utf-8");
+    const driftXml = await driftXmlRes.text();
+    expect(driftXml).toContain('<feed xmlns="http://www.w3.org/2005/Atom">');
+    expect(driftXml).toContain("<id>https://uatracer.com/drift.xml</id>");
+
+    const sitemap = await (await handler(req("/sitemap.xml"), testEnv())).text();
+    expect(sitemap).toContain("https://uatracer.com/drift.xml");
   });
 });

@@ -18,6 +18,7 @@ import {
   type TraceBaselineComparison,
   type TraceStats,
   traceStatsFromRow,
+  type WebBotAuthInfo,
 } from "./storage.ts";
 
 export type {
@@ -1677,4 +1678,354 @@ export async function mediaEnvironmentBreakdown(
     clientHints,
     byFamily,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Bot Drift Watchlist (7-day recent vs prior 30-day baseline, day -37..-7)
+// ---------------------------------------------------------------------------
+
+export const DRIFT_RECENT_DAYS = 7;
+export const DRIFT_BASELINE_DAYS = 30;
+export const DRIFT_MIN_SAMPLES = 3;
+export const DRIFT_NOTABLE_DELTA_PP = 15;
+const DRIFT_DAY_MS = 24 * 60 * 60 * 1000;
+
+export type DriftMetricKey = "js" | "module" | "fetch" | "wasm" | "worker" | "css";
+export type DriftKind = "js-ran" | "module-ran" | "fetch-ran" | "wasm-ran" | "worker-ran" | "css";
+
+export interface DriftMetric {
+  key: DriftMetricKey;
+  kind: DriftKind;
+  label: string;
+  recentRatePct: number;
+  baselineRatePct: number;
+  recentCount: number;
+  baselineCount: number;
+  deltaPp: number;
+  notable: boolean;
+  direction: "up" | "down" | "flat";
+}
+
+export interface BotDriftOperator {
+  familySlug: string;
+  botName: string;
+  recentSamples: number;
+  baselineSamples: number;
+  hasNotableShift: boolean;
+  maxAbsDeltaPp: number;
+  notableShifts: DriftKind[];
+  metrics: Record<DriftMetricKey, DriftMetric>;
+  sampleTraceIds: string[];
+}
+
+export interface BotDriftWatchlistReport {
+  generatedAt: string;
+  windows: {
+    recentDays: number;
+    baselineDays: number;
+    recentStart: string;
+    recentEnd: string;
+    baselineStart: string;
+    baselineEnd: string;
+  };
+  thresholds: {
+    minSamples: number;
+    notableDeltaPp: number;
+  };
+  totalOperators: number;
+  notableOperators: number;
+  operators: BotDriftOperator[];
+  watchlist: BotDriftOperator[];
+}
+
+const DRIFT_METRIC_SPECS: ReadonlyArray<{
+  key: DriftMetricKey;
+  kind: DriftKind;
+  label: string;
+}> = [
+  { key: "js", kind: "js-ran", label: "JS execution" },
+  { key: "module", kind: "module-ran", label: "ES module execution" },
+  { key: "fetch", kind: "fetch-ran", label: "Fetch execution" },
+  { key: "wasm", kind: "wasm-ran", label: "WASM execution" },
+  { key: "worker", kind: "worker-ran", label: "Worker execution" },
+  { key: "css", kind: "css", label: "CSS asset fetch" },
+];
+
+interface RawDriftTraceRow {
+  id: string;
+  ts: number;
+  ua: string;
+  bot_name: string | null;
+  verified_status: string | null;
+  js_ran: number;
+  kinds_json: string;
+  web_bot_auth_json: string | null;
+}
+
+function round1(value: number): number {
+  return Math.round(value * 10) / 10;
+}
+
+function parseDriftWebBotAuth(raw: string | null | undefined): WebBotAuthInfo | null {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as WebBotAuthInfo;
+  } catch {
+    return null;
+  }
+}
+
+export async function computeBotDriftWatchlist(
+  db: D1Database,
+  opts: { now?: number; bot?: string } = {},
+): Promise<BotDriftWatchlistReport> {
+  const now = opts.now ?? Date.now();
+  const recentStart = now - DRIFT_RECENT_DAYS * DRIFT_DAY_MS;
+  const baselineStart = recentStart - DRIFT_BASELINE_DAYS * DRIFT_DAY_MS;
+  const filterSlug = opts.bot?.trim().toLowerCase() || undefined;
+
+  const [cidrRes, wbaRes] = await Promise.all([
+    db
+      .prepare(
+        `SELECT id, ts, ua, bot_name, verified_status, js_ran, kinds_json, web_bot_auth_json
+         FROM traces
+         WHERE verified_status = 'verified' AND ts >= ? AND ts <= ?
+         ORDER BY ts DESC, id ASC
+         LIMIT 5000`,
+      )
+      .bind(baselineStart, now)
+      .all<RawDriftTraceRow>(),
+    db
+      .prepare(
+        `SELECT id, ts, ua, bot_name, verified_status, js_ran, kinds_json, web_bot_auth_json
+         FROM traces
+         WHERE web_bot_auth_json IS NOT NULL AND ts >= ? AND ts <= ?
+         ORDER BY ts DESC, id ASC
+         LIMIT 5000`,
+      )
+      .bind(baselineStart, now)
+      .all<RawDriftTraceRow>(),
+  ]);
+
+  const seenIds = new Set<string>();
+  const byOperator = new Map<
+    string,
+    {
+      familySlug: string;
+      botName: string;
+      recent: Array<{ id: string; ts: number; kinds: Set<string> }>;
+      baseline: Array<{ id: string; ts: number; kinds: Set<string> }>;
+    }
+  >();
+
+  for (const row of [...cidrRes.results, ...wbaRes.results]) {
+    if (seenIds.has(row.id)) continue;
+    seenIds.add(row.id);
+
+    const wba = parseDriftWebBotAuth(row.web_bot_auth_json);
+    const isVerified = row.verified_status === "verified" || wba?.verified === true;
+    if (!isVerified) continue;
+
+    const ts = Number(row.ts);
+    if (!Number.isFinite(ts) || ts < baselineStart || ts > now) continue;
+
+    const family = classifyAgentFamily(row.ua, row.bot_name ?? wba?.agent ?? null);
+    if (family.slug === "other" && !row.bot_name) continue;
+    if (filterSlug && family.slug !== filterSlug) continue;
+
+    const botName =
+      family.slug === "other-bots" || family.slug === "other"
+        ? (row.bot_name ?? family.label)
+        : family.label;
+
+    const kinds = new Set<string>(parseJsonArray(row.kinds_json));
+    if (Number(row.js_ran) === 1) kinds.add("js-ran");
+
+    let group = byOperator.get(family.slug);
+    if (!group) {
+      group = { familySlug: family.slug, botName, recent: [], baseline: [] };
+      byOperator.set(family.slug, group);
+    }
+    const sample = { id: row.id, ts, kinds };
+    if (ts >= recentStart) {
+      group.recent.push(sample);
+    } else {
+      group.baseline.push(sample);
+    }
+  }
+
+  const operators: BotDriftOperator[] = [];
+  for (const group of byOperator.values()) {
+    group.recent.sort((a, b) => b.ts - a.ts);
+    group.baseline.sort((a, b) => b.ts - a.ts);
+
+    const recentSamples = group.recent.length;
+    const baselineSamples = group.baseline.length;
+    const notableShifts: DriftKind[] = [];
+    let maxAbsDeltaPp = 0;
+
+    const metrics = {} as Record<DriftMetricKey, DriftMetric>;
+    for (const spec of DRIFT_METRIC_SPECS) {
+      let recentCount = 0;
+      for (const s of group.recent) {
+        if (s.kinds.has(spec.kind)) recentCount += 1;
+      }
+      let baselineCount = 0;
+      for (const s of group.baseline) {
+        if (s.kinds.has(spec.kind)) baselineCount += 1;
+      }
+
+      const recentRatePct = recentSamples > 0 ? round1((recentCount / recentSamples) * 100) : 0;
+      const baselineRatePct =
+        baselineSamples > 0 ? round1((baselineCount / baselineSamples) * 100) : 0;
+      const deltaPp = round1(recentRatePct - baselineRatePct);
+      const absDelta = Math.abs(deltaPp);
+      if (absDelta > maxAbsDeltaPp) maxAbsDeltaPp = absDelta;
+
+      const isShift =
+        recentSamples >= DRIFT_MIN_SAMPLES &&
+        baselineSamples >= DRIFT_MIN_SAMPLES &&
+        absDelta >= DRIFT_NOTABLE_DELTA_PP;
+      const isBreakthrough =
+        baselineSamples >= DRIFT_MIN_SAMPLES &&
+        baselineCount === 0 &&
+        recentSamples >= 2 &&
+        recentCount >= 2;
+      const notable = isShift || isBreakthrough;
+      if (notable) notableShifts.push(spec.kind);
+
+      metrics[spec.key] = {
+        key: spec.key,
+        kind: spec.kind,
+        label: spec.label,
+        recentRatePct,
+        baselineRatePct,
+        recentCount,
+        baselineCount,
+        deltaPp,
+        notable,
+        direction: deltaPp > 0 ? "up" : deltaPp < 0 ? "down" : "flat",
+      };
+    }
+
+    const sampleTraceIds = (group.recent.length > 0 ? group.recent : group.baseline)
+      .slice(0, 5)
+      .map((s) => s.id);
+
+    operators.push({
+      familySlug: group.familySlug,
+      botName: group.botName,
+      recentSamples,
+      baselineSamples,
+      hasNotableShift: notableShifts.length > 0,
+      maxAbsDeltaPp: round1(maxAbsDeltaPp),
+      notableShifts,
+      metrics,
+      sampleTraceIds,
+    });
+  }
+
+  operators.sort(
+    (a, b) =>
+      Number(b.hasNotableShift) - Number(a.hasNotableShift) ||
+      b.maxAbsDeltaPp - a.maxAbsDeltaPp ||
+      b.recentSamples - a.recentSamples ||
+      a.botName.localeCompare(b.botName),
+  );
+
+  const watchlist = operators.filter((op) => op.hasNotableShift);
+  return {
+    generatedAt: new Date(now).toISOString(),
+    windows: {
+      recentDays: DRIFT_RECENT_DAYS,
+      baselineDays: DRIFT_BASELINE_DAYS,
+      recentStart: new Date(recentStart).toISOString(),
+      recentEnd: new Date(now).toISOString(),
+      baselineStart: new Date(baselineStart).toISOString(),
+      baselineEnd: new Date(recentStart).toISOString(),
+    },
+    thresholds: {
+      minSamples: DRIFT_MIN_SAMPLES,
+      notableDeltaPp: DRIFT_NOTABLE_DELTA_PP,
+    },
+    totalOperators: operators.length,
+    notableOperators: watchlist.length,
+    operators,
+    watchlist,
+  };
+}
+
+function escapeDriftXml(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function formatSignedPp(deltaPp: number): string {
+  return deltaPp > 0 ? `+${deltaPp} pp` : `${deltaPp} pp`;
+}
+
+export function driftAtomXml(
+  report: BotDriftWatchlistReport,
+  origin = "https://uatracer.com",
+): string {
+  const updatedIso = report.generatedAt;
+  const entries = report.watchlist
+    .map((op) => {
+      const notableMetrics = DRIFT_METRIC_SPECS.map((spec) => op.metrics[spec.key]).filter(
+        (m) => m.notable,
+      );
+      const topMetric = [...notableMetrics].sort(
+        (a, b) => Math.abs(b.deltaPp) - Math.abs(a.deltaPp),
+      )[0];
+      const title = topMetric
+        ? `${op.botName}: ${topMetric.label} (${formatSignedPp(topMetric.deltaPp)})`
+        : `${op.botName}: Bot capability drift`;
+      const summaryParts = notableMetrics.map(
+        (m) =>
+          `${m.label} ${m.baselineRatePct}% -> ${m.recentRatePct}% (${formatSignedPp(m.deltaPp)})`,
+      );
+      const summary = `${op.botName} (${op.recentSamples} recent vs ${op.baselineSamples} baseline verified traces): ${summaryParts.join("; ")}.`;
+      const agentUrl = `${origin}/agent/${encodeURIComponent(op.familySlug)}`;
+      const metricListHtml = DRIFT_METRIC_SPECS.map((spec) => {
+        const m = op.metrics[spec.key];
+        const flag = m.notable ? " [notable]" : "";
+        return `<li><strong>${escapeDriftXml(m.label)}</strong>: ${m.baselineRatePct}% (${m.baselineCount}/${op.baselineSamples}) &rarr; ${m.recentRatePct}% (${m.recentCount}/${op.recentSamples}) (${escapeDriftXml(formatSignedPp(m.deltaPp))})${flag}</li>`;
+      }).join("");
+      const traceLinksHtml = op.sampleTraceIds
+        .map((tid) => {
+          const traceUrl = `${origin}/trace/${encodeURIComponent(tid)}`;
+          return `<li><a href="${escapeDriftXml(traceUrl)}">${escapeDriftXml(traceUrl)}</a></li>`;
+        })
+        .join("");
+      const contentHtml = `<p>${escapeDriftXml(summary)}</p><ul>${metricListHtml}</ul><p>Bot profile: <a href="${escapeDriftXml(agentUrl)}">${escapeDriftXml(op.botName)}</a></p>${traceLinksHtml ? `<p>Recent evidence traces:</p><ul>${traceLinksHtml}</ul>` : ""}`;
+      const entryId = `urn:uatracer:drift:${op.familySlug}:${report.windows.recentStart.slice(0, 10)}`;
+
+      return `  <entry>
+    <id>${escapeDriftXml(entryId)}</id>
+    <title>${escapeDriftXml(title)}</title>
+    <link href="${escapeDriftXml(agentUrl)}" rel="alternate" type="text/html"/>
+    <updated>${escapeDriftXml(updatedIso)}</updated>
+    <category term="${escapeDriftXml(op.familySlug)}" label="${escapeDriftXml(op.botName)}"/>
+    <summary>${escapeDriftXml(summary)}</summary>
+    <content type="html">${escapeDriftXml(contentHtml)}</content>
+  </entry>`;
+    })
+    .join("\n");
+
+  return `<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <id>${escapeDriftXml(`${origin}/drift.xml`)}</id>
+  <title>ua-tracer — Bot Drift Watchlist</title>
+  <subtitle>7-day vs prior 30-day verified bot execution and CSS fetch drift watchlist.</subtitle>
+  <link href="${escapeDriftXml(`${origin}/drift.xml`)}" rel="self" type="application/atom+xml"/>
+  <link href="${escapeDriftXml(`${origin}/reports`)}" rel="alternate" type="text/html"/>
+  <updated>${escapeDriftXml(updatedIso)}</updated>
+  <author><name>ua-tracer</name></author>
+${entries}
+</feed>
+`;
 }

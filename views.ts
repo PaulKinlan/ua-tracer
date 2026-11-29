@@ -2484,6 +2484,7 @@ function cohortDailyStackedSvg(cohorts: CohortDailyPoint[]): string {
 export interface ReportsPageOpts {
   window: TimeWindow;
   totalTraces: number;
+  allTimeTraces?: number;
   matrix: CapabilityMatrixRow[];
   spoofing: { bots: BotSpoofingRow[]; topSpoofingAsns: SpoofingAsnRow[] };
   series: DailyActivityPoint[];
@@ -2830,6 +2831,7 @@ export function reportsPageHtml(opts: ReportsPageOpts): string {
   const {
     window: win,
     totalTraces,
+    allTimeTraces,
     matrix,
     spoofing,
     series,
@@ -3004,10 +3006,16 @@ export function reportsPageHtml(opts: ReportsPageOpts): string {
 ${cohortDailyStackedSvg(cohorts)}`
     : "";
 
+  const winText = win === "all" ? "all time" : `the last ${win}`;
+  const allTimeNote =
+    win !== "all" && allTimeTraces !== undefined && allTimeTraces !== totalTraces
+      ? ` (${allTimeTraces.toLocaleString()} all-time)`
+      : "";
+
   const body = `
 ${quickLinks({ build })}
 <section class="explainer">
-<p>Analytics across <strong>${totalTraces}</strong> recorded trace(s) and <strong>${securitySummary.totalHits}</strong> security recon hit(s).
+<p>Analytics across <strong>${totalTraces.toLocaleString()}</strong> recorded trace(s) in ${winText}${allTimeNote} and <strong>${securitySummary.totalHits.toLocaleString()}</strong> security recon hit(s).
 JSON API: <a href="/api/stats?window=${win}">/api/stats?window=${win}</a></p>
 <nav class="quick-nav" aria-label="Report window"><div class="qn-pills">${winPills}</div></nav>
 </section>

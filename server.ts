@@ -1255,7 +1255,7 @@ function parseSecurityCategoryParam(raw: string | null): SecurityProbeCategory |
 async function fetchStatsSnapshot(db: D1Database, url: URL) {
   const win = parseTimeWindow(url.searchParams.get("window"));
   const sinceMs = windowToSinceMs(win);
-  const days = win === "24h" ? 2 : win === "7d" ? 7 : 30;
+  const days = win === "24h" ? 2 : win === "7d" ? 7 : win === "30d" ? 30 : 90;
   const groupBy: MatrixGroupBy = url.searchParams.get("groupBy") === "raw" ? "raw" : "family";
   const filter = parseMatrixFilterParam(url.searchParams.get("filter"));
   const hideEmpty = url.searchParams.get("hideEmpty") === "1";
@@ -1304,7 +1304,8 @@ async function handleReports(
       return new Response(
         reportsPageHtml({
           window: s.win,
-          totalTraces: s.agg.total,
+          totalTraces: s.mediaEnv.totalTraces,
+          allTimeTraces: s.agg.total,
           matrix: s.matrix,
           spoofing: s.spoofing,
           series: s.series,
@@ -1325,29 +1326,39 @@ async function handleReports(
   );
 }
 
-async function handleApiStats(req: Request, db: D1Database): Promise<Response> {
-  return edgeCached(req, 60, async () => {
-    const s = await fetchStatsSnapshot(db, new URL(req.url));
-    return new Response(
-      JSON.stringify({
-        window: s.win,
-        totalTraces: s.agg.total,
-        distinctUas: s.agg.entries.length,
-        groupBy: s.groupBy,
-        filter: s.filter,
-        hideEmpty: s.hideEmpty,
-        matrix: s.matrix,
-        spoofing: s.spoofing,
-        daily: s.series,
-        cohorts: s.cohorts,
-        asnBreakdown: s.asnBreakdown,
-        mediaEnv: s.mediaEnv,
-        network: s.network,
-        security: s.secSummary,
-      }),
-      { headers: { "content-type": "application/json" } },
-    );
-  });
+async function handleApiStats(
+  req: Request,
+  db: D1Database,
+  cacheVersion?: string,
+): Promise<Response> {
+  return edgeCached(
+    req,
+    60,
+    async () => {
+      const s = await fetchStatsSnapshot(db, new URL(req.url));
+      return new Response(
+        JSON.stringify({
+          window: s.win,
+          totalTraces: s.mediaEnv.totalTraces,
+          allTimeTraces: s.agg.total,
+          distinctUas: s.agg.entries.length,
+          groupBy: s.groupBy,
+          filter: s.filter,
+          hideEmpty: s.hideEmpty,
+          matrix: s.matrix,
+          spoofing: s.spoofing,
+          daily: s.series,
+          cohorts: s.cohorts,
+          asnBreakdown: s.asnBreakdown,
+          mediaEnv: s.mediaEnv,
+          network: s.network,
+          security: s.secSummary,
+        }),
+        { headers: { "content-type": "application/json" } },
+      );
+    },
+    cacheVersion,
+  );
 }
 
 async function handleApiSecurityProbes(req: Request, db: D1Database): Promise<Response> {
@@ -1858,7 +1869,7 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
     return await handleApiTraces(req, env.DB);
   }
   if (path === "/api/stats") {
-    return await handleApiStats(req, env.DB);
+    return await handleApiStats(req, env.DB, cacheVersion);
   }
   if (path === "/api/security-probes") {
     return await handleApiSecurityProbes(req, env.DB);

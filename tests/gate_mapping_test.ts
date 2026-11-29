@@ -859,15 +859,15 @@ describe("gate_mapping", () => {
       },
       {
         name: "range narrowed to single line leaving symbol outside slack",
-        from: "(`repairHealth`, server.ts:1739-1754)",
-        to: "(`repairHealth`, server.ts:1754)",
-        expect: /cites server\.ts:1754 for `repairHealth`/,
+        from: "(`repairHealth`, server.ts:1750-1765)",
+        to: "(`repairHealth`, server.ts:1765)",
+        expect: /cites server\.ts:1765 for `repairHealth`/,
       },
       {
         name: "range narrowed so symbol sits outside explicit range",
-        from: "(`repairHealth`, server.ts:1739-1754)",
-        to: "(`repairHealth`, server.ts:1744-1754)",
-        expect: /cites server\.ts:1744-1754 for `repairHealth`/,
+        from: "(`repairHealth`, server.ts:1750-1765)",
+        to: "(`repairHealth`, server.ts:1755-1765)",
+        expect: /cites server\.ts:1755-1765 for `repairHealth`/,
       },
     ];
 

@@ -1187,4 +1187,76 @@ describe("reports", () => {
     expect(summary.clientHints.topEcts).toEqual([{ value: "4g", count: 1 }]);
     expect(summary.byFamily.map((f) => f.slug)).toEqual(["chrome", "googlebot"]);
   });
+
+  test("/reports and /api/stats scope totalTraces to the selected time window while exposing allTimeTraces", async () => {
+    const db = testDb();
+    const now = Date.now();
+    await seedTrace(
+      db,
+      {
+        id: "old-45d",
+        ts: now - 45 * 86_400_000,
+        ua: "OldBot/1.0",
+        ip: "198.51.100.1",
+        method: "GET",
+        headers: {},
+      },
+      {
+        id: "old-45d",
+        ts: now - 45 * 86_400_000,
+        ua: "OldBot/1.0",
+        ip: "198.51.100.1",
+        assetCount: 0,
+        jsRan: false,
+        kinds: [],
+        verified: null,
+      },
+    );
+    await seedTrace(
+      db,
+      {
+        id: "recent-1h",
+        ts: now - 3_600_000,
+        ua: "RecentBot/1.0",
+        ip: "198.51.100.2",
+        method: "GET",
+        headers: {},
+      },
+      {
+        id: "recent-1h",
+        ts: now - 3_600_000,
+        ua: "RecentBot/1.0",
+        ip: "198.51.100.2",
+        assetCount: 0,
+        jsRan: false,
+        kinds: [],
+        verified: null,
+      },
+    );
+
+    const stats24h = (await (await handler(req("/api/stats?window=24h"), testEnv())).json()) as {
+      window: string;
+      totalTraces: number;
+      allTimeTraces: number;
+    };
+    expect(stats24h.window).toBe("24h");
+    expect(stats24h.totalTraces).toBe(1);
+    expect(stats24h.allTimeTraces).toBe(2);
+
+    const statsAll = (await (await handler(req("/api/stats?window=all"), testEnv())).json()) as {
+      window: string;
+      totalTraces: number;
+      allTimeTraces: number;
+    };
+    expect(statsAll.window).toBe("all");
+    expect(statsAll.totalTraces).toBe(2);
+    expect(statsAll.allTimeTraces).toBe(2);
+
+    const html24h = await (await handler(req("/reports?window=24h"), testEnv())).text();
+    expect(html24h).toContain("<strong>1</strong> recorded trace(s) in the last 24h (2 all-time)");
+
+    const htmlAll = await (await handler(req("/reports?window=all"), testEnv())).text();
+    expect(htmlAll).toContain("<strong>2</strong> recorded trace(s) in all time");
+    expect(htmlAll).not.toContain("all-time)");
+  });
 });

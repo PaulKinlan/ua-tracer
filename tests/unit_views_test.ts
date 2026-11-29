@@ -241,6 +241,7 @@ describe("unit_views", () => {
     const html = reportsPageHtml({
       window: "7d",
       totalTraces: 30,
+      allTimeTraces: 120,
       matrix,
       spoofing,
       series,
@@ -264,6 +265,7 @@ describe("unit_views", () => {
     expect(html).toContain("80%");
     expect(html).toContain("DigitalOcean&lt;test&gt;");
     expect(html).toContain("/api/stats?window=7d");
+    expect(html).toContain("<strong>30</strong> recorded trace(s) in the last 7d (120 all-time)");
   });
 
   test("every kind the recorder can record reaches the Fetched badges, unless explicitly excluded", () => {

@@ -1590,4 +1590,36 @@ describe("unit_views", () => {
     expect(subHtml).toContain("whsec_&lt;escaped&gt;");
     expect(subHtml).toContain("/changes/unsubscribe/tok123");
   });
+
+  test("footer includes Web Platform Observatory Spine links and /reports links to drift watchlist", () => {
+    const html = aboutPageHtml();
+    expect(html).toContain('href="/drift.xml"');
+    for (const [label, href] of [
+      ["ChromeStatusLite", "https://chromestatuslite.com"],
+      ["Time to Stable", "https://timetostable.com"],
+      ["iwanttouse.com", "https://iwanttouse.com"],
+      ["gendn", "https://gendn.dev"],
+      ["Chrome Platform Showcase", "https://chrome-platform-showcase.com"],
+    ]) {
+      expect(html).toContain(`href="${href}"`);
+      expect(html).toContain(label);
+    }
+
+    const repHtml = reportsPageHtml({
+      matrix: [],
+      spoofing: { bots: [], topSpoofingAsns: [] },
+      series: [],
+      network: { byProtocol: [], byTls: [], topCountries: [], topAsns: [] },
+      securitySummary: { totalHits: 0, uniqueEvents: 0, byCategory: [], topPaths: [], topAsns: [] },
+      cohorts: [],
+      asnBreakdown: [],
+      totalTraces: 0,
+      window: "30d",
+      groupBy: "family",
+      filter: "all",
+      hideEmpty: false,
+    });
+    expect(repHtml).toContain('href="/api/drift"');
+    expect(repHtml).toContain('href="/drift.xml"');
+  });
 });

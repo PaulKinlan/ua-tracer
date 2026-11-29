@@ -39,8 +39,10 @@ import {
   botSpoofingReport,
   cohortDailySeries,
   compareAgentsReport,
+  computeBotDriftWatchlist,
   crawlerCapabilityMatrix,
   dailyActivitySeries,
+  driftAtomXml,
   type MatrixFilter,
   type MatrixGroupBy,
   mediaEnvironmentBreakdown,
@@ -1863,6 +1865,7 @@ function allowedMethodsFor(path: string): string[] | null {
     path === "/changes" ||
     path === "/changes/" ||
     path === "/changes.xml" ||
+    path === "/drift.xml" ||
     path === "/favicon.ico" ||
     path === "/reports" ||
     path === "/security" ||
@@ -1870,6 +1873,7 @@ function allowedMethodsFor(path: string): string[] | null {
     path === "/static/trace-live.js" ||
     path === "/api/traces" ||
     path === "/api/stats" ||
+    path === "/api/drift" ||
     path === "/api/changes" ||
     path === "/api/security-probes"
   ) {
@@ -1913,9 +1917,7 @@ function wellKnownResponse(path: string, origin: string): Response | null {
     );
   }
   if (p === "/llms.txt" || p === "/llms-full.txt") {
-    return txt(
-      `# ua-tracer\n\nSee what a user agent fetches, follows, and executes.\n\n- ${origin}/\n`,
-    );
+    return txt(llmsTxtBody(origin));
   }
   if (
     p.startsWith("/.well-known/") ||
@@ -1939,6 +1941,7 @@ async function buildSitemap(db: D1Database, origin: string): Promise<string> {
   urls.push({ loc: `${origin}/reports`, priority: "0.8", lastmod: now });
   urls.push({ loc: `${origin}/changes`, priority: "0.8", lastmod: now });
   urls.push({ loc: `${origin}/changes.xml`, priority: "0.6", lastmod: now });
+  urls.push({ loc: `${origin}/drift.xml`, priority: "0.6", lastmod: now });
   urls.push({ loc: `${origin}/compare`, priority: "0.7", lastmod: now });
   urls.push({ loc: `${origin}/security`, priority: "0.7", lastmod: now });
   urls.push({ loc: `${origin}/about`, priority: "0.7", lastmod: now });
@@ -2149,6 +2152,9 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
   if (path === "/changes.xml") {
     return await handleChangesXml(req, env.DB, cacheVersion);
   }
+  if (path === "/drift.xml") {
+    return await handleDriftXml(req, env.DB, cacheVersion);
+  }
   const confirmMatch = path.match(/^\/changes\/confirm\/([^/]+)$/);
   if (confirmMatch) {
     return await handleChangeConfirm(env.DB, confirmMatch[1], build);
@@ -2171,6 +2177,9 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
   }
   if (path === "/api/stats") {
     return await handleApiStats(req, env.DB, cacheVersion);
+  }
+  if (path === "/api/drift") {
+    return await handleApiDrift(req, env.DB, cacheVersion);
   }
   if (path === "/api/changes") {
     return await handleApiChanges(req, env.DB, cacheVersion);
@@ -2251,3 +2260,73 @@ export default {
     await handleScheduledRepair(env);
   },
 } satisfies ExportedHandler<Env>;
+
+async function handleApiDrift(
+  req: Request,
+  db: D1Database,
+  cacheVersion?: string,
+): Promise<Response> {
+  return edgeCached(
+    req,
+    60,
+    async () => {
+      const url = new URL(req.url);
+      const rawBot = url.searchParams.get("bot")?.trim().toLowerCase();
+      const bot = rawBot && resolveAgentFamilyBySlug(rawBot) ? rawBot : undefined;
+      const report = await computeBotDriftWatchlist(db, { bot });
+      return new Response(JSON.stringify(report), {
+        headers: { "content-type": "application/json" },
+      });
+    },
+    cacheVersion,
+  );
+}
+
+async function handleDriftXml(
+  req: Request,
+  db: D1Database,
+  cacheVersion?: string,
+): Promise<Response> {
+  return edgeCached(
+    req,
+    60,
+    async () => {
+      const url = new URL(req.url);
+      const rawBot = url.searchParams.get("bot")?.trim().toLowerCase();
+      const bot = rawBot && resolveAgentFamilyBySlug(rawBot) ? rawBot : undefined;
+      const report = await computeBotDriftWatchlist(db, { bot });
+      return new Response(driftAtomXml(report, CANONICAL_ORIGIN), {
+        headers: { "content-type": "application/atom+xml; charset=utf-8" },
+      });
+    },
+    cacheVersion,
+  );
+}
+
+function llmsTxtBody(origin: string): string {
+  return [
+    "# ua-tracer",
+    "",
+    "See what a user agent downloads, follows, and executes.",
+    "",
+    "## Endpoints & Feeds",
+    `- Home (mint trace): ${origin}/`,
+    `- Traces browser: ${origin}/traces`,
+    `- Analytics reports: ${origin}/reports`,
+    `- Bot Drift Watchlist (JSON): ${origin}/api/drift`,
+    `- Bot Drift Watchlist (Atom 1.0): ${origin}/drift.xml`,
+    `- Verified Bot Capability Changes: ${origin}/changes`,
+    `- Verified Bot Capability Changes (Atom 1.0): ${origin}/changes.xml`,
+    `- Capability Changes JSON API: ${origin}/api/changes`,
+    `- Corpus Stats JSON API: ${origin}/api/stats`,
+    `- Traces JSON/CSV API: ${origin}/api/traces`,
+    "",
+    "## Web Platform Observatory",
+    "- ChromeStatusLite: https://chromestatuslite.com",
+    "- Time to Stable: https://timetostable.com",
+    "- iwanttouse.com: https://iwanttouse.com",
+    "- gendn: https://gendn.dev",
+    "- Chrome Platform Showcase: https://chrome-platform-showcase.com",
+    "",
+  ].join("\n");
+}

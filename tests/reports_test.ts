@@ -7,8 +7,10 @@ import {
   botSpoofingReport,
   cohortDailySeries,
   compareAgentsReport,
+  computeBotDriftWatchlist,
   crawlerCapabilityMatrix,
   dailyActivitySeries,
+  driftAtomXml,
   MATRIX_STAGES,
   MATRIX_TIER_DEFS,
   mediaEnvironmentBreakdown,
@@ -1258,5 +1260,289 @@ describe("reports", () => {
     const htmlAll = await (await handler(req("/reports?window=all"), testEnv())).text();
     expect(htmlAll).toContain("<strong>2</strong> recorded trace(s) in all time");
     expect(htmlAll).not.toContain("all-time)");
+  });
+
+  test("computeBotDriftWatchlist and driftAtomXml handle empty D1 state cleanly", async () => {
+    const now = Date.UTC(2026, 10, 29, 12, 0, 0);
+    const report = await computeBotDriftWatchlist(testDb(), { now });
+    expect(report.totalOperators).toBe(0);
+    expect(report.notableOperators).toBe(0);
+    expect(report.operators).toEqual([]);
+    expect(report.watchlist).toEqual([]);
+    expect(report.windows.recentDays).toBe(7);
+    expect(report.windows.baselineDays).toBe(30);
+
+    const xml = driftAtomXml(report, "https://uatracer.com");
+    expect(xml).toContain('<?xml version="1.0" encoding="utf-8"?>');
+    expect(xml).toContain('<feed xmlns="http://www.w3.org/2005/Atom">');
+    expect(xml).toContain("<id>https://uatracer.com/drift.xml</id>");
+    expect(xml).not.toContain("<entry>");
+  });
+
+  test("computeBotDriftWatchlist compares 7d vs prior 30d baseline, filters unverified bots, and flags notable shifts", async () => {
+    const DAY = 24 * 60 * 60 * 1000;
+    const now = Date.UTC(2026, 10, 29, 12, 0, 0);
+
+    // 1. Verified Googlebot: 4 baseline traces (day -37..-7) with CSS only (0% JS/module/fetch/wasm/worker),
+    //    plus 4 recent traces (last 7d) with JS, ES module, Fetch, WASM, Worker, CSS -> +100 pp shift.
+    for (let i = 0; i < 4; i++) {
+      await seedTrace(
+        testDb(),
+        {
+          id: `g-base-${i}`,
+          ts: now - (10 + i * 5) * DAY,
+          ua: "Mozilla/5.0 (compatible; Googlebot/2.1)",
+          ip: "66.249.66.1",
+          ipSource: "peer",
+          method: "GET",
+          headers: {},
+          verified: { bot: "Googlebot", status: "verified", note: "CIDR match" },
+        },
+        {
+          id: `g-base-${i}`,
+          ts: now - (10 + i * 5) * DAY,
+          ua: "Mozilla/5.0 (compatible; Googlebot/2.1)",
+          ip: "66.249.66.1",
+          assetCount: 1,
+          jsRan: false,
+          kinds: ["css"],
+          verified: { bot: "Googlebot", status: "verified", note: "CIDR match" },
+        },
+      );
+      await seedTrace(
+        testDb(),
+        {
+          id: `g-rec-${i}`,
+          ts: now - (1 + i) * DAY,
+          ua: "Mozilla/5.0 (compatible; Googlebot/2.1)",
+          ip: "66.249.66.1",
+          ipSource: "peer",
+          method: "GET",
+          headers: {},
+          verified: { bot: "Googlebot", status: "verified", note: "CIDR match" },
+        },
+        {
+          id: `g-rec-${i}`,
+          ts: now - (1 + i) * DAY,
+          ua: "Mozilla/5.0 (compatible; Googlebot/2.1)",
+          ip: "66.249.66.1",
+          assetCount: 6,
+          jsRan: true,
+          kinds: ["css", "js-ran", "module-ran", "fetch-ran", "wasm-ran", "worker-ran"],
+          verified: { bot: "Googlebot", status: "verified", note: "CIDR match" },
+        },
+      );
+    }
+
+    // Trace older than day -37 should be excluded from baseline.
+    await seedTrace(
+      testDb(),
+      {
+        id: "g-too-old",
+        ts: now - 40 * DAY,
+        ua: "Mozilla/5.0 (compatible; Googlebot/2.1)",
+        ip: "66.249.66.1",
+        ipSource: "peer",
+        method: "GET",
+        headers: {},
+        verified: { bot: "Googlebot", status: "verified", note: "CIDR match" },
+      },
+      {
+        id: "g-too-old",
+        ts: now - 40 * DAY,
+        ua: "Mozilla/5.0 (compatible; Googlebot/2.1)",
+        ip: "66.249.66.1",
+        assetCount: 2,
+        jsRan: true,
+        kinds: ["css", "js-ran"],
+        verified: { bot: "Googlebot", status: "verified", note: "CIDR match" },
+      },
+    );
+
+    // 2. Spoofed / unverified GPTBot traces MUST be excluded completely.
+    for (let i = 0; i < 4; i++) {
+      await seedTrace(
+        testDb(),
+        {
+          id: `spoof-gpt-${i}`,
+          ts: now - (1 + i) * DAY,
+          ua: "GPTBot/1.0",
+          ip: "198.51.100.99",
+          ipSource: "peer",
+          method: "GET",
+          headers: {},
+          verified: { bot: "GPTBot", status: "unverified", note: "Outside CIDR" },
+        },
+        {
+          id: `spoof-gpt-${i}`,
+          ts: now - (1 + i) * DAY,
+          ua: "GPTBot/1.0",
+          ip: "198.51.100.99",
+          assetCount: 1,
+          jsRan: true,
+          kinds: ["js-ran"],
+          verified: { bot: "GPTBot", status: "unverified", note: "Outside CIDR" },
+        },
+      );
+    }
+
+    // 3. Steady verified Bingbot (100% CSS in both windows, 0% JS) -> included, NOT notable.
+    for (let i = 0; i < 3; i++) {
+      await seedTrace(
+        testDb(),
+        {
+          id: `bing-base-${i}`,
+          ts: now - (12 + i * 3) * DAY,
+          ua: "Mozilla/5.0 (compatible; bingbot/2.0)",
+          ip: "40.77.167.1",
+          ipSource: "peer",
+          method: "GET",
+          headers: {},
+          verified: { bot: "Bingbot", status: "verified", note: "CIDR match" },
+        },
+        {
+          id: `bing-base-${i}`,
+          ts: now - (12 + i * 3) * DAY,
+          ua: "Mozilla/5.0 (compatible; bingbot/2.0)",
+          ip: "40.77.167.1",
+          assetCount: 1,
+          jsRan: false,
+          kinds: ["css"],
+          verified: { bot: "Bingbot", status: "verified", note: "CIDR match" },
+        },
+      );
+      await seedTrace(
+        testDb(),
+        {
+          id: `bing-rec-${i}`,
+          ts: now - (1 + i) * DAY,
+          ua: "Mozilla/5.0 (compatible; bingbot/2.0)",
+          ip: "40.77.167.1",
+          ipSource: "peer",
+          method: "GET",
+          headers: {},
+          verified: { bot: "Bingbot", status: "verified", note: "CIDR match" },
+        },
+        {
+          id: `bing-rec-${i}`,
+          ts: now - (1 + i) * DAY,
+          ua: "Mozilla/5.0 (compatible; bingbot/2.0)",
+          ip: "40.77.167.1",
+          assetCount: 1,
+          jsRan: false,
+          kinds: ["css"],
+          verified: { bot: "Bingbot", status: "verified", note: "CIDR match" },
+        },
+      );
+    }
+
+    // 4. Web Bot Auth verified custom bot with XML-special chars in bot_name
+    for (let i = 0; i < 3; i++) {
+      await seedTrace(
+        testDb(),
+        {
+          id: `wba-base-${i}`,
+          ts: now - (14 + i) * DAY,
+          ua: "CustomCrawler/1.0",
+          ip: "203.0.113.55",
+          ipSource: "peer",
+          method: "GET",
+          headers: {},
+          verified: null,
+          webBotAuth: {
+            present: true,
+            label: "sig1",
+            agent: 'Bot <Alpha & "Beta">',
+            keyId: "k1",
+            tag: "web-bot-auth",
+            coveredComponents: ["@authority"],
+            created: 1,
+            expires: 2,
+            verified: true,
+            verifyNote: "ok",
+          },
+        },
+        {
+          id: `wba-base-${i}`,
+          ts: now - (14 + i) * DAY,
+          ua: "CustomCrawler/1.0",
+          ip: "203.0.113.55",
+          assetCount: 0,
+          jsRan: false,
+          kinds: [],
+          verified: null,
+        },
+      );
+      await seedTrace(
+        testDb(),
+        {
+          id: `wba-rec-${i}`,
+          ts: now - (1 + i) * DAY,
+          ua: "CustomCrawler/1.0",
+          ip: "203.0.113.55",
+          ipSource: "peer",
+          method: "GET",
+          headers: {},
+          verified: { bot: 'Bot <Alpha & "Beta">', status: "verified", note: "WBA" },
+          webBotAuth: {
+            present: true,
+            label: "sig1",
+            agent: 'Bot <Alpha & "Beta">',
+            keyId: "k1",
+            tag: "web-bot-auth",
+            coveredComponents: ["@authority"],
+            created: 1,
+            expires: 2,
+            verified: true,
+            verifyNote: "ok",
+          },
+        },
+        {
+          id: `wba-rec-${i}`,
+          ts: now - (1 + i) * DAY,
+          ua: "CustomCrawler/1.0",
+          ip: "203.0.113.55",
+          assetCount: 1,
+          jsRan: true,
+          kinds: ["js-ran"],
+          verified: { bot: 'Bot <Alpha & "Beta">', status: "verified", note: "WBA" },
+        },
+      );
+    }
+
+    const report = await computeBotDriftWatchlist(testDb(), { now });
+    expect(report.operators.map((o) => o.familySlug)).not.toContain("gptbot");
+    expect(report.totalOperators).toBe(3);
+    expect(report.notableOperators).toBe(2);
+
+    const google = report.operators.find((o) => o.familySlug === "googlebot")!;
+    expect(google.recentSamples).toBe(4);
+    expect(google.baselineSamples).toBe(4); // excluded g-too-old
+    expect(google.hasNotableShift).toBe(true);
+    expect(google.metrics.js.baselineRatePct).toBe(0);
+    expect(google.metrics.js.recentRatePct).toBe(100);
+    expect(google.metrics.js.deltaPp).toBe(100);
+    expect(google.metrics.js.notable).toBe(true);
+    expect(google.metrics.module.deltaPp).toBe(100);
+    expect(google.metrics.fetch.deltaPp).toBe(100);
+    expect(google.metrics.wasm.deltaPp).toBe(100);
+    expect(google.metrics.worker.deltaPp).toBe(100);
+    expect(google.metrics.css.baselineRatePct).toBe(100);
+    expect(google.metrics.css.recentRatePct).toBe(100);
+    expect(google.metrics.css.deltaPp).toBe(0);
+    expect(google.metrics.css.notable).toBe(false);
+
+    const bing = report.operators.find((o) => o.familySlug === "bingbot")!;
+    expect(bing.hasNotableShift).toBe(false);
+    expect(bing.maxAbsDeltaPp).toBe(0);
+
+    const xml = driftAtomXml(report, "https://uatracer.com");
+    expect(xml).toContain(
+      '<link href="https://uatracer.com/drift.xml" rel="self" type="application/atom+xml"/>',
+    );
+    expect(xml).toContain("Googlebot: JS execution (+100 pp)");
+    expect(xml).not.toContain("Bingbot");
+    expect(xml).not.toContain("<Alpha");
+    expect(xml).toContain("Bot &lt;Alpha &amp; &quot;Beta&quot;&gt;");
   });
 });

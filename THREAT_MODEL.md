@@ -15,8 +15,8 @@ ua-tracer answers "when a user agent fetches a page, what does it actually fetch
 JS?". It runs on Cloudflare Workers + Cloudflare D1 (live at uatracer.com):
 
 - `server.ts` is the Worker entrypoint exporting `fetch` and `scheduled` (calling
-  `handleScheduledRepair`, server.ts:2251) around `routeHandler` (server.ts:2024; wrapped by
-  `handler`, server.ts:2225). It routes every request, mints one trace per homepage GET, serves
+  `handleScheduledRepair`, server.ts:2260) around `routeHandler` (server.ts:2027; wrapped by
+  `handler`, server.ts:2234). It routes every request, mints one trace per homepage GET, serves
   probe assets under `/r/{id}/{secret}/{asset}` and disallowed-trap assets under
   `/r-disallowed/{id}/{secret}/trap.png` (plus range-capable media via `rangeMediaResponse`,
   server.ts:215, and one-shot `WebSocketPair` upgrades, server.ts:781), captures edge metadata via
@@ -72,7 +72,7 @@ Anonymous internet client (any UA, any headers, any cookie, any URL, any POST bo
 Cloudflare Edge (`CF-Connecting-IP` / `request.cf`)
         │
         ▼
-Worker `routeHandler` / `handler` (server.ts:2024) ──► Cloudflare D1 (`traces`, `hits`, rollups, `capability_changes`, `change_subscriptions`)
+Worker `routeHandler` / `handler` (server.ts:2027) ──► Cloudflare D1 (`traces`, `hits`, rollups, `capability_changes`, `change_subscriptions`)
         │                                                    ▲
         ├──► `getBotRanges` feeds (HTTPS GET, bot-verification.ts:216)
         ├──► `verifyWebBotAuth` JWKS (`isSafePublicHttpsUrl`, signals.ts:306)
@@ -113,8 +113,8 @@ Actors:
   `parseGitCommit` (views.ts:143), and static `/static/trace-live.js`
   (`TRACE_LIVE_JS`, probes.ts:639). Only client-derived values need escaping (invariant I3).
 - **Inline `<style>` and `'wasm-unsafe-eval'` in the baseline CSP**: `securityHeaders`
-  (server.ts:190-205) intentionally enables `style-src 'self' 'unsafe-inline'` for probe instrumentation
-  and `'wasm-unsafe-eval'` (server.ts:195) so first-party `jsBody` (probes.ts:294) can compile a
+  (server.ts:192-207) intentionally enables `style-src 'self' 'unsafe-inline'` for probe instrumentation
+  and `'wasm-unsafe-eval'` (server.ts:197) so first-party `jsBody` (probes.ts:294) can compile a
   fixed tiny WebAssembly module as a probe without enabling `unsafe-eval`.
 - **Edge caching on public pages & analytics only**: `edgeCached` (server.ts:276) caches only `GET`
   responses on public non-secret aggregate/view routes (`/about`, `/reports`, `/changes`,
@@ -190,7 +190,7 @@ Actors:
   `clip.mp4` (`rangeMediaResponse`, server.ts:215), and `/r-disallowed/` trap requests, returning
   byte-identical 404s for wrong secrets or secretless URLs on secret-bearing traces.
 - Valid `robots-disallowed` and `css-never` hits append `"robots-disallowed-fetched"` /
-  `"css-media-trap-fetched"` (server.ts:685) via `appendTraceAnomalyFlag` (storage.ts:1129) only after
+  `"css-media-trap-fetched"` (server.ts:687) via `appendTraceAnomalyFlag` (storage.ts:1129) only after
   secret verification passes.
 - Generated assets (`assetBase`, probes.ts:8; `cssBody`, probes.ts:177; `printCssBody`, probes.ts:283;
   `jsBody`, probes.ts:294; `workerBody`, probes.ts:581; `disallowedAssetBase`, probes.ts:720;
@@ -236,7 +236,7 @@ Actors:
 ### 4.7 Unknown-404 security recon sensor (`security_probes`)
 
 - Unrecognized non-`OPTIONS` paths outside `/r/`, `/r-disallowed/`, `/trace/`, `/agent/`, `/og/`, and
-  `/changes/` reach `secMatch` (server.ts:2216-2219) and `classifySecurityProbe` (security-probes.ts:202).
+  `/changes/` reach `secMatch` (server.ts:2225) and `classifySecurityProbe` (security-probes.ts:202).
 - `logSecurityProbe` (security-probes.ts:235) bounds paths (`MAX_SEC_PROBE_PATH_CHARS`,
   security-probes.ts:23) and queries (`MAX_SEC_PROBE_QUERY_CHARS`, security-probes.ts:24), redacts headers,
   and deduplicates per `UNIQUE (hour_bucket` (migrations/0001_initial.sql:94).
@@ -251,7 +251,7 @@ Actors:
   through `escapeHtml` (views.ts:86) across `traceDetailHtml` (views.ts:1882), `serverWaterfallSvg`
   (views.ts:1733), `reportsPageHtml` (views.ts:2785), `securityPageHtml` (views.ts:3204), `agentPageHtml`
   (views.ts:3426), `comparePageHtml` (views.ts:3620), `changesPageHtml` (views.ts:4032),
-  `subscriptionResultPageHtml` (views.ts:4235), `traceOgSvg` (views.ts:3755), and `agentOgSvg`
+  `subscriptionResultPageHtml` (views.ts:4243), `traceOgSvg` (views.ts:3755), and `agentOgSvg`
   (views.ts:3853); Atom XML `/changes.xml` escapes every field via `escapeXml` inside `changesAtomXml`
   (changes.ts:895).
 - Client-side live updates load only from static first-party `/static/trace-live.js` (`TRACE_LIVE_JS`,
@@ -310,7 +310,7 @@ does the same shape recur at the next ingress?"**
 | Stored XSS / SVG / CSV / XML injection | Unescaped strings in HTML/SVG/CSV/Atom | `escapeHtml` (views.ts:86); `CANONICAL_ORIGIN` (views.ts:130); `csvCell` (reports.ts:689); `changesAtomXml` (changes.ts:895) |
 | Credential disclosure in headers/APIs | `Cookie` / `Authorization` / `secret` exposed | `redactHeaders` (storage.ts:9) on write + read; `handleApiTrace` strips secret (server.ts:1172) |
 | Concurrent hit count loss | Async read-modify-write drops | Atomic `commitHit` (storage.ts:828) + hourly `runRepairPass` (crons.ts:55) |
-| Security headers missing on throws/404s | Bare 500s or edge-cached responses missing CSP | `securityHeaders` (server.ts:190-205) in `handler` (skipped only on immutable `101` WS upgrade, server.ts:2233) and `edgeCached` (server.ts:276) |
+| Security headers missing on throws/404s | Bare 500s or edge-cached responses missing CSP | `securityHeaders` (server.ts:192-207) in `handler` (skipped only on immutable `101` WS upgrade, server.ts:2242) and `edgeCached` (server.ts:276) |
 
 ## 6. Security invariants for auditors
 
@@ -341,8 +341,8 @@ does the same shape recur at the next ingress?"**
   atomically, and `runRepairPass` (crons.ts:55) reconciles counts, refreshes `daily_trace_rollups`
   (migrations/0002_rollups_and_signals.sql:4) and `daily_security_rollups`
   (migrations/0002_rollups_and_signals.sql:16), and expires old probes.
-- **I9 — Defensive headers & safe edge cache.** `securityHeaders` (server.ts:190-205) wraps every
-  non-`101` `routeHandler` exit inside `handler` (server.ts:2225); `edgeCached` (server.ts:276)
+- **I9 — Defensive headers & safe edge cache.** `securityHeaders` (server.ts:192-207) wraps every
+  non-`101` `routeHandler` exit inside `handler` (server.ts:2234); `edgeCached` (server.ts:276)
   caches only public GET views.
 - **I10 — Verified-only alerts & SSRF/PII-safe subscriptions.** Only CIDR-verified or Web Bot Auth
   verified traces feed `detectCapabilityChanges` (changes.ts:618); email subscriptions require double
@@ -359,7 +359,7 @@ does the same shape recur at the next ingress?"**
   `unverifiable` (`UNVERIFIABLE_BOTS`, bot-verification.ts:82); anomaly badges (`ANOMALY_LABELS`,
   signals.ts:12) are informational heuristics.
 - **Inline `<style>` (`INLINE_STYLE`, views.ts:195) and `'wasm-unsafe-eval'` (`securityHeaders`,
-  server.ts:190-205)** are intentional probe requirements (`jsBody`, probes.ts:294).
+  server.ts:192-207)** are intentional probe requirements (`jsBody`, probes.ts:294).
 - **`/api/health`, `/health`, and `/healthz` (`repairHealth`, server.ts:2037-2052) disclose non-secret build/commit/cron status.**
 - **Historical Deno KV traces migrated without `ip_source`** keep `ip_source = NULL` for provenance
   checks (`runBackfillVerified`, backfill-verified.ts:55), and D1 CLI operators (`createSqliteD1`,

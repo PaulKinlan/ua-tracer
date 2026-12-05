@@ -1991,10 +1991,31 @@ describe("reports", () => {
 
       const m = await computeCapabilityMatrix(testDb(), { now });
       expect(m.bots).toEqual([
-        { familySlug: "signed-signer-example", label: "Signed by signer.example", samples: 3 },
+        { familySlug: "signed:signer.example", label: "Signed by signer.example", samples: 3 },
       ]);
       const html = capabilityMatrixHtml(m);
-      expect(html).not.toContain("/agent/signed-");
+      expect(html).not.toContain("/agent/signed");
+      // Hosts that differ only in punctuation stay in separate columns.
+      for (let i = 0; i < 3; i++) await wba(`dash${i}`, true, '"https://signer-example"');
+      const m2 = await computeCapabilityMatrix(testDb(), { now });
+      expect(m2.bots.map((b) => b.familySlug).sort()).toEqual([
+        "signed:signer-example",
+        "signed:signer.example",
+      ]);
+    });
+
+    test("bots without a registered family get one column each, without profile links", async () => {
+      await seed("y1", "Mozilla/5.0 (compatible; YandexBot/3.0)", "YandexBot", "verified", ["css"]);
+      await seed("b1", "Mozilla/5.0 (compatible; Baiduspider/2.0)", "Baiduspider", "verified", []);
+      await seed("s1", "Mozilla/5.0 (compatible; Yahoo! Slurp)", "Yahoo! Slurp", "verified", []);
+      const m = await computeCapabilityMatrix(testDb(), { now });
+      expect(m.bots.map((b) => b.label).sort()).toEqual([
+        "Baiduspider",
+        "Yahoo! Slurp",
+        "YandexBot",
+      ]);
+      expect(m.features.find((f) => f.key === "css")?.cells["bot:yandexbot"]?.count).toBe(1);
+      expect(capabilityMatrixHtml(m)).not.toContain('href="/agent/bot');
     });
 
     test("routes serve the cached table", async () => {

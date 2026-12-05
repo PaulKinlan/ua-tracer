@@ -243,7 +243,8 @@ export function signerColumn(
     return null;
   }
   if (!host) return null;
-  return { slug: `signed-${host.replace(/[^a-z0-9]+/g, "-")}`, label: `Signed by ${host}` };
+  // The hostname itself is the key, so distinct signers can never share a column.
+  return { slug: `signed:${host}`, label: `Signed by ${host}` };
 }
 
 export async function computeCapabilityMatrix(
@@ -282,11 +283,14 @@ export async function computeCapabilityMatrix(
     if (r.verified_status === "verified") {
       // IP-verified: the bot identity is trusted, so use its named family.
       const family = classifyAgentFamily(r.ua, r.bot_name);
-      if (family.category === "browser" || family.slug === "other") continue;
-      column = {
-        slug: family.slug,
-        label: family.slug === "other-bots" ? (r.bot_name ?? family.label) : family.label,
-      };
+      if (family.category === "browser") continue;
+      if (family.slug === "other" || family.slug === "other-bots") {
+        // No registered family (e.g. reverse-DNS bots): one column per verified bot name.
+        if (!r.bot_name) continue;
+        column = { slug: `bot:${r.bot_name.toLowerCase()}`, label: r.bot_name };
+      } else {
+        column = { slug: family.slug, label: family.label };
+      }
     } else if (wbaInfo?.verified === true) {
       // Signature-only: trust the signer, not the claimed UA.
       const signer = signerColumn(wbaInfo.agent);
@@ -376,7 +380,7 @@ export function capabilityMatrixHtml(m: CapabilityMatrix, build?: BuildInfo): st
     .map(
       (b) =>
         `<th class="bot" scope="col">${
-          b.familySlug.startsWith("signed-")
+          !KNOWN_AGENT_FAMILIES.some((f) => f.slug === b.familySlug)
             ? escapeHtml(b.label)
             : `<a href="/agent/${encodeURIComponent(b.familySlug)}">${escapeHtml(b.label)}</a>`
         } <span class="muted">(${b.samples})</span></th>`,

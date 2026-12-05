@@ -31,6 +31,7 @@ import {
   getTraceStats,
   listHits,
   recentProbes,
+  redactTestLinkParam,
   seedTrace,
 } from "../storage.ts";
 
@@ -1635,6 +1636,13 @@ describe("http", () => {
     const traceApi = await (await handler(req(`/api/trace/${linkedTrace}`), testEnv())).text();
     expect(traceApi).toContain("?l=[redacted]");
     expect(traceApi).not.toContain(linkId);
+    // Percent-encoded names and values are masked too.
+    expect(redactTestLinkParam(`https://uatracer.com/?%6C=${linkId}`)).toBe(
+      "https://uatracer.com/?%6C=[redacted]",
+    );
+    expect(redactTestLinkParam("https://uatracer.com/?x=1&l=%61%62c")).toBe(
+      "https://uatracer.com/?x=1&l=[redacted]",
+    );
 
     expect((await handler(req("/links/%"), testEnv())).status).toBe(404);
     expect((await handler(req("/api/links/%E0%A4"), testEnv())).status).toBe(404);

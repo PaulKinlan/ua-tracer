@@ -304,9 +304,10 @@ export async function runRdnsVerification(
                VALUES (?, ?, 'error', NULL, 'DNS lookup failed', ?)
                ON CONFLICT(ip, bot) DO UPDATE SET status = 'error', hostname = NULL,
                  note = excluded.note, checked_at = excluded.checked_at
-               WHERE rdns_results.status = 'error'`,
+               WHERE rdns_results.status = 'error' OR rdns_results.checked_at < ?`,
             )
-            .bind(row.ip, bot.name, now)
+            // A fresh verdict is kept; an expired one becomes an error row so it backs off too.
+            .bind(row.ip, bot.name, now, now - RDNS_CACHE_TTL_MS)
             .run();
           continue;
         }

@@ -13,6 +13,7 @@ import {
   expandIpv6,
   forwardConfirmedRdns,
   RDNS_BOTS,
+  RDNS_CACHE_TTL_MS,
   RDNS_ERROR_BACKOFF_MS,
   resetRdnsSchemaFlag,
   reverseName,
@@ -585,6 +586,53 @@ describe("forward-confirmed reverse DNS", () => {
       fetchImpl: dns,
     });
     expect(later).toMatchObject({ checked: 1, verified: 1, retagged: 1 });
+  });
+
+  test("a failed refresh of an expired verdict also backs off", async () => {
+    resetRdnsSchemaFlag();
+    const now = Date.UTC(2026, 11, 5, 12);
+    const pending = { bot: "YandexBot", status: "unverifiable" as const, note: "pending" };
+    await seedTrace(
+      testDb(),
+      {
+        id: "e1",
+        ts: now - 1000,
+        ua: YANDEX_UA,
+        ip: "5.255.253.1",
+        ipSource: "peer",
+        method: "GET",
+        headers: {},
+        verified: pending,
+      },
+      {
+        id: "e1",
+        ts: now - 1000,
+        ua: YANDEX_UA,
+        ip: "5.255.253.1",
+        assetCount: 0,
+        jsRan: false,
+        kinds: [],
+        verified: pending,
+      },
+    );
+    await testDb()
+      .prepare(
+        "INSERT OR REPLACE INTO rdns_results (ip, bot, status, hostname, note, checked_at) VALUES (?, 'YandexBot', 'verified', 'x', 'old', ?)",
+      )
+      .bind("5.255.253.1", now - RDNS_CACHE_TTL_MS - 1)
+      .run();
+    const failing = async () => {
+      throw new Error("offline");
+    };
+    expect((await runRdnsVerification(testDb(), { now, fetchImpl: failing })).errors).toBe(1);
+    const row = await testDb()
+      .prepare("SELECT status FROM rdns_results WHERE ip = ?")
+      .bind("5.255.253.1")
+      .first<{ status: string }>();
+    expect(row?.status).toBe("error");
+    expect(
+      (await runRdnsVerification(testDb(), { now: now + 60_000, fetchImpl: failing })).errors,
+    ).toBe(0);
   });
 
   test("only peer-sourced traces take a reverse-DNS verdict, in the cron and in backfill", async () => {

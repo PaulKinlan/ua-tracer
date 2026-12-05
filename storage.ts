@@ -9,7 +9,8 @@ const SENSITIVE_HEADER_NAME =
 // A private test link visit lands on `/?l={linkId}`, so that id shows up in same-origin Referer
 // headers and CSP report document URLs. The id would let a reader of the public trace find the
 // private grouping, so it is masked in every stored or served header value.
-const TEST_LINK_PARAM = /([?&]l=)[A-Za-z0-9_-]{16,64}/g;
+// The parameter name may be percent-encoded (`%6c`) and so may the value: mask any value.
+const TEST_LINK_PARAM = /([?&](?:l|%6c)=)[^&#\s"'<>]+/gi;
 
 export function redactTestLinkParam(value: string): string {
   return value.replace(TEST_LINK_PARAM, "$1[redacted]");

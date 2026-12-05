@@ -11,6 +11,7 @@ import {
   unsubscribeByToken,
 } from "./changes.ts";
 import { securityProbeSummarySnapshot, tracesTotal, uaLeaderboard } from "./snapshots.ts";
+import { robotsScorecard, robotsScorecardHtml } from "./robots-scorecard.ts";
 import { handleScheduledRepair, repairHealth } from "./crons.ts";
 import {
   assetBase,
@@ -2080,6 +2081,8 @@ function allowedMethodsFor(path: string): string[] | null {
     path === "/api/traces" ||
     path === "/api/stats" ||
     path === "/api/drift" ||
+    path === "/robots-scorecard" ||
+    path === "/api/robots-scorecard" ||
     path === "/api/changes" ||
     path === "/api/security-probes"
   ) {
@@ -2148,6 +2151,7 @@ async function buildSitemap(db: D1Database, origin: string): Promise<string> {
   urls.push({ loc: `${origin}/changes`, priority: "0.8", lastmod: now });
   urls.push({ loc: `${origin}/changes.xml`, priority: "0.6", lastmod: now });
   urls.push({ loc: `${origin}/drift.xml`, priority: "0.6", lastmod: now });
+  urls.push({ loc: `${origin}/robots-scorecard`, priority: "0.7", lastmod: now });
   urls.push({ loc: `${origin}/compare`, priority: "0.7", lastmod: now });
   urls.push({ loc: `${origin}/security`, priority: "0.7", lastmod: now });
   urls.push({ loc: `${origin}/about`, priority: "0.7", lastmod: now });
@@ -2387,6 +2391,9 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
   if (path === "/api/drift") {
     return await handleApiDrift(req, env.DB, cacheVersion);
   }
+  if (path === "/robots-scorecard" || path === "/api/robots-scorecard") {
+    return await handleRobotsScorecard(req, env.DB, build, cacheVersion);
+  }
   if (path === "/api/changes") {
     return await handleApiChanges(req, env.DB, cacheVersion);
   }
@@ -2509,6 +2516,30 @@ async function handleDriftXml(
   );
 }
 
+async function handleRobotsScorecard(
+  req: Request,
+  db: D1Database,
+  build?: BuildInfo,
+  cacheVersion?: string,
+): Promise<Response> {
+  return edgeCached(
+    req,
+    300,
+    async () => {
+      const card = await robotsScorecard(db);
+      if (new URL(req.url).pathname === "/api/robots-scorecard") {
+        return new Response(JSON.stringify(card), {
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(robotsScorecardHtml(card, build), {
+        headers: { "content-type": "text/html; charset=utf-8" },
+      });
+    },
+    cacheVersion,
+  );
+}
+
 function llmsTxtBody(origin: string): string {
   return [
     "# ua-tracer",
@@ -2521,6 +2552,8 @@ function llmsTxtBody(origin: string): string {
     `- Analytics reports: ${origin}/reports`,
     `- Bot Drift Watchlist (JSON): ${origin}/api/drift`,
     `- Bot Drift Watchlist (Atom 1.0): ${origin}/drift.xml`,
+    `- robots.txt compliance scorecard: ${origin}/robots-scorecard`,
+    `- robots.txt compliance scorecard (JSON): ${origin}/api/robots-scorecard`,
     `- Verified Bot Capability Changes: ${origin}/changes`,
     `- Verified Bot Capability Changes (Atom 1.0): ${origin}/changes.xml`,
     `- Capability Changes JSON API: ${origin}/api/changes`,

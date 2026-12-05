@@ -90,6 +90,10 @@ Claude-SearchBot, Applebot, PerplexityBot, and Perplexity-User**.
 - **`/robots-scorecard`** — robots.txt compliance scorecard: for each named bot over 30 days, how
   many traces fetched the robots.txt-disallowed `/r-disallowed/` trap, how many robots.txt requests
   named it (7 days), and spoofed-UA trap fetches kept apart from the real bot's verdict.
+- **`/links`** — private labelled test links for your own agent: create a link with a label
+  (`POST /api/test-links`), point the agent at `/?l={linkId}`, and read only its traces at a private
+  `/links/{viewToken}` (JSON at `/api/links/{viewToken}`). Links expire after 30 days; the traces are
+  still ordinary public traces.
 - **`/trace/{id}`** — trace detail page with server-side SVG request waterfall, edge telemetry strip,
   cookie/hint badges, redacted headers, client-side resource waterfall, and auto-refresh via
   `/static/trace-live.js`.

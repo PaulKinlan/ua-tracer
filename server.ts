@@ -12,6 +12,15 @@ import {
 } from "./changes.ts";
 import { securityProbeSummarySnapshot, tracesTotal, uaLeaderboard } from "./snapshots.ts";
 import { robotsScorecard, robotsScorecardHtml } from "./robots-scorecard.ts";
+import {
+  createTestLink,
+  recordTestLinkVisit,
+  testLinkCreatedHtml,
+  testLinkResults,
+  testLinkResultsHtml,
+  testLinksFormHtml,
+  testLinkUrls,
+} from "./test-links.ts";
 import { handleScheduledRepair, repairHealth } from "./crons.ts";
 import {
   assetBase,
@@ -1054,6 +1063,8 @@ async function handleHomepage(
   } catch {
     console.warn(`[homepage] could not store root hit for trace ${id}; seed may still exist`);
   }
+  const testLinkId = reqUrl.searchParams.get("l");
+  if (testLinkId) await recordTestLinkVisit(db, testLinkId, id, ts);
 
   console.log(`[homepage] trace=${id} ip=${ip.slice(0, 80)} ua="${ua.slice(0, 80)}"`);
 
@@ -2088,8 +2099,11 @@ function allowedMethodsFor(path: string): string[] | null {
   ) {
     return READ_METHODS;
   }
-  if (path === "/api/subscriptions") {
+  if (path === "/api/subscriptions" || path === "/api/test-links") {
     return ["POST", "OPTIONS"];
+  }
+  if (path === "/links" || /^\/links\/[^/]+$/.test(path) || /^\/api\/links\/[^/]+$/.test(path)) {
+    return READ_METHODS;
   }
   if (path === "/traces" || path === "/traces/") return READ_METHODS;
   if (
@@ -2394,6 +2408,14 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
   if (path === "/robots-scorecard" || path === "/api/robots-scorecard") {
     return await handleRobotsScorecard(req, env.DB, build, cacheVersion);
   }
+  if (
+    path === "/links" ||
+    path === "/api/test-links" ||
+    path.startsWith("/links/") ||
+    path.startsWith("/api/links/")
+  ) {
+    return await handleTestLinks(req, env.DB, trustedPeerIp(ctx) ?? ip, build);
+  }
   if (path === "/api/changes") {
     return await handleApiChanges(req, env.DB, cacheVersion);
   }
@@ -2540,6 +2562,83 @@ async function handleRobotsScorecard(
   );
 }
 
+async function handleTestLinks(
+  req: Request,
+  db: D1Database,
+  peerIp: string,
+  build?: BuildInfo,
+): Promise<Response> {
+  const path = new URL(req.url).pathname;
+  const html = (body: string, status = 200) =>
+    new Response(body, {
+      status,
+      headers: noStore({ "content-type": "text/html; charset=utf-8" }),
+    });
+  const json = (value: unknown, status = 200) =>
+    new Response(JSON.stringify(value), {
+      status,
+      headers: noStore({ "content-type": "application/json" }),
+    });
+
+  if (path === "/links") return html(testLinksFormHtml(build));
+
+  if (path === "/api/test-links") {
+    const ct = (req.headers.get("content-type") ?? "").toLowerCase();
+    const wantsJson =
+      ct.includes("application/json") ||
+      (req.headers.get("accept") ?? "").toLowerCase().includes("application/json");
+    const bodyText = await readBoundedBody(req, 2048);
+    if (bodyText === null) return payloadTooLarge(2048);
+    let label: string | null = null;
+    if (ct.includes("application/json")) {
+      try {
+        const parsed = JSON.parse(bodyText) as { label?: unknown };
+        if (typeof parsed?.label === "string") label = parsed.label;
+      } catch {
+        return json({ ok: false, message: "Invalid JSON body." }, 400);
+      }
+    } else {
+      label = new URLSearchParams(bodyText).get("label");
+    }
+    const result = await createTestLink(db, { label, peerIp });
+    if (!result.ok) {
+      return wantsJson
+        ? json({ ok: false, message: result.message }, result.status)
+        : html(testLinksFormHtml(build, result.message), result.status);
+    }
+    if (wantsJson) {
+      return json(
+        {
+          ok: true,
+          label: result.link.label,
+          expiresAt: new Date(result.link.expiresAt).toISOString(),
+          ...testLinkUrls(result.link, CANONICAL_ORIGIN),
+        },
+        201,
+      );
+    }
+    return html(testLinkCreatedHtml(result.link, CANONICAL_ORIGIN, build), 201);
+  }
+
+  const isApi = path.startsWith("/api/links/");
+  const token = decodeURIComponent(path.slice(isApi ? "/api/links/".length : "/links/".length));
+  const results = await testLinkResults(db, token);
+  if (!results) {
+    return isApi
+      ? json({ ok: false, message: "Unknown or expired test link." }, 404)
+      : html(testLinksFormHtml(build, "That test link is unknown or has expired."), 404);
+  }
+  if (isApi) {
+    return json({
+      label: results.link.label,
+      expiresAt: new Date(results.link.expiresAt).toISOString(),
+      visitUrl: testLinkUrls(results.link, CANONICAL_ORIGIN).visitUrl,
+      traces: results.traces.map((t) => ({ ...t, url: `${CANONICAL_ORIGIN}/trace/${t.id}` })),
+    });
+  }
+  return html(testLinkResultsHtml(results, CANONICAL_ORIGIN, build));
+}
+
 function llmsTxtBody(origin: string): string {
   return [
     "# ua-tracer",
@@ -2554,6 +2653,7 @@ function llmsTxtBody(origin: string): string {
     `- Bot Drift Watchlist (Atom 1.0): ${origin}/drift.xml`,
     `- robots.txt compliance scorecard: ${origin}/robots-scorecard`,
     `- robots.txt compliance scorecard (JSON): ${origin}/api/robots-scorecard`,
+    `- Private labelled test links for your own agent: ${origin}/links`,
     `- Verified Bot Capability Changes: ${origin}/changes`,
     `- Verified Bot Capability Changes (Atom 1.0): ${origin}/changes.xml`,
     `- Capability Changes JSON API: ${origin}/api/changes`,

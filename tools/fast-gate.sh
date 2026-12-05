@@ -144,6 +144,9 @@ map_one() {
     capabilities.ts)
       printf '%s\n' tests/reports_test.ts tests/http_test.ts
       ;;
+    spoof-alerts.ts)
+      printf '%s\n' tests/changes_test.ts tests/cron_test.ts tests/http_test.ts
+      ;;
     snapshots.ts)
       printf '%s\n' \
         tests/reports_test.ts \

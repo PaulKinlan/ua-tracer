@@ -94,6 +94,10 @@ Claude-SearchBot, Applebot, PerplexityBot, and Perplexity-User**.
   does with a page (CSS, fonts, AVIF, redirects, JS, ES modules, fetch, Wasm, workers, WebSocket,
   WebMCP, UA client hints, Web Bot Auth, robots.txt and media-query traps) over 30 days of CIDR or
   Web Bot Auth verified traces. JSON at `/api/capabilities`.
+- **`/spoofing`** — bot spoofing alerts: an hourly detector flags any network that sends 5+ requests
+  in 24 hours claiming a bot whose published IP ranges it is not in (once a week per bot and
+  network). Atom at `/spoofing.xml`, JSON at `/api/spoofing-alerts`, and email/webhook delivery for
+  `/changes` subscribers who tick "spoofing alerts" (webhook event `spoofing.alerts`).
 - **`/trace/{id}`** — trace detail page with server-side SVG request waterfall, edge telemetry strip,
   cookie/hint badges, redacted headers, client-side resource waterfall, and auto-refresh via
   `/static/trace-live.js`.

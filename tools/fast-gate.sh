@@ -22,6 +22,7 @@
 #
 # ENV
 #   GIT_BASE   base ref for the delta (default: origin/main)
+#   FAST_GATE_SKIP_BROWSER=1   announce and skip affected browser suites (CI without Chrome)
 #
 # EXIT
 #   0 ok   1 a suite failed   2 a changed path is unmapped
@@ -73,6 +74,7 @@ usage: tools/fast-gate.sh [--all-suites | --dry-run | --map <path> | --help]
   --map <path>     print the suites one path maps to (exit 2 if unmapped)
 
 env: GIT_BASE  base ref for the delta (default origin/main)
+     FAST_GATE_SKIP_BROWSER=1  announce and skip affected browser suites (CI without Chrome)
 exit: 0 ok  1 suite failed  2 unmapped path  3 usage  4 bad base
 EOF
 }
@@ -310,6 +312,15 @@ run_suites() {
     echo "$SELF: fast suites: ${fast[*]}" >&2
     npm run test:file -- "${fast[@]}"
     echo "$SELF: ${#fast[@]} fast suite(s) in $((SECONDS - start))s" >&2
+  fi
+  if [[ ${#browser[@]} -gt 0 && "${FAST_GATE_SKIP_BROWSER:-0}" == "1" ]]; then
+    # CI only: the journey needs a local Chrome bridge and fails headless on hosted runners.
+    # Mapping and unmapped-path checks above still ran; the skip is announced, never silent.
+    echo "$SELF: SKIPPED browser suites (FAST_GATE_SKIP_BROWSER=1): ${browser[*]} - run npm run test:browser locally" >&2
+    if [[ -n "${GITHUB_ACTIONS:-}" ]]; then
+      echo "::warning title=Browser journey not run::${browser[*]} is affected by this change; run npm run test:browser locally."
+    fi
+    browser=()
   fi
   if [[ ${#browser[@]} -gt 0 ]]; then
     local browser_start=$SECONDS

@@ -1,8 +1,9 @@
 // Hourly scheduled maintenance pass on Cloudflare Workers Cron Triggers:
 // repairs settled trace stats, prunes expired unsolicited & security probes,
 // records run evidence in D1, and drives /api/health's `repair` status.
+import { refreshBotRanges } from "./bot-verification.ts";
 import { refreshStatsSnapshots } from "./snapshots.ts";
-import { type BackfillResult, runBackfill } from "./backfill.ts";
+import { type BackfillResult, DEFAULT_SETTLE_MS, maxHitRowid, runBackfill } from "./backfill.ts";
 import {
   detectCapabilityChanges,
   dispatchChangeNotifications,
@@ -20,8 +21,71 @@ export const REPAIR_CRON_SCHEDULE = "0 * * * *";
 /** Older than two missed hourly runs (150m) reports as stale. */
 export const REPAIR_STALE_AFTER_MS = 150 * 60 * 1000;
 
+/** A full (every-trace) pass runs at least this often; the hourly runs in between are incremental. */
+export const FULL_REPAIR_EVERY_MS = 24 * 60 * 60 * 1000;
+const INCREMENTAL_STATE_ID = "incremental";
+
+/** A completed run's start time and the hits rowid watermark read when it began. */
+export interface RepairMark {
+  at: number;
+  hitRowid: number;
+}
+
+/** Stored in `repair_status` under id "incremental"; no migration needed. */
+export interface IncrementalState {
+  /** The last two successful runs, newest last. */
+  marks: RepairMark[];
+  lastFullAt: number;
+}
+
+export async function getIncrementalState(db: D1Database): Promise<IncrementalState | null> {
+  const row = await db
+    .prepare("SELECT status_json FROM repair_status WHERE id = ?")
+    .bind(INCREMENTAL_STATE_ID)
+    .first<{ status_json: string }>();
+  if (!row) return null;
+  try {
+    const parsed = JSON.parse(row.status_json) as IncrementalState;
+    return Array.isArray(parsed.marks) && typeof parsed.lastFullAt === "number" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+async function setIncrementalState(db: D1Database, state: IncrementalState): Promise<void> {
+  await db
+    .prepare(
+      `INSERT INTO repair_status (id, status_json) VALUES (?, ?)
+       ON CONFLICT(id) DO UPDATE SET status_json = excluded.status_json`,
+    )
+    .bind(INCREMENTAL_STATE_ID, JSON.stringify(state))
+    .run();
+}
+
+/**
+ * The window an incremental pass must cover, or null when this run must be full.
+ *
+ * It starts from the run BEFORE the previous one. A trace the previous run deferred (activity
+ * inside its settle window) may have had its last hit just before that run began, so starting
+ * at the previous run's watermark could miss it; the run before that is an hour older, well
+ * past the 5-minute settle window. A failed run stores nothing, so the next window just widens.
+ */
+export function incrementalWindow(
+  state: IncrementalState | null,
+  now: number,
+  settleMs = DEFAULT_SETTLE_MS,
+): { traceTs: number; hitRowid: number } | null {
+  if (!state || state.marks.length < 2) return null;
+  if (now - state.lastFullAt >= FULL_REPAIR_EVERY_MS) return null;
+  const [older, newer] = state.marks.slice(-2);
+  // Two runs closer together than the settle window (a manual re-run) cannot guarantee cover.
+  if (newer.at - older.at < 2 * settleMs) return null;
+  return { traceTs: older.at - settleMs, hitRowid: older.hitRowid };
+}
+
 export interface RepairStatus {
   ts: number;
+  mode?: "full" | "incremental";
   durationMs: number;
   scanned: number;
   written: number;
@@ -38,6 +102,9 @@ export interface RepairStatus {
   notifiedDeliveries?: number;
   rdnsChecked?: number;
   rdnsRetagged?: number;
+  /** Bot range feeds refreshed this run, and the ones whose fetch failed. */
+  rangesRefreshed?: number;
+  rangesFailed?: string[];
   error?: string;
 }
 
@@ -64,23 +131,43 @@ export async function runRepairPass(
     log?: (line: string) => void;
     email?: EmailSenderBinding;
     fetchImpl?: typeof fetch;
+    /** Fetch for bot IP-range feeds; defaults to the global fetch. */
+    rangeFetch?: typeof fetch;
   } = {},
 ): Promise<RepairStatus> {
   const now = opts.now ?? (() => Date.now());
   const log = opts.log ?? ((line: string) => console.log(line));
   const started = performance.now();
+  const runStart = now();
   let status: RepairStatus;
   try {
-    const result = await (opts.backfill ?? ((d: D1Database) => runBackfill(d)))(db);
+    const [state, hitRowid] = await Promise.all([getIncrementalState(db), maxHitRowid(db)]);
+    // An injected backfill (tests, tools) always runs as a full pass.
+    const since = opts.backfill ? null : incrementalWindow(state, runStart);
+    const result = opts.backfill
+      ? await opts.backfill(db)
+      : await runBackfill(db, { now, log, ...(since ? { since } : {}) });
     const tsNow = now();
     // Before rollups and snapshots, so reverse-DNS verdicts land in this run's aggregates.
     const rdns = await runRdnsVerification(db, { now: tsNow, fetchImpl: opts.fetchImpl, log });
-    const rollups = await refreshDailyRollups(db, tsNow);
+    // Re-tagged traces can be up to two days old: refresh those days' rollups too.
+    const rdnsDays =
+      rdns.retagged > 0
+        ? [0, 1, 2].map((d) => new Date(tsNow - d * 86_400_000).toISOString().slice(0, 10))
+        : [];
+    const rollups = since
+      ? await refreshDailyRollups(db, tsNow, {
+          traceDays: [...new Set([...(result.touchedDays ?? []), ...rdnsDays])].sort(),
+          securitySinceMs: since.traceTs,
+        })
+      : await refreshDailyRollups(db, tsNow);
     try {
       await refreshStatsSnapshots(db, tsNow);
     } catch (err) {
       log(`[cron] stats snapshot refresh failed: ${bounded(err)}`);
     }
+    // Kept off the request path: a failed feed only leaves the stored ranges to age out.
+    const ranges = await refreshBotRanges(db, { fetch: opts.rangeFetch, now: () => tsNow });
     const prunedProbes = await pruneExpiredProbes(db, tsNow);
     const prunedSecurityProbes = await pruneExpiredSecurityProbes(db, tsNow);
     const historical = await scanHistoricalChangesIfNeeded(db, tsNow);
@@ -90,8 +177,14 @@ export async function runRepairPass(
       email: opts.email,
       fetchImpl: opts.fetchImpl,
     });
+    const mark = { at: runStart, hitRowid };
+    await setIncrementalState(db, {
+      marks: [...(state?.marks ?? []), mark].slice(-2),
+      lastFullAt: since ? (state?.lastFullAt ?? runStart) : runStart,
+    });
     status = {
       ts: tsNow,
+      mode: since ? "incremental" : "full",
       durationMs: Math.round(performance.now() - started),
       scanned: result.scanned,
       written: result.written,
@@ -108,6 +201,8 @@ export async function runRepairPass(
       notifiedDeliveries: dispatched.emailsSent + dispatched.webhooksSent,
       rdnsChecked: rdns.checked,
       rdnsRetagged: rdns.retagged,
+      rangesRefreshed: ranges.refreshed,
+      rangesFailed: ranges.failed,
     };
   } catch (err) {
     status = {
@@ -125,9 +220,12 @@ export async function runRepairPass(
   }
   await setRepairStatus(db, status);
   log(
-    `[cron] snapshot repair ${status.error ? "failed" : "finished"}: ` +
+    `[cron] ${status.mode ?? "full"} snapshot repair ${status.error ? "failed" : "finished"}: ` +
       `${status.scanned} scanned, ${status.written} written, ${status.rebuilt} rebuilt, ` +
       `${status.unsettled} unsettled, ${status.durationMs}ms` +
+      (status.rangesFailed?.length
+        ? `, bot range refresh failed: ${status.rangesFailed.join(", ")}`
+        : "") +
       (status.error ? `, error: ${status.error}` : ""),
   );
   return status;

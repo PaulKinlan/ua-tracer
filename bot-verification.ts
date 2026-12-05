@@ -97,6 +97,14 @@ export function botPublishesRanges(bot: string): boolean {
 
 const BOT_RANGES_TTL_MS = 24 * 60 * 60 * 1000; // refresh cached ranges daily
 const BOT_RANGE_FETCH_TIMEOUT_MS = 5_000; // cold/expired lookups run on GET /
+/** The hourly cron refreshes a source this long before its cached ranges expire. */
+export const BOT_RANGES_REFRESH_AHEAD_MS = 6 * 60 * 60 * 1000;
+/**
+ * After an inline (request-path) fetch fails, the shared isolate cache skips further inline
+ * fetches of that source for this long, so a dead feed does not stall every request by the
+ * full timeout. Verdicts in that time are "unverifiable", as for any failed lookup.
+ */
+export const BOT_RANGE_FAILURE_BACKOFF_MS = 60_000;
 
 export function ipv4ToInt(ip: string): number | null {
   const parts = ip.split(".");
@@ -202,10 +210,68 @@ export interface BotDependencies {
   isolateCache?: boolean;
 }
 let _rangeCache: Map<string, { fetchedAt: number; prefixes: string[] }> | null = null;
+let _rangeFailures: Map<string, number> | null = null;
 
 // DB resets must also invalidate the isolate cache, which is consulted first.
 export function resetBotRangeCache(): void {
   _rangeCache = null;
+  _rangeFailures = null;
+}
+
+async function fetchRangePrefixes(
+  source: { name: string; url: string },
+  fetchImpl: typeof fetch,
+  timeoutMs: number,
+): Promise<string[]> {
+  const signal = AbortSignal.timeout(timeoutMs);
+  const res = await fetchImpl(source.url, { signal });
+  if (!res.ok) throw new Error(`range fetch HTTP ${res.status}`);
+  const json = (await res.json()) as {
+    prefixes?: Array<{ ipv4Prefix?: string; ipv6Prefix?: string }>;
+  };
+  const prefixes = json.prefixes
+    ?.map((p) => p.ipv4Prefix ?? p.ipv6Prefix ?? "")
+    .filter((p) => p.length > 0);
+  if (!prefixes?.length) throw new Error("range source returned no prefixes");
+  return prefixes;
+}
+
+/**
+ * Cron-side refresh: fetch every source whose stored ranges are missing or within
+ * `BOT_RANGES_REFRESH_AHEAD_MS` of expiry, so request-path lookups normally find fresh
+ * ranges in D1 and never fetch a feed inline. A failure keeps the stored ranges; once they
+ * expire, the request path still treats them as unavailable rather than as evidence.
+ */
+export async function refreshBotRanges(
+  db: D1Database,
+  opts: { fetch?: typeof fetch; now?: () => number; timeoutMs?: number } = {},
+): Promise<{ refreshed: number; failed: string[] }> {
+  const now = (opts.now ?? Date.now)();
+  const fetchImpl = opts.fetch ?? fetch;
+  const failed: string[] = [];
+  let refreshed = 0;
+  await Promise.all(
+    BOT_RANGE_SOURCES.map(async (source) => {
+      try {
+        const entry = await getBotRangeCache(db, source.name);
+        const age = now - (entry?.fetchedAt ?? 0);
+        if (entry?.prefixes.length && age < BOT_RANGES_TTL_MS - BOT_RANGES_REFRESH_AHEAD_MS) {
+          return;
+        }
+        const prefixes = await fetchRangePrefixes(
+          source,
+          fetchImpl,
+          opts.timeoutMs ?? BOT_RANGE_FETCH_TIMEOUT_MS,
+        );
+        await setBotRangeCache(db, source.name, now, prefixes);
+        refreshed++;
+      } catch {
+        failed.push(source.name);
+      }
+    }),
+  );
+  if (refreshed > 0) resetBotRangeCache();
+  return { refreshed, failed: failed.sort() };
 }
 
 function usesIsolatedCache(deps: BotDependencies): boolean {
@@ -220,11 +286,15 @@ async function getBotRanges(
 ): Promise<string[] | null> {
   const now = (deps.now ?? Date.now)();
   let cache: Map<string, { fetchedAt: number; prefixes: string[] }>;
+  let failures: Map<string, number>;
   if (usesIsolatedCache(deps)) {
     cache = new Map();
+    failures = new Map();
   } else {
     if (!_rangeCache) _rangeCache = new Map();
+    if (!_rangeFailures) _rangeFailures = new Map();
     cache = _rangeCache;
+    failures = _rangeFailures;
   }
   const cached = cache.get(source.name);
   if (cached?.prefixes.length && now - cached.fetchedAt < BOT_RANGES_TTL_MS) {
@@ -238,22 +308,23 @@ async function getBotRanges(
   let prefixes = dbEntry?.prefixes;
   let fetchedAt = dbEntry?.fetchedAt ?? 0;
   if (!prefixes?.length || now - fetchedAt >= BOT_RANGES_TTL_MS) {
+    // Normally the cron keeps D1 fresh and this inline fetch never runs (see refreshBotRanges).
+    const backoffUntil = failures.get(source.name);
+    if (backoffUntil !== undefined && now < backoffUntil) return null;
     try {
-      const signal = AbortSignal.timeout(deps.rangeFetchTimeoutMs ?? BOT_RANGE_FETCH_TIMEOUT_MS);
-      const res = await (deps.fetch ?? fetch)(source.url, { signal });
-      if (!res.ok) throw new Error(`range fetch HTTP ${res.status}`);
-      const json = (await res.json()) as {
-        prefixes?: Array<{ ipv4Prefix?: string; ipv6Prefix?: string }>;
-      };
-      prefixes = json.prefixes
-        ?.map((p) => p.ipv4Prefix ?? p.ipv6Prefix ?? "")
-        .filter((p) => p.length > 0);
-      if (!prefixes?.length) throw new Error("range source returned no prefixes");
+      prefixes = await fetchRangePrefixes(
+        source,
+        deps.fetch ?? fetch,
+        deps.rangeFetchTimeoutMs ?? BOT_RANGE_FETCH_TIMEOUT_MS,
+      );
       fetchedAt = now;
+      failures.delete(source.name);
       await setBotRangeCache(db, source.name, fetchedAt, prefixes);
     } catch (_e) {
       // A failed lookup (including a stale cache) is not proof of a spoofed bot.
-      // Do not cache an empty set: the next request must be able to retry.
+      // Do not cache an empty set, but back off briefly so a dead feed does not
+      // stall every request in this isolate by the full timeout.
+      failures.set(source.name, now + BOT_RANGE_FAILURE_BACKOFF_MS);
       return null;
     }
   }

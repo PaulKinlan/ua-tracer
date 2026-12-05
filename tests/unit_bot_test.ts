@@ -3,7 +3,12 @@
 
 import { beforeEach, describe, expect, test } from "vitest";
 import { runBackfillVerified } from "../backfill-verified.ts";
-import { botPublishesRanges, classifyBot } from "../bot-verification.ts";
+import {
+  BOT_RANGES_REFRESH_AHEAD_MS,
+  botPublishesRanges,
+  classifyBot,
+  refreshBotRanges,
+} from "../bot-verification.ts";
 import {
   expandIpv6,
   forwardConfirmedRdns,
@@ -320,6 +325,68 @@ describe("unit_bot", () => {
     await seedBotRanges(RANGES);
     const reseeded = await classifyBot("66.249.66.7", "Googlebot/2.1", { db: testDb() });
     expect(reseeded?.status).toBe("verified");
+  });
+
+  test("after a failed inline fetch the shared cache backs off instead of stalling each request", async () => {
+    await clearDb();
+    let calls = 0;
+    await withMockFetch(
+      (() => {
+        calls++;
+        return Promise.resolve(new Response("down", { status: 503 }));
+      }) as typeof fetch,
+      async () => {
+        const first = await classifyBot("66.249.66.7", "Googlebot/2.1", { db: testDb() });
+        const second = await classifyBot("66.249.66.8", "Googlebot/2.1", { db: testDb() });
+        expect(first?.status).toBe("unverifiable");
+        expect(second?.status).toBe("unverifiable");
+      },
+    );
+    expect(calls).toBe(1);
+  });
+
+  test("refreshBotRanges fetches missing or nearly expired feeds and keeps ranges on failure", async () => {
+    await clearDb();
+    const DAY = 24 * 60 * 60 * 1000;
+    const now = 10 * DAY;
+    const insert = (name: string, fetchedAt: number) =>
+      testDb()
+        .prepare("INSERT INTO bot_ranges (name, fetched_at, prefixes_json) VALUES (?, ?, ?)")
+        .bind(name, fetchedAt, JSON.stringify(["198.51.100.0/24"]))
+        .run();
+    await insert("Googlebot", now - 60_000); // fresh: skipped
+    await insert("GPTBot", now - DAY + BOT_RANGES_REFRESH_AHEAD_MS - 1); // near expiry: refreshed
+    await insert("Bingbot", now - 2 * DAY); // expired, and its feed fails below
+
+    const fetched: string[] = [];
+    const res = await refreshBotRanges(testDb(), {
+      now: () => now,
+      fetch: ((input: RequestInfo | URL) => {
+        const url = String(input);
+        fetched.push(url);
+        if (url.includes("bing.com")) return Promise.resolve(new Response("x", { status: 500 }));
+        return Promise.resolve(
+          new Response(JSON.stringify({ prefixes: [{ ipv4Prefix: "192.0.2.0/24" }] })),
+        );
+      }) as typeof fetch,
+    });
+    expect(fetched.some((u) => u.includes("google"))).toBe(false);
+    expect(res.failed).toContain("Bingbot");
+    expect(res.refreshed).toBe(fetched.length - 1);
+    const row = async (name: string) =>
+      testDb()
+        .prepare("SELECT fetched_at, prefixes_json FROM bot_ranges WHERE name = ?")
+        .bind(name)
+        .first<{ fetched_at: number; prefixes_json: string }>();
+    expect((await row("GPTBot"))?.fetched_at).toBe(now);
+    expect((await row("Bingbot"))?.fetched_at).toBe(now - 2 * DAY);
+    // Refreshed ranges are now evidence on the request path, with no inline fetch.
+    const v = await classifyBot("192.0.2.9", "Mozilla/5.0 (compatible; GPTBot/1.0)", {
+      db: testDb(),
+      now: () => now + 1,
+      fetch: (() => Promise.reject(new Error("no inline fetch expected"))) as typeof fetch,
+    });
+    expect(v?.status).toBe("verified");
   });
 
   test("hermetic fetch stub rejects accidental live range fetches", async () => {

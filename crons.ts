@@ -11,6 +11,7 @@ import {
   scanHistoricalChangesIfNeeded,
 } from "./changes.ts";
 import { refreshDailyRollups } from "./reports.ts";
+import { runRdnsVerification } from "./rdns.ts";
 import { pruneExpiredSecurityProbes } from "./security-probes.ts";
 import { runSpoofAlerts } from "./spoof-alerts.ts";
 import { getRepairStatus, pruneExpiredProbes, setRepairStatus } from "./storage.ts";
@@ -102,6 +103,8 @@ export interface RepairStatus {
   notifiedDeliveries?: number;
   spoofAlerts?: number;
   spoofDeliveries?: number;
+  rdnsChecked?: number;
+  rdnsRetagged?: number;
   /** Bot range feeds refreshed this run, and the ones whose fetch failed. */
   rangesRefreshed?: number;
   rangesFailed?: string[];
@@ -148,9 +151,16 @@ export async function runRepairPass(
       ? await opts.backfill(db)
       : await runBackfill(db, { now, log, ...(since ? { since } : {}) });
     const tsNow = now();
+    // Before rollups and snapshots, so reverse-DNS verdicts land in this run's aggregates.
+    const rdns = await runRdnsVerification(db, { now: tsNow, fetchImpl: opts.fetchImpl, log });
+    // Re-tagged traces can be up to two days old: refresh those days' rollups too.
+    const rdnsDays =
+      rdns.retagged > 0
+        ? [0, 1, 2].map((d) => new Date(tsNow - d * 86_400_000).toISOString().slice(0, 10))
+        : [];
     const rollups = since
       ? await refreshDailyRollups(db, tsNow, {
-          traceDays: result.touchedDays ?? [],
+          traceDays: [...new Set([...(result.touchedDays ?? []), ...rdnsDays])].sort(),
           securitySinceMs: since.traceTs,
         })
       : await refreshDailyRollups(db, tsNow);
@@ -200,6 +210,8 @@ export async function runRepairPass(
       notifiedDeliveries: dispatched.emailsSent + dispatched.webhooksSent,
       spoofAlerts: spoof.detected,
       spoofDeliveries: spoof.delivered,
+      rdnsChecked: rdns.checked,
+      rdnsRetagged: rdns.retagged,
       rangesRefreshed: ranges.refreshed,
       rangesFailed: ranges.failed,
     };

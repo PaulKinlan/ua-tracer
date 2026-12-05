@@ -69,6 +69,12 @@ using the trusted edge connection IP (`CF-Connecting-IP` in Workers, **never** c
 Verified operators: **Googlebot, GPTBot, OAI-SearchBot, Bingbot, ClaudeBot / Claude-User /
 Claude-SearchBot, Applebot, PerplexityBot, and Perplexity-User**.
 
+Crawlers that document a reverse-DNS domain instead of IP ranges (**YandexBot**, **Baiduspider**,
+**Yahoo! Slurp**) are checked by forward-confirmed reverse DNS: the IP's PTR name must end in the
+operator's domain and resolve back to the same IP. Lookups go over DNS-over-HTTPS in the hourly cron,
+never on the request path; a visit is first tagged unverifiable, then re-tagged within the hour, and
+later visits from the same IP use the cached verdict for 7 days.
+
 ## Unsolicited & security recon probes
 
 - **Well-known / agent files** (`/robots.txt`, `/sitemap.xml`, `/llms.txt`, `/llms-full.txt`,

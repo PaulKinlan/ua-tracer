@@ -21,7 +21,11 @@ import {
   tracesToCsv,
 } from "../reports.ts";
 import { classifySecurityProbe, logSecurityProbe } from "../security-probes.ts";
-import { computeRobotsScorecard, robotsScorecard } from "../robots-scorecard.ts";
+import {
+  computeRobotsScorecard,
+  robotsScorecard,
+  robotsScorecardHtml,
+} from "../robots-scorecard.ts";
 import {
   CAPABILITY_FEATURES,
   capabilityMatrix,
@@ -1813,6 +1817,26 @@ describe("reports", () => {
       expect(by.get("gptbot")).toMatchObject({ eligibleTraces: 0, grade: "insufficient-data" });
       // Violators sort first.
       expect(card.rows[0].familySlug).toBe("ccbot");
+    });
+
+    test("reverse-DNS bots count only once the check has verified them", async () => {
+      const yUa = "Mozilla/5.0 (compatible; YandexBot/3.0; +http://yandex.com/bots)";
+      for (let i = 0; i < 3; i++) await seedBot(`y-${i}`, yUa, "YandexBot", "verified", ["css"]);
+      await seedBot("y-pending", yUa, "YandexBot", "unverifiable", ["robots-disallowed"]);
+      await seedBot("y-spoof", yUa, "YandexBot", "unverified", ["robots-disallowed"]);
+      const card = await computeRobotsScorecard(testDb(), { now });
+      expect(card.rows).toHaveLength(1);
+      expect(card.rows[0]).toMatchObject({
+        label: "YandexBot",
+        traces: 3,
+        uncheckedTraces: 1,
+        spoofedTrapTraces: 1,
+        grade: "respects",
+      });
+      // No agent profile exists for this bot, so the row is not a dead /agent/ link.
+      const html = robotsScorecardHtml(card);
+      expect(html).toContain("YandexBot");
+      expect(html).not.toContain("/agent/yandexbot");
     });
 
     test("the snapshot serves a stored scorecard until it is an hour old", async () => {

@@ -7,7 +7,8 @@
 //  - legacy Deno-migrated traces have `ipSource === undefined`, so provenance is inferred from
 //    the stored forwarding headers (`x-forwarded-for` / `x-real-ip`) and re-tagged `unverifiable`
 //    when claimed or unknown (ua-tracer-4c9).
-import { botPublishesRanges, type BotVerification, classifyBot } from "./bot-verification.ts";
+import { type BotVerification, botPublishesRanges, classifyBot } from "./bot-verification.ts";
+import { isRdnsBotName } from "./rdns.ts";
 import { type IpSource, type TraceRecord, traceRecordFromRow } from "./storage.ts";
 
 export interface BackfillVerifiedResult {
@@ -103,14 +104,15 @@ export async function runBackfillVerified(
       if (classified && source !== "peer") {
         unprovenanced++;
         if (classified.status === "verified") withheldVerified++;
-        if (botPublishesRanges(classified.bot)) {
+        // Range and reverse-DNS checks both judge the address, so an untrusted one gets neither.
+        if (botPublishesRanges(classified.bot) || isRdnsBotName(classified.bot)) {
           result = {
             bot: classified.bot,
             status: "unverifiable",
             note:
               source === "unknown"
-                ? `no client address was recorded for this trace, so ${classified.bot} ranges could not be checked`
-                : `the recorded client address came from a forwarding header, which the client writes, so ${classified.bot} ranges were not checked against it`,
+                ? `no client address was recorded for this trace, so ${classified.bot} could not be checked against it`
+                : `the recorded client address came from a forwarding header, which the client writes, so ${classified.bot} was not checked against it`,
           };
         }
       }

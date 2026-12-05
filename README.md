@@ -69,6 +69,12 @@ using the trusted edge connection IP (`CF-Connecting-IP` in Workers, **never** c
 Verified operators: **Googlebot, GPTBot, OAI-SearchBot, Bingbot, ClaudeBot / Claude-User /
 Claude-SearchBot, Applebot, PerplexityBot, and Perplexity-User**.
 
+Crawlers that document a reverse-DNS domain instead of IP ranges (**YandexBot**, **Baiduspider**,
+**Yahoo! Slurp**) are checked by forward-confirmed reverse DNS: the IP's PTR name must end in the
+operator's domain and resolve back to the same IP. Lookups go over DNS-over-HTTPS in the hourly cron,
+never on the request path; a visit is first tagged unverifiable, then re-tagged within the hour, and
+later visits from the same IP use the cached verdict for 7 days.
+
 ## Unsolicited & security recon probes
 
 - **Well-known / agent files** (`/robots.txt`, `/sitemap.xml`, `/llms.txt`, `/llms-full.txt`,
@@ -90,10 +96,22 @@ Claude-SearchBot, Applebot, PerplexityBot, and Perplexity-User**.
 - **`/robots-scorecard`** — robots.txt compliance scorecard: for each named bot over 30 days, how
   many traces fetched the robots.txt-disallowed `/r-disallowed/` trap, how many robots.txt requests
   named it (7 days), and spoofed-UA trap fetches kept apart from the real bot's verdict.
+- **`/capabilities`** — "Can bots use it?": a caniuse-style table of what each verified bot family
+  does with a page (CSS, fonts, AVIF, redirects, JS, ES modules, fetch, Wasm, workers, WebSocket,
+  WebMCP, UA client hints, Web Bot Auth, robots.txt and media-query traps) over 30 days of CIDR or
+  Web Bot Auth verified traces. JSON at `/api/capabilities`.
 - **`/spoofing`** — bot spoofing alerts: an hourly detector flags any network that sends 5+ requests
   in 24 hours claiming a bot whose published IP ranges it is not in (once a week per bot and
   network). Atom at `/spoofing.xml`, JSON at `/api/spoofing-alerts`, and email/webhook delivery for
   `/changes` subscribers who tick "spoofing alerts" (webhook event `spoofing.alerts`).
+- **`/links`** — private labelled test links for your own agent: create a link with a label
+  (`POST /api/test-links`), point the agent at `/?l={linkId}`, and read only its traces at a private
+  `/links/{viewToken}` (JSON at `/api/links/{viewToken}`). Links expire after 30 days; the traces are
+  still ordinary public traces.
+- **`/dataset`** — the open dataset: every trace, one file set per UTC day, exported by the hourly
+  cron to R2 the day after (gzipped NDJSON parts + `manifest.json` with SHA-256s, index at
+  `/data/v1/index.json`). IPs are cut to /24 or /48 and headers are left out. Needs the optional
+  `DATA` R2 binding (bucket `ua-tracer-data`); without it the page says the export has not run.
 - **`/trace/{id}`** — trace detail page with server-side SVG request waterfall, edge telemetry strip,
   cookie/hint badges, redacted headers, client-side resource waterfall, and auto-refresh via
   `/static/trace-live.js`.

@@ -141,8 +141,20 @@ map_one() {
     robots-scorecard.ts)
       printf '%s\n' tests/reports_test.ts tests/http_test.ts
       ;;
+    capabilities.ts)
+      printf '%s\n' tests/reports_test.ts tests/http_test.ts
+      ;;
     spoof-alerts.ts)
       printf '%s\n' tests/changes_test.ts tests/cron_test.ts tests/http_test.ts
+      ;;
+    test-links.ts)
+      printf '%s\n' tests/http_test.ts
+      ;;
+    rdns.ts)
+      printf '%s\n' tests/unit_bot_test.ts tests/cron_test.ts tests/http_test.ts
+      ;;
+    dataset.ts)
+      printf '%s\n' tests/cron_test.ts tests/http_test.ts
       ;;
     snapshots.ts)
       printf '%s\n' \

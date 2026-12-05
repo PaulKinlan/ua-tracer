@@ -31,6 +31,7 @@ import {
   getTraceStats,
   listHits,
   recentProbes,
+  redactTestLinkParam,
   seedTrace,
 } from "../storage.ts";
 
@@ -537,6 +538,11 @@ describe("http", () => {
       ["/api/drift", "DELETE", read],
       ["/robots-scorecard", "POST", read],
       ["/api/robots-scorecard", "DELETE", read],
+      ["/capabilities", "POST", read],
+      ["/api/capabilities", "DELETE", read],
+      ["/links", "POST", read],
+      ["/api/test-links", "GET", "POST, OPTIONS"],
+      ["/links/abcdefghijklmnopqrstuvwx", "POST", read],
       ["/api/changes", "DELETE", read],
       ["/api/subscriptions", "GET", "POST, OPTIONS"],
       ["/changes/confirm/token1234567890123", "POST", read],
@@ -1559,5 +1565,110 @@ describe("http", () => {
 
     const sitemap = await (await handler(req("/sitemap.xml"), testEnv())).text();
     expect(sitemap).toContain("https://uatracer.com/drift.xml");
+  });
+
+  test("private labelled test links group only the traces minted through the link", async () => {
+    const create = await handler(
+      req("/api/test-links", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ label: "my <agent> v1" }),
+      }),
+      testEnv(),
+      connInfo("198.51.100.20"),
+    );
+    expect(create.status).toBe(201);
+    expect(create.headers.get("cache-control")).toContain("no-store");
+    const link = (await create.json()) as {
+      label: string;
+      visitUrl: string;
+      resultsUrl: string;
+      apiUrl: string;
+    };
+    expect(link.label).toBe("my <agent> v1");
+    const visitPath = new URL(link.visitUrl).pathname + new URL(link.visitUrl).search;
+    const resultsPath = new URL(link.resultsUrl).pathname;
+    const apiPath = new URL(link.apiUrl).pathname;
+
+    const agentUa = "MyAgent/1.0 (+https://example.com/agent)";
+    const visit = await handler(
+      req(visitPath, { headers: { "user-agent": agentUa } }),
+      testEnv(),
+      connInfo("198.51.100.21"),
+    );
+    expect(visit.status).toBe(200);
+    const { id: linkedTrace, secret: linkedSecret } = traceBaseFromHtml(await visit.text());
+    // A plain homepage visit and a visit with a made-up link id are not grouped.
+    await handler(
+      req("/", { headers: { "user-agent": "Other/1.0" } }),
+      testEnv(),
+      connInfo("198.51.100.22"),
+    );
+    await handler(
+      req("/?l=AAAAAAAAAAAAAAAAAAAAAA", { headers: { "user-agent": "Other/1.0" } }),
+      testEnv(),
+      connInfo("198.51.100.22"),
+    );
+
+    const api = (await (await handler(req(apiPath), testEnv())).json()) as {
+      traces: Array<{ id: string; ua: string }>;
+    };
+    expect(api.traces.map((t) => t.id)).toEqual([linkedTrace]);
+    expect(api.traces[0].ua).toBe(agentUa);
+
+    const page = await handler(req(resultsPath), testEnv());
+    expect(page.headers.get("cache-control")).toContain("no-store");
+    const html = await page.text();
+    expect(html).toContain("my &lt;agent&gt; v1");
+    expect(html).toContain(`href="/trace/${linkedTrace}"`);
+    expect(html).toContain("noindex");
+    expect(html).toContain('<meta name="referrer" content="no-referrer">');
+
+    // A probe sub-request whose Referer is the linked homepage keeps the link id out of the trace.
+    const linkId = new URL(link.visitUrl).searchParams.get("l") as string;
+    await handler(
+      req(`/r/${linkedTrace}/${linkedSecret}/style.css`, {
+        headers: { "user-agent": agentUa, referer: `https://uatracer.com/?l=${linkId}` },
+      }),
+      testEnv(),
+      connInfo("198.51.100.21"),
+    );
+    const traceApi = await (await handler(req(`/api/trace/${linkedTrace}`), testEnv())).text();
+    expect(traceApi).toContain("?l=[redacted]");
+    expect(traceApi).not.toContain(linkId);
+    // Percent-encoded names and values are masked too.
+    expect(redactTestLinkParam(`https://uatracer.com/?%6C=${linkId}`)).toBe(
+      "https://uatracer.com/?%6C=[redacted]",
+    );
+    expect(redactTestLinkParam("https://uatracer.com/?x=1&l=%61%62c")).toBe(
+      "https://uatracer.com/?x=1&l=[redacted]",
+    );
+
+    expect((await handler(req("/links/%"), testEnv())).status).toBe(404);
+    expect((await handler(req("/api/links/%E0%A4"), testEnv())).status).toBe(404);
+    expect((await handler(req("/links/not-a-real-token-123456"), testEnv())).status).toBe(404);
+    expect((await handler(req("/api/links/not-a-real-token-123456"), testEnv())).status).toBe(404);
+    expect((await handler(req("/links"), testEnv())).status).toBe(200);
+  });
+
+  test("test link creation needs a label and is rate-limited per address", async () => {
+    const post = (label: string) =>
+      handler(
+        req("/api/test-links", {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({ label }).toString(),
+        }),
+        testEnv(),
+        connInfo("198.51.100.30"),
+      );
+    expect((await post("   ")).status).toBe(400);
+    for (let i = 0; i < 10; i++) expect((await post(`run ${i}`)).status).toBe(201);
+    // Concurrent requests can't overshoot the cap: the check is part of the INSERT.
+    const burst = await Promise.all([post("race a"), post("race b"), post("race c")]);
+    expect(burst.map((r) => r.status)).toEqual([429, 429, 429]);
+    const limited = await post("one too many");
+    expect(limited.status).toBe(429);
+    expect(await limited.text()).toContain("Too many test links");
   });
 });

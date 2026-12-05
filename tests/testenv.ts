@@ -71,6 +71,9 @@ const TABLES = [
   "capability_changes",
   "spoof_alerts",
   "subscription_topics",
+  "test_links",
+  "test_link_traces",
+  "rdns_results",
 ] as const;
 
 export type KnownTable = (typeof TABLES)[number];

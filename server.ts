@@ -12,12 +12,23 @@ import {
 } from "./changes.ts";
 import { securityProbeSummarySnapshot, tracesTotal, uaLeaderboard } from "./snapshots.ts";
 import { robotsScorecard, robotsScorecardHtml } from "./robots-scorecard.ts";
+import { capabilityMatrix, capabilityMatrixHtml } from "./capabilities.ts";
 import {
   listSpoofAlerts,
   SPOOF_TOPIC,
   spoofAlertsAtomXml,
   spoofAlertsPageHtml,
 } from "./spoof-alerts.ts";
+import {
+  createTestLink,
+  recordTestLinkVisit,
+  testLinkCreatedHtml,
+  testLinkResults,
+  testLinkResultsHtml,
+  testLinksFormHtml,
+  testLinkUrls,
+} from "./test-links.ts";
+import { dataPathToKey, datasetPageHtml, readDatasetIndex, serveDatasetFile } from "./dataset.ts";
 import { handleScheduledRepair, repairHealth } from "./crons.ts";
 import {
   assetBase,
@@ -142,6 +153,8 @@ export interface Env {
     timestamp?: string;
   };
   UA_TRACER_CRON?: string;
+  /** R2 bucket for the daily open dataset (`dataset.ts`); optional. */
+  DATA?: R2Bucket;
   GIT_COMMIT?: string;
   WORKERS_CI_COMMIT_SHA?: string;
   /** Workers Rate Limiting binding for trace minting on `/` (wrangler.jsonc `ratelimits`). */
@@ -1122,6 +1135,8 @@ async function handleHomepage(
   } catch {
     console.warn(`[homepage] could not store root hit for trace ${id}; seed may still exist`);
   }
+  const testLinkId = reqUrl.searchParams.get("l");
+  if (testLinkId) await recordTestLinkVisit(db, testLinkId, id, ts);
 
   console.log(`[homepage] trace=${id} ip=${ip.slice(0, 80)} ua="${ua.slice(0, 80)}"`);
 
@@ -2155,16 +2170,22 @@ function allowedMethodsFor(path: string): string[] | null {
     path === "/api/drift" ||
     path === "/robots-scorecard" ||
     path === "/api/robots-scorecard" ||
+    path === "/capabilities" ||
+    path === "/api/capabilities" ||
     path === "/spoofing" ||
     path === "/spoofing.xml" ||
     path === "/api/spoofing-alerts" ||
+    path === "/dataset" ||
     path === "/api/changes" ||
     path === "/api/security-probes"
   ) {
     return READ_METHODS;
   }
-  if (path === "/api/subscriptions") {
+  if (path === "/api/subscriptions" || path === "/api/test-links") {
     return ["POST", "OPTIONS"];
+  }
+  if (path === "/links" || /^\/links\/[^/]+$/.test(path) || /^\/api\/links\/[^/]+$/.test(path)) {
+    return READ_METHODS;
   }
   if (path === "/traces" || path === "/traces/") return READ_METHODS;
   if (
@@ -2185,6 +2206,7 @@ function allowedMethodsFor(path: string): string[] | null {
     return PROBE_METHODS;
   }
   if (path === "/sitemap.xml" || path === "/sitemap_index.xml") return READ_METHODS;
+  if (path.startsWith("/data/v1/")) return READ_METHODS;
   if (wellKnownResponse(path, "") !== null) return READ_METHODS;
   return null;
 }
@@ -2227,7 +2249,9 @@ async function buildSitemap(db: D1Database, origin: string): Promise<string> {
   urls.push({ loc: `${origin}/changes.xml`, priority: "0.6", lastmod: now });
   urls.push({ loc: `${origin}/drift.xml`, priority: "0.6", lastmod: now });
   urls.push({ loc: `${origin}/robots-scorecard`, priority: "0.7", lastmod: now });
+  urls.push({ loc: `${origin}/capabilities`, priority: "0.8", lastmod: now });
   urls.push({ loc: `${origin}/spoofing`, priority: "0.7", lastmod: now });
+  urls.push({ loc: `${origin}/dataset`, priority: "0.6", lastmod: now });
   urls.push({ loc: `${origin}/compare`, priority: "0.7", lastmod: now });
   urls.push({ loc: `${origin}/security`, priority: "0.7", lastmod: now });
   urls.push({ loc: `${origin}/about`, priority: "0.7", lastmod: now });
@@ -2470,8 +2494,22 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
   if (path === "/robots-scorecard" || path === "/api/robots-scorecard") {
     return await handleRobotsScorecard(req, env.DB, build, cacheVersion);
   }
+  if (path === "/capabilities" || path === "/api/capabilities") {
+    return await handleCapabilities(req, env.DB, build, cacheVersion);
+  }
   if (path === "/spoofing" || path === "/spoofing.xml" || path === "/api/spoofing-alerts") {
     return await handleSpoofing(req, env.DB, build, cacheVersion);
+  }
+  if (
+    path === "/links" ||
+    path === "/api/test-links" ||
+    path.startsWith("/links/") ||
+    path.startsWith("/api/links/")
+  ) {
+    return await handleTestLinks(req, env.DB, trustedPeerIp(ctx) ?? ip, build);
+  }
+  if (path === "/dataset" || path.startsWith("/data/v1/")) {
+    return await handleDataset(req, env.DATA, build, cacheVersion);
   }
   if (path === "/api/changes") {
     return await handleApiChanges(req, env.DB, cacheVersion);
@@ -2668,6 +2706,139 @@ async function handleSpoofing(
   );
 }
 
+async function handleCapabilities(
+  req: Request,
+  db: D1Database,
+  build?: BuildInfo,
+  cacheVersion?: string,
+): Promise<Response> {
+  return edgeCached(
+    req,
+    300,
+    async () => {
+      const matrix = await capabilityMatrix(db);
+      if (new URL(req.url).pathname === "/api/capabilities") {
+        return new Response(JSON.stringify(matrix), {
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(capabilityMatrixHtml(matrix, build), {
+        headers: { "content-type": "text/html; charset=utf-8" },
+      });
+    },
+    cacheVersion,
+  );
+}
+
+async function handleTestLinks(
+  req: Request,
+  db: D1Database,
+  peerIp: string,
+  build?: BuildInfo,
+): Promise<Response> {
+  const path = new URL(req.url).pathname;
+  const html = (body: string, status = 200) =>
+    new Response(body, {
+      status,
+      headers: noStore({ "content-type": "text/html; charset=utf-8" }),
+    });
+  const json = (value: unknown, status = 200) =>
+    new Response(JSON.stringify(value), {
+      status,
+      headers: noStore({ "content-type": "application/json" }),
+    });
+
+  if (path === "/links") return html(testLinksFormHtml(build));
+
+  if (path === "/api/test-links") {
+    const ct = (req.headers.get("content-type") ?? "").toLowerCase();
+    const wantsJson =
+      ct.includes("application/json") ||
+      (req.headers.get("accept") ?? "").toLowerCase().includes("application/json");
+    const bodyText = await readBoundedBody(req, 2048);
+    if (bodyText === null) return payloadTooLarge(2048);
+    let label: string | null = null;
+    if (ct.includes("application/json")) {
+      try {
+        const parsed = JSON.parse(bodyText) as { label?: unknown };
+        if (typeof parsed?.label === "string") label = parsed.label;
+      } catch {
+        return json({ ok: false, message: "Invalid JSON body." }, 400);
+      }
+    } else {
+      label = new URLSearchParams(bodyText).get("label");
+    }
+    const result = await createTestLink(db, { label, peerIp });
+    if (!result.ok) {
+      return wantsJson
+        ? json({ ok: false, message: result.message }, result.status)
+        : html(testLinksFormHtml(build, result.message), result.status);
+    }
+    if (wantsJson) {
+      return json(
+        {
+          ok: true,
+          label: result.link.label,
+          expiresAt: new Date(result.link.expiresAt).toISOString(),
+          ...testLinkUrls(result.link, CANONICAL_ORIGIN),
+        },
+        201,
+      );
+    }
+    return html(testLinkCreatedHtml(result.link, CANONICAL_ORIGIN, build), 201);
+  }
+
+  const isApi = path.startsWith("/api/links/");
+  let token: string;
+  try {
+    token = decodeURIComponent(path.slice(isApi ? "/api/links/".length : "/links/".length));
+  } catch {
+    token = ""; // malformed escape: same answer as an unknown link
+  }
+  const results = token ? await testLinkResults(db, token) : null;
+  if (!results) {
+    return isApi
+      ? json({ ok: false, message: "Unknown or expired test link." }, 404)
+      : html(testLinksFormHtml(build, "That test link is unknown or has expired."), 404);
+  }
+  if (isApi) {
+    return json({
+      label: results.link.label,
+      expiresAt: new Date(results.link.expiresAt).toISOString(),
+      visitUrl: testLinkUrls(results.link, CANONICAL_ORIGIN).visitUrl,
+      traces: results.traces.map((t) => ({ ...t, url: `${CANONICAL_ORIGIN}/trace/${t.id}` })),
+    });
+  }
+  return html(testLinkResultsHtml(results, CANONICAL_ORIGIN, build));
+}
+
+async function handleDataset(
+  req: Request,
+  bucket: R2Bucket | undefined,
+  build?: BuildInfo,
+  cacheVersion?: string,
+): Promise<Response> {
+  const path = new URL(req.url).pathname;
+  if (path === "/dataset") {
+    return edgeCached(
+      req,
+      600,
+      async () => {
+        const index = bucket ? await readDatasetIndex(bucket) : null;
+        return new Response(datasetPageHtml(index, build), {
+          headers: { "content-type": "text/html; charset=utf-8" },
+        });
+      },
+      cacheVersion,
+    );
+  }
+  const key = dataPathToKey(path);
+  if (!key) return new Response("Not found", { status: 404 });
+  return edgeCached(req, key.endsWith("index.json") ? 3600 : 86400, () =>
+    serveDatasetFile(bucket, key),
+  );
+}
+
 function llmsTxtBody(origin: string): string {
   return [
     "# ua-tracer",
@@ -2682,8 +2853,13 @@ function llmsTxtBody(origin: string): string {
     `- Bot Drift Watchlist (Atom 1.0): ${origin}/drift.xml`,
     `- robots.txt compliance scorecard: ${origin}/robots-scorecard`,
     `- robots.txt compliance scorecard (JSON): ${origin}/api/robots-scorecard`,
+    `- Can bots use it? (verified bot capability table): ${origin}/capabilities`,
+    `- Bot capability table (JSON): ${origin}/api/capabilities`,
     `- Bot spoofing alerts: ${origin}/spoofing`,
     `- Bot spoofing alerts (Atom 1.0): ${origin}/spoofing.xml`,
+    `- Private labelled test links for your own agent: ${origin}/links`,
+    `- Open dataset (daily NDJSON, anonymised): ${origin}/dataset`,
+    `- Open dataset index (JSON): ${origin}/data/v1/index.json`,
     `- Verified Bot Capability Changes: ${origin}/changes`,
     `- Verified Bot Capability Changes (Atom 1.0): ${origin}/changes.xml`,
     `- Capability Changes JSON API: ${origin}/api/changes`,

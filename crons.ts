@@ -10,7 +10,9 @@ import {
   type EmailSenderBinding,
   scanHistoricalChangesIfNeeded,
 } from "./changes.ts";
+import { runDatasetExport } from "./dataset.ts";
 import { refreshDailyRollups } from "./reports.ts";
+import { runRdnsVerification } from "./rdns.ts";
 import { pruneExpiredSecurityProbes } from "./security-probes.ts";
 import { runSpoofAlerts } from "./spoof-alerts.ts";
 import { getRepairStatus, pruneExpiredProbes, setRepairStatus } from "./storage.ts";
@@ -102,6 +104,9 @@ export interface RepairStatus {
   notifiedDeliveries?: number;
   spoofAlerts?: number;
   spoofDeliveries?: number;
+  rdnsChecked?: number;
+  rdnsRetagged?: number;
+  datasetDaysExported?: number;
   /** Bot range feeds refreshed this run, and the ones whose fetch failed. */
   rangesRefreshed?: number;
   rangesFailed?: string[];
@@ -131,6 +136,7 @@ export async function runRepairPass(
     log?: (line: string) => void;
     email?: EmailSenderBinding;
     fetchImpl?: typeof fetch;
+    dataBucket?: R2Bucket;
     /** Fetch for bot IP-range feeds; defaults to the global fetch. */
     rangeFetch?: typeof fetch;
   } = {},
@@ -148,9 +154,16 @@ export async function runRepairPass(
       ? await opts.backfill(db)
       : await runBackfill(db, { now, log, ...(since ? { since } : {}) });
     const tsNow = now();
+    // Before rollups and snapshots, so reverse-DNS verdicts land in this run's aggregates.
+    const rdns = await runRdnsVerification(db, { now: tsNow, fetchImpl: opts.fetchImpl, log });
+    // Re-tagged traces can be up to two days old: refresh those days' rollups too.
+    const rdnsDays =
+      rdns.retagged > 0
+        ? [0, 1, 2].map((d) => new Date(tsNow - d * 86_400_000).toISOString().slice(0, 10))
+        : [];
     const rollups = since
       ? await refreshDailyRollups(db, tsNow, {
-          traceDays: result.touchedDays ?? [],
+          traceDays: [...new Set([...(result.touchedDays ?? []), ...rdnsDays])].sort(),
           securitySinceMs: since.traceTs,
         })
       : await refreshDailyRollups(db, tsNow);
@@ -176,6 +189,7 @@ export async function runRepairPass(
       fetchImpl: opts.fetchImpl,
       log,
     });
+    const dataset = await runDatasetExport(db, opts.dataBucket, { now: tsNow, log });
     const mark = { at: runStart, hitRowid };
     await setIncrementalState(db, {
       marks: [...(state?.marks ?? []), mark].slice(-2),
@@ -200,6 +214,9 @@ export async function runRepairPass(
       notifiedDeliveries: dispatched.emailsSent + dispatched.webhooksSent,
       spoofAlerts: spoof.detected,
       spoofDeliveries: spoof.delivered,
+      rdnsChecked: rdns.checked,
+      rdnsRetagged: rdns.retagged,
+      datasetDaysExported: dataset.exported.length,
       rangesRefreshed: ranges.refreshed,
       rangesFailed: ranges.failed,
     };
@@ -278,7 +295,7 @@ export interface CronRunOutcome {
  * Gated on `UA_TRACER_CRON === "1"` so non-production workers skip scheduled runs.
  */
 export async function handleScheduledRepair(
-  env: { DB: D1Database; UA_TRACER_CRON?: string; EMAIL?: EmailSenderBinding },
+  env: { DB: D1Database; UA_TRACER_CRON?: string; EMAIL?: EmailSenderBinding; DATA?: R2Bucket },
   opts: {
     backfill?: (db: D1Database) => Promise<BackfillResult>;
     now?: () => number;
@@ -296,6 +313,7 @@ export async function handleScheduledRepair(
   const status = await runRepairPass(env.DB, {
     ...opts,
     email: opts.email ?? env.EMAIL,
+    dataBucket: env.DATA,
   });
   if (status.error || status.unsettled > 0) {
     throw new Error(

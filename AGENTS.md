@@ -14,8 +14,8 @@ Live at uatracer.com, **Cloudflare Workers + Cloudflare D1** (`wrangler.jsonc`).
 
 The **entrypoint is `server.ts`** (exported `handler` + Cloudflare Worker `default` export with
 `fetch` and `scheduled`). All runtime Worker modules (`server.ts`, `storage.ts`,
-`bot-verification.ts`, `signals.ts`, `probes.ts`, `security-probes.ts`, `reports.ts`, `snapshots.ts`, `robots-scorecard.ts`, `views.ts`,
-`crons.ts`, `changes.ts`, `spoof-alerts.ts`, `backfill.ts`, `backfill-verified.ts`) are free of `node:*` imports so they bundle
+`bot-verification.ts`, `signals.ts`, `probes.ts`, `security-probes.ts`, `reports.ts`, `snapshots.ts`, `robots-scorecard.ts`, `capabilities.ts`, `views.ts`,
+`crons.ts`, `changes.ts`, `spoof-alerts.ts`, `test-links.ts`, `rdns.ts`, `dataset.ts`, `backfill.ts`, `backfill-verified.ts`) are free of `node:*` imports so they bundle
 cleanly for Cloudflare Workers. Node-only SQLite/REST adapters live in `d1-client.ts` and CLI
 scripts live under `tools/` and `deploy-check.ts`. Every tracked top-level `.ts` module must appear
 in `map_one()` in `tools/fast-gate.sh` and in the table below (`tests/gate_mapping_test.ts`
@@ -27,21 +27,25 @@ enforces both):
 | `storage.ts`                          | D1 schema accessors, transactional `commitHit` batch, agent family grouping, header redaction & bounds, reserved evidence namespace. Pure Worker code. |
 | `d1-client.ts`                        | Node-only D1 adapters (`createSqliteD1` over `node:sqlite`, `applySchema`, `createRemoteD1` REST client, `openCliD1`). Never imported by Worker.|
 | `bot-verification.ts`                 | Published IPv4 + IPv6 CIDR verification (`verified` / `unverified` / `unverifiable`) across 13 feeds + D1-cached daily range refresh.            |
+| `rdns.ts`                             | Forward-confirmed reverse-DNS verification (DNS-over-HTTPS) for crawlers that document a domain instead of IP ranges (Yandex, Baidu, Yahoo); cached verdicts, hourly cron re-tagging. |
 | `signals.ts`                          | RFC 9421 Web Bot Auth parsing & SSRF-safe Ed25519 verification plus datacenter/header anomaly detection. Pure Worker code (no `node:*`).        |
 | `probes.ts`                           | Probe URL contract, memoized PNGs, CSS/JS/Wasm/Worker/module/manifest/Markdown/Speculation-Rules generators, `TRACE_LIVE_JS`, `PROBE_KINDS`.    |
 | `security-probes.ts`                  | Unknown-404 recon classifier (6 categories), burst-deduplicated D1 writer, hourly spike series, campaigns, CSV export, 30-day pruning.           |
 | `snapshots.ts`                        | `stats_snapshots` read-through cache: UA leaderboard, trace total and security summaries as one-row reads, refreshed every 5 min or by the cron. |
 | `robots-scorecard.ts`                 | robots.txt compliance scorecard (`/robots-scorecard`, `/api/robots-scorecard`): trap fetches vs robots.txt requests per named bot, one snapshot row. |
+| `capabilities.ts`                     | "Can bots use it?" table (`/capabilities`, `/api/capabilities`): feature support per verified bot family (fetching, JS, client hints, Web Bot Auth, politeness), one snapshot row. |
 | `reports.ts`                          | Multi-filter trace queries, crawler capability heatmap, agent scorecards & comparisons, cohorts, ASN spoofing breakdown, daily rollups, CSV export. |
 | `views.ts`                            | Pure HTML + inline SVG rendering (`homepageHtml`, `tracesPageHtml`, `traceDetailHtml`, `reportsPageHtml`, `/changes`, `/security`, `/agent/*`, `/compare`, OG SVGs). |
 | `crons.ts`                            | Cloudflare Cron Trigger repair handler (`handleScheduledRepair`), rollup refresh, expired probe pruning, change detection dispatch, `/api/health` repair telemetry. |
 | `changes.ts`                          | Verified-bot capability change detector, Atom XML feed builder (`/changes.xml`), double-opt-in email (`send_email`) & SSRF-safe HMAC webhook subscriptions. Pure Worker code. |
 | `spoof-alerts.ts`                     | Hourly bot spoofing detector (claimed bot + ASN outside published ranges), `/spoofing`, `/spoofing.xml`, `/api/spoofing-alerts`, and delivery to subscribers on the `spoofing` topic. |
+| `test-links.ts`                       | Private labelled test links: `/links` form, `POST /api/test-links`, `/?l={linkId}` visits tied to the link, private results at `/links/{viewToken}` and `/api/links/{viewToken}`. |
+| `dataset.ts`                          | Daily open dataset on R2 (`DATA` binding): anonymised gzipped NDJSON per UTC day + manifest + index, `/dataset` and `/data/v1/*`; `isDayArchived` gates D1 retention. |
 | `backfill.ts`                         | Recomputes trace stats & reconciles `ua_aggregates` in D1; imported by `crons.ts` and `tools/run-backfill.ts`.                                  |
 | `backfill-verified.ts`                | Re-tags traces with IPv4/IPv6 CIDR verdicts respecting explicit `ip_source` vs legacy Deno provenance; imported by `tools/run-backfill-verified.ts`.|
 | `deploy-check.ts`                     | Standalone deploy verification (`node deploy-check.ts`): samples `/api/health` for `CF_VERSION_METADATA.id`.                                      |
 | `vitest.config.ts`                    | Vitest runner configuration (Node environment, `tests/*_test.ts`).                                                                               |
-| `migrations/`                         | D1 SQL schema migrations (`0001_initial.sql`, `0002_rollups_and_signals.sql`, `0003_change_detector.sql`, `0004_stats_snapshots.sql`, `0005_probes_path_index.sql`, `0006_spoof_alerts.sql`).                                    |
+| `migrations/`                         | D1 SQL schema migrations (`0001_initial.sql`, `0002_rollups_and_signals.sql`, `0003_change_detector.sql`, `0004_stats_snapshots.sql`, `0005_probes_path_index.sql`, `0006_spoof_alerts.sql`, `0007_test_links.sql`, `0008_rdns_results.sql`).                                    |
 | `tools/`                              | Gate dispatchers (`fast-gate.sh`, `full-gate.sh`, `check.conf`, `check-cmd.sh`), Deno KV export/SQL/verify scripts, CLI backfill runners, and `tools/prod-probe-loop.ts`. |
 | `tests/`                              | Vitest suites + `tests/testenv.ts` (hermetic `:memory:` SQLite D1 + fail-closed `globalThis.fetch` blocker).                                    |
 | `docs/`                               | Gate budgets & mapping ([docs/speed.md](docs/speed.md)) and Deno KV cutover runbook ([docs/cloudflare-migration.md](docs/cloudflare-migration.md)).|
@@ -83,7 +87,11 @@ verifies all three):
 | `security-probes.ts`                                                                                                                                               | `security_probes_test`, `reports_test`, `cron_test`, `http_test`                                                |
 | `snapshots.ts`                                                                                                                                                    | `reports_test`, `cron_test`, `http_test`                                                                         |
 | `robots-scorecard.ts`                                                                                                                                             | `reports_test`, `http_test`                                                                                      |
+| `capabilities.ts`                                                                                                                                                 | `reports_test`, `http_test`                                                                                      |
 | `spoof-alerts.ts`                                                                                                                                                 | `changes_test`, `cron_test`, `http_test`                                                                         |
+| `test-links.ts`                                                                                                                                                   | `http_test`                                                                                                      |
+| `rdns.ts`                                                                                                                                                         | `unit_bot_test`, `cron_test`, `http_test`                                                                        |
+| `dataset.ts`                                                                                                                                                      | `cron_test`, `http_test`                                                                                         |
 | `reports.ts`                                                                                                                                                       | `reports_test`, `http_test`, `scale_and_profiles_test`                                                          |
 | `views.ts`                                                                                                                                                         | `unit_views_test`, `unit_format_test`, `reports_test`, `http_test`                                              |
 | `crons.ts`                                                                                                                                                         | `cron_test`, `http_test`, `gate_mapping_test` (`/api/health` and scheduled repair contract)                     |
@@ -124,7 +132,10 @@ State lives in D1 (`migrations/0001_initial.sql`):
   for burst deduplication (`30`-day TTL, pruned hourly).
 - `bot_ranges` & `repair_status` — cached CIDR lists and last scheduled repair status.
 - `spoof_alerts` — one row per (claimed bot, ASN) spoofing burst, at most weekly per pair, with
-  `notified_at` for delivery; `change_subscriptions.topics` opts a subscriber into them (`spoof-alerts.ts`).
+  `notified_at` for delivery; `subscription_topics` opts a subscriber into them (`spoof-alerts.ts`).
+- `test_links` & `test_link_traces` — labelled test links (random visit id + private view token,
+  30-day expiry) and the traces minted through `/?l={linkId}` (`test-links.ts`).
+- `rdns_results` — forward-confirmed reverse-DNS verdicts per (IP, bot), reused for 7 days (`rdns.ts`).
 - `stats_snapshots` — precomputed JSON aggregates (UA leaderboard, trace total, security summaries)
   keyed by name, so shared stats cost one row read instead of a full scan (`snapshots.ts`).
 

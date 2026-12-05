@@ -2,12 +2,24 @@
 // unverified / unverifiable (IPv4 + IPv6 CIDR matching).
 
 import { beforeEach, describe, expect, test } from "vitest";
+import { runBackfillVerified } from "../backfill-verified.ts";
 import {
   BOT_RANGES_REFRESH_AHEAD_MS,
   botPublishesRanges,
   classifyBot,
   refreshBotRanges,
 } from "../bot-verification.ts";
+import {
+  expandIpv6,
+  forwardConfirmedRdns,
+  RDNS_BOTS,
+  RDNS_CACHE_TTL_MS,
+  RDNS_ERROR_BACKOFF_MS,
+  resetRdnsSchemaFlag,
+  reverseName,
+  runRdnsVerification,
+} from "../rdns.ts";
+import { seedTrace } from "../storage.ts";
 import { clearDb, seedBotRanges, testDb, withMockFetch } from "./testenv.ts";
 
 const RANGES: Record<string, string[]> = {
@@ -386,5 +398,287 @@ describe("unit_bot", () => {
       const res = await classifyBot("66.249.66.7", "Googlebot/2.1", { db: testDb() });
       expect(res?.status).toBe("unverifiable");
     });
+  });
+});
+
+describe("forward-confirmed reverse DNS", () => {
+  beforeEach(async () => {
+    await clearDb();
+  });
+  const yandex = RDNS_BOTS.find((b) => b.name === "YandexBot");
+  if (!yandex) throw new Error("YandexBot missing from RDNS_BOTS");
+  const YANDEX_UA = "Mozilla/5.0 (compatible; YandexBot/3.0; +http://yandex.com/bots)";
+
+  /** A fake DNS-over-HTTPS server answering from fixed PTR and A/AAAA tables. */
+  function fakeDoh(
+    ptr: Record<string, string[]>,
+    addr: Record<string, string[]>,
+    calls: string[] = [],
+  ): typeof fetch {
+    return async (input) => {
+      const url = new URL(String(input));
+      calls.push(`${url.searchParams.get("type")} ${url.searchParams.get("name")}`);
+      const name = url.searchParams.get("name") ?? "";
+      const type = url.searchParams.get("type");
+      const data = type === "PTR" ? (ptr[name] ?? []) : (addr[`${type} ${name}`] ?? []);
+      const code = type === "PTR" ? 12 : type === "A" ? 1 : 28;
+      return new Response(
+        JSON.stringify({
+          Status: data.length ? 0 : 3,
+          Answer: data.map((d) => ({ name, type: code, data: d })),
+        }),
+        { headers: { "content-type": "application/dns-json" } },
+      );
+    };
+  }
+
+  test("reverse names for IPv4 and IPv6", () => {
+    expect(reverseName("5.255.253.1")).toBe("1.253.255.5.in-addr.arpa");
+    expect(reverseName("::ffff:5.255.253.1")).toBe("1.253.255.5.in-addr.arpa");
+    expect(expandIpv6("2a02:6b8::1")).toBe("2a0206b8000000000000000000000001");
+    expect(reverseName("2a02:6b8::1")?.startsWith("1.0.0.0.")).toBe(true);
+    expect(reverseName("2a02:6b8::1")?.endsWith(".8.b.6.0.2.0.a.2.ip6.arpa")).toBe(true);
+    expect(reverseName("not-an-ip")).toBeNull();
+    expect(expandIpv6("1::2::3")).toBeNull();
+  });
+
+  test("verifies only when the PTR is in the operator's domain and resolves back", async () => {
+    const dns = fakeDoh(
+      {
+        "1.253.255.5.in-addr.arpa": ["5-255-253-1.spider.yandex.com."],
+        "2.113.0.203.in-addr.arpa": ["evil.yandex.com.attacker.example."],
+        "3.113.0.203.in-addr.arpa": ["fake.spider.yandex.com."],
+      },
+      {
+        "A 5-255-253-1.spider.yandex.com": ["5.255.253.1"],
+        "A fake.spider.yandex.com": ["5.255.253.99"],
+      },
+    );
+    expect(await forwardConfirmedRdns("5.255.253.1", yandex, dns)).toMatchObject({
+      status: "verified",
+      hostname: "5-255-253-1.spider.yandex.com",
+    });
+    expect((await forwardConfirmedRdns("203.0.113.2", yandex, dns)).status).toBe("unverified");
+    expect((await forwardConfirmedRdns("203.0.113.3", yandex, dns)).note).toContain(
+      "does not resolve back",
+    );
+    expect((await forwardConfirmedRdns("203.0.113.4", yandex, dns)).note).toContain(
+      "no reverse DNS name",
+    );
+    await expect(
+      forwardConfirmedRdns("5.255.253.1", yandex, async () => new Response("x", { status: 502 })),
+    ).rejects.toThrow("DoH HTTP 502");
+  });
+
+  test("classifyBot tags a reverse-DNS bot unverifiable, the cron re-tags it, then the cache answers", async () => {
+    resetRdnsSchemaFlag();
+    const now = Date.UTC(2026, 11, 5, 12);
+    const first = await classifyBot("5.255.253.1", YANDEX_UA, { db: testDb(), now: () => now });
+    expect(first).toMatchObject({ bot: "YandexBot", status: "unverifiable" });
+
+    const seed = async (id: string, ip: string) => {
+      const verified = await classifyBot(ip, YANDEX_UA, { db: testDb(), now: () => now });
+      await seedTrace(
+        testDb(),
+        {
+          id,
+          ts: now - 60_000,
+          ua: YANDEX_UA,
+          ip,
+          ipSource: "peer",
+          method: "GET",
+          headers: {},
+          verified,
+        },
+        {
+          id,
+          ts: now - 60_000,
+          ua: YANDEX_UA,
+          ip,
+          assetCount: 0,
+          jsRan: false,
+          kinds: [],
+          verified,
+        },
+      );
+    };
+    await seed("y-real", "5.255.253.1");
+    await seed("y-fake", "203.0.113.9");
+
+    const calls: string[] = [];
+    const dns = fakeDoh(
+      { "1.253.255.5.in-addr.arpa": ["5-255-253-1.spider.yandex.com."] },
+      { "A 5-255-253-1.spider.yandex.com": ["5.255.253.1"] },
+      calls,
+    );
+    const run = await runRdnsVerification(testDb(), { now, fetchImpl: dns });
+    expect(run).toMatchObject({ checked: 2, verified: 1, unverified: 1, errors: 0, retagged: 2 });
+    const rows = await testDb()
+      .prepare("SELECT id, verified_status FROM traces ORDER BY id")
+      .all<{ id: string; verified_status: string }>();
+    expect(rows.results).toEqual([
+      { id: "y-fake", verified_status: "unverified" },
+      { id: "y-real", verified_status: "verified" },
+    ]);
+
+    // A second run finds nothing left to check.
+    calls.length = 0;
+    expect((await runRdnsVerification(testDb(), { now, fetchImpl: dns })).checked).toBe(0);
+    expect(calls).toEqual([]);
+
+    // New visits use the cached verdict with no DNS traffic.
+    expect(
+      await classifyBot("5.255.253.1", YANDEX_UA, { db: testDb(), now: () => now }),
+    ).toMatchObject({
+      status: "verified",
+      note: "forward-confirmed reverse DNS: 5-255-253-1.spider.yandex.com",
+    });
+    expect(
+      (await classifyBot("203.0.113.9", YANDEX_UA, { db: testDb(), now: () => now }))?.status,
+    ).toBe("unverified");
+  });
+
+  test("a DNS outage leaves traces unverifiable and retries next run", async () => {
+    resetRdnsSchemaFlag();
+    const now = Date.UTC(2026, 11, 5, 12);
+    const verified = { bot: "YandexBot", status: "unverifiable" as const, note: "pending" };
+    await seedTrace(
+      testDb(),
+      {
+        id: "y1",
+        ts: now - 1000,
+        ua: YANDEX_UA,
+        ip: "5.255.253.1",
+        ipSource: "peer",
+        method: "GET",
+        headers: {},
+        verified,
+      },
+      {
+        id: "y1",
+        ts: now - 1000,
+        ua: YANDEX_UA,
+        ip: "5.255.253.1",
+        assetCount: 0,
+        jsRan: false,
+        kinds: [],
+        verified,
+      },
+    );
+    const run = await runRdnsVerification(testDb(), {
+      now,
+      fetchImpl: async () => {
+        throw new Error("offline");
+      },
+    });
+    expect(run).toMatchObject({ checked: 0, errors: 1, retagged: 0 });
+
+    // The failed pair backs off so it can't hold the batch, then is retried.
+    const dns = fakeDoh(
+      { "1.253.255.5.in-addr.arpa": ["5-255-253-1.spider.yandex.com."] },
+      { "A 5-255-253-1.spider.yandex.com": ["5.255.253.1"] },
+      [],
+    );
+    const soon = await runRdnsVerification(testDb(), { now: now + 60_000, fetchImpl: dns });
+    expect(soon.checked).toBe(0);
+    const later = await runRdnsVerification(testDb(), {
+      now: now + RDNS_ERROR_BACKOFF_MS + 1,
+      fetchImpl: dns,
+    });
+    expect(later).toMatchObject({ checked: 1, verified: 1, retagged: 1 });
+  });
+
+  test("a failed refresh of an expired verdict also backs off", async () => {
+    resetRdnsSchemaFlag();
+    const now = Date.UTC(2026, 11, 5, 12);
+    const pending = { bot: "YandexBot", status: "unverifiable" as const, note: "pending" };
+    await seedTrace(
+      testDb(),
+      {
+        id: "e1",
+        ts: now - 1000,
+        ua: YANDEX_UA,
+        ip: "5.255.253.1",
+        ipSource: "peer",
+        method: "GET",
+        headers: {},
+        verified: pending,
+      },
+      {
+        id: "e1",
+        ts: now - 1000,
+        ua: YANDEX_UA,
+        ip: "5.255.253.1",
+        assetCount: 0,
+        jsRan: false,
+        kinds: [],
+        verified: pending,
+      },
+    );
+    await testDb()
+      .prepare(
+        "INSERT OR REPLACE INTO rdns_results (ip, bot, status, hostname, note, checked_at) VALUES (?, 'YandexBot', 'verified', 'x', 'old', ?)",
+      )
+      .bind("5.255.253.1", now - RDNS_CACHE_TTL_MS - 1)
+      .run();
+    const failing = async () => {
+      throw new Error("offline");
+    };
+    expect((await runRdnsVerification(testDb(), { now, fetchImpl: failing })).errors).toBe(1);
+    const row = await testDb()
+      .prepare("SELECT status FROM rdns_results WHERE ip = ?")
+      .bind("5.255.253.1")
+      .first<{ status: string }>();
+    expect(row?.status).toBe("error");
+    expect(
+      (await runRdnsVerification(testDb(), { now: now + 60_000, fetchImpl: failing })).errors,
+    ).toBe(0);
+  });
+
+  test("only peer-sourced traces take a reverse-DNS verdict, in the cron and in backfill", async () => {
+    resetRdnsSchemaFlag();
+    const now = Date.now();
+    const pending = { bot: "YandexBot", status: "unverifiable" as const, note: "pending" };
+    const seed = (id: string, ipSource: "peer" | "claimed") =>
+      seedTrace(
+        testDb(),
+        {
+          id,
+          ts: now - 1000,
+          ua: YANDEX_UA,
+          ip: "5.255.253.1",
+          ipSource,
+          method: "GET",
+          headers: {},
+          verified: pending,
+        },
+        {
+          id,
+          ts: now - 1000,
+          ua: YANDEX_UA,
+          ip: "5.255.253.1",
+          assetCount: 0,
+          jsRan: false,
+          kinds: [],
+          verified: pending,
+        },
+      );
+    await seed("peer", "peer");
+    await seed("claimed", "claimed");
+    const dns = fakeDoh(
+      { "1.253.255.5.in-addr.arpa": ["5-255-253-1.spider.yandex.com."] },
+      { "A 5-255-253-1.spider.yandex.com": ["5.255.253.1"] },
+      [],
+    );
+    expect((await runRdnsVerification(testDb(), { now, fetchImpl: dns })).retagged).toBe(1);
+    // The cached verdict is positive now; backfill must still not trust the claimed address.
+    await runBackfillVerified(testDb(), { log: () => {}, warn: () => {} });
+    const rows = await testDb()
+      .prepare("SELECT id, verified_status FROM traces ORDER BY id")
+      .all<{ id: string; verified_status: string }>();
+    expect(rows.results).toEqual([
+      { id: "claimed", verified_status: "unverifiable" },
+      { id: "peer", verified_status: "verified" },
+    ]);
   });
 });

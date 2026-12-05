@@ -860,8 +860,8 @@ describe("gate_mapping", () => {
       {
         name: "wrong existing file where named symbol is absent",
         from: peerRef,
-        to: "(`trustedPeerIp`, bot-verification.ts:152)",
-        expect: /cites bot-verification\.ts:152, but nothing it names is on that line/,
+        to: "(`trustedPeerIp`, bot-verification.ts:153)",
+        expect: /cites bot-verification\.ts:153, but nothing it names is on that line/,
       },
       {
         name: "in-range wrong line on literal-anchored config citation",

@@ -21,7 +21,18 @@ import {
   tracesToCsv,
 } from "../reports.ts";
 import { classifySecurityProbe, logSecurityProbe } from "../security-probes.ts";
-import { computeRobotsScorecard, robotsScorecard } from "../robots-scorecard.ts";
+import {
+  computeRobotsScorecard,
+  robotsScorecard,
+  robotsScorecardHtml,
+} from "../robots-scorecard.ts";
+import {
+  CAPABILITY_FEATURES,
+  capabilityMatrix,
+  capabilityMatrixHtml,
+  computeCapabilityMatrix,
+  supportLevel,
+} from "../capabilities.ts";
 import { handler } from "../server.ts";
 import {
   readThroughSnapshot,
@@ -1808,6 +1819,26 @@ describe("reports", () => {
       expect(card.rows[0].familySlug).toBe("ccbot");
     });
 
+    test("reverse-DNS bots count only once the check has verified them", async () => {
+      const yUa = "Mozilla/5.0 (compatible; YandexBot/3.0; +http://yandex.com/bots)";
+      for (let i = 0; i < 3; i++) await seedBot(`y-${i}`, yUa, "YandexBot", "verified", ["css"]);
+      await seedBot("y-pending", yUa, "YandexBot", "unverifiable", ["robots-disallowed"]);
+      await seedBot("y-spoof", yUa, "YandexBot", "unverified", ["robots-disallowed"]);
+      const card = await computeRobotsScorecard(testDb(), { now });
+      expect(card.rows).toHaveLength(1);
+      expect(card.rows[0]).toMatchObject({
+        label: "YandexBot",
+        traces: 3,
+        uncheckedTraces: 1,
+        spoofedTrapTraces: 1,
+        grade: "respects",
+      });
+      // No agent profile exists for this bot, so the row is not a dead /agent/ link.
+      const html = robotsScorecardHtml(card);
+      expect(html).toContain("YandexBot");
+      expect(html).not.toContain("/agent/yandexbot");
+    });
+
     test("the snapshot serves a stored scorecard until it is an hour old", async () => {
       await seedBot("cc-1", "CCBot/2.0", "CCBot", "unverifiable", ["robots-disallowed"]);
       const first = await robotsScorecard(testDb(), { now });
@@ -1836,6 +1867,168 @@ describe("reports", () => {
         rows: Array<Record<string, unknown>>;
       };
       expect(json.rows[0]).toMatchObject({ familySlug: "ccbot", grade: "violates" });
+    });
+  });
+
+  describe("can bots use it? capability table", () => {
+    const DAY = 24 * 60 * 60 * 1000;
+    const now = Date.UTC(2026, 11, 1, 12, 0, 0);
+
+    async function seed(
+      id: string,
+      ua: string,
+      bot: string,
+      status: "verified" | "unverified",
+      kinds: string[],
+      headers: Record<string, string> = {},
+    ) {
+      const verified = { bot, status, note: "test" } as const;
+      const ts = now - DAY;
+      await seedTrace(
+        testDb(),
+        { id, ts, ua, ip: "66.249.66.1", ipSource: "peer", method: "GET", headers, verified },
+        {
+          id,
+          ts,
+          ua,
+          ip: "66.249.66.1",
+          assetCount: kinds.length,
+          jsRan: kinds.includes("js-ran"),
+          kinds: kinds as never,
+          verified,
+        },
+      );
+    }
+
+    test("supportLevel thresholds", () => {
+      expect(supportLevel(5, 2)).toEqual({ level: "unknown", pct: 0, count: 5 });
+      // Inverted counts are supporting traces even below the sample minimum.
+      expect(supportLevel(0, 2, true)).toEqual({ level: "unknown", pct: 0, count: 2 });
+      expect(supportLevel(2, 2, true)).toEqual({ level: "unknown", pct: 0, count: 0 });
+      // Classification uses the exact share: 49.95% rounds to 50 but is still "partial".
+      expect(supportLevel(999, 2000)).toMatchObject({ level: "partial", pct: 50 });
+      expect(supportLevel(0, 4).level).toBe("no");
+      expect(supportLevel(1, 4)).toMatchObject({ level: "partial", pct: 25 });
+      expect(supportLevel(2, 4)).toMatchObject({ level: "yes", pct: 50 });
+      // Inverted (politeness): nobody hit the trap is "yes"; some did is "partial".
+      expect(supportLevel(0, 4, true)).toMatchObject({ level: "yes", pct: 100 });
+      expect(supportLevel(1, 4, true)).toMatchObject({ level: "partial", pct: 75 });
+      expect(supportLevel(4, 4, true).level).toBe("no");
+    });
+
+    test("builds cells from verified traces only", async () => {
+      const g = "Mozilla/5.0 (compatible; Googlebot/2.1) Chrome/140";
+      await seed("g1", g, "Googlebot", "verified", ["css", "js", "js-ran", "module-ran"], {
+        "Sec-CH-UA": '"Chromium";v="140"',
+      });
+      await seed("g2", g, "Googlebot", "verified", ["css", "js", "js-ran"], {
+        "sec-ch-ua": '"Chromium";v="140"',
+      });
+      await seed("g3", g, "Googlebot", "verified", ["css", "robots-disallowed"]);
+      // Spoofers ran Wasm: must not show up.
+      for (let i = 0; i < 3; i++) await seed(`s${i}`, g, "Googlebot", "unverified", ["wasm-ran"]);
+      await seed("gpt1", "GPTBot/1.1", "GPTBot", "verified", []);
+
+      const m = await computeCapabilityMatrix(testDb(), { now });
+      expect(m.bots).toEqual([
+        { familySlug: "googlebot", label: "Googlebot", samples: 3 },
+        { familySlug: "gptbot", label: "GPTBot", samples: 1 },
+      ]);
+      const cell = (key: string, bot = "googlebot") =>
+        m.features.find((f) => f.key === key)?.cells[bot];
+      expect(cell("css")).toMatchObject({ level: "yes", pct: 100 });
+      expect(cell("js-ran")).toMatchObject({ level: "yes", pct: 66.7 });
+      expect(cell("module-ran")).toMatchObject({ level: "partial", pct: 33.3 });
+      expect(cell("wasm-ran")?.level).toBe("no");
+      expect(cell("client-hints")).toMatchObject({ level: "yes", count: 2 });
+      expect(cell("web-bot-auth")?.level).toBe("no");
+      expect(cell("robots")).toMatchObject({ level: "partial", pct: 66.7 });
+      expect(cell("css", "gptbot")?.level).toBe("unknown");
+      expect(m.features).toHaveLength(CAPABILITY_FEATURES.length);
+    });
+
+    test("signature-only traces are credited to the signer, not the claimed bot", async () => {
+      const g = "Mozilla/5.0 (compatible; Googlebot/2.1)";
+      const wba = (id: string, verified: boolean, agent: string) =>
+        seedTrace(
+          testDb(),
+          {
+            id,
+            ts: now - DAY,
+            ua: g,
+            ip: "198.51.100.7",
+            ipSource: "peer",
+            method: "GET",
+            headers: {},
+            verified: { bot: "Googlebot", status: "unverified", note: "test" },
+            webBotAuth: {
+              present: true,
+              label: "sig1",
+              agent,
+              keyId: "k1",
+              tag: "web-bot-auth",
+              coveredComponents: ["@authority"],
+              created: 1,
+              expires: 2,
+              verified,
+              verifyNote: verified ? "ok" : "bad signature",
+            },
+          },
+          {
+            id,
+            ts: now - DAY,
+            ua: g,
+            ip: "198.51.100.7",
+            assetCount: 1,
+            jsRan: true,
+            kinds: ["js-ran"] as never,
+            verified: { bot: "Googlebot", status: "unverified", note: "test" },
+          },
+        );
+      for (let i = 0; i < 3; i++) await wba(`ok${i}`, true, '"https://signer.example"');
+      // Failed signatures are filtered out in SQL, so they can't crowd out real ones.
+      for (let i = 0; i < 3; i++) await wba(`bad${i}`, false, '"https://signer.example"');
+
+      const m = await computeCapabilityMatrix(testDb(), { now });
+      expect(m.bots).toEqual([
+        { familySlug: "signed:signer.example", label: "Signed by signer.example", samples: 3 },
+      ]);
+      const html = capabilityMatrixHtml(m);
+      expect(html).not.toContain("/agent/signed");
+      // Hosts that differ only in punctuation stay in separate columns.
+      for (let i = 0; i < 3; i++) await wba(`dash${i}`, true, '"https://signer-example"');
+      const m2 = await computeCapabilityMatrix(testDb(), { now });
+      expect(m2.bots.map((b) => b.familySlug).sort()).toEqual([
+        "signed:signer-example",
+        "signed:signer.example",
+      ]);
+    });
+
+    test("bots without a registered family get one column each, without profile links", async () => {
+      await seed("y1", "Mozilla/5.0 (compatible; YandexBot/3.0)", "YandexBot", "verified", ["css"]);
+      await seed("b1", "Mozilla/5.0 (compatible; Baiduspider/2.0)", "Baiduspider", "verified", []);
+      await seed("s1", "Mozilla/5.0 (compatible; Yahoo! Slurp)", "Yahoo! Slurp", "verified", []);
+      const m = await computeCapabilityMatrix(testDb(), { now });
+      expect(m.bots.map((b) => b.label).sort()).toEqual([
+        "Baiduspider",
+        "Yahoo! Slurp",
+        "YandexBot",
+      ]);
+      expect(m.features.find((f) => f.key === "css")?.cells["bot:yandexbot"]?.count).toBe(1);
+      expect(capabilityMatrixHtml(m)).not.toContain('href="/agent/bot');
+    });
+
+    test("routes serve the cached table", async () => {
+      await seed("g1", "Googlebot/2.1", "Googlebot", "verified", ["css"]);
+      const cached = await capabilityMatrix(testDb());
+      expect(cached.bots).toHaveLength(1);
+      const html = await (await handler(req("/capabilities"), testEnv())).text();
+      expect(html).toContain("Can bots use it?");
+      expect(html).toContain('href="/agent/googlebot"');
+      const json = (await (await handler(req("/api/capabilities"), testEnv())).json()) as {
+        bots: unknown[];
+      };
+      expect(json.bots).toHaveLength(1);
     });
   });
 });

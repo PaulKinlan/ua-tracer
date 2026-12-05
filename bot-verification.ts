@@ -1,4 +1,5 @@
 // Published bot CIDR verification (IPv4 + IPv6); dependencies can be supplied by callers.
+import { classifyRdnsBot } from "./rdns.ts";
 import { getBotRangeCache, setBotRangeCache } from "./storage.ts";
 
 export interface BotVerification {
@@ -407,6 +408,8 @@ export async function classifyBot(
       };
     }
   }
+  const rdns = await classifyRdnsBot(ipNorm, ua, deps.db, (deps.now ?? Date.now)());
+  if (rdns) return rdns;
   for (const u of UNVERIFIABLE_BOTS) {
     if (u.uaMatches.some((m) => uaLower.includes(m.toLowerCase()))) {
       return {

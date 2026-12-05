@@ -87,6 +87,9 @@ Claude-SearchBot, Applebot, PerplexityBot, and Perplexity-User**.
 - **`/reports`** — analytics dashboard with daily SVG activity trend chart, crawler capability
   heatmap matrix, bot spoofing & offending ASN breakdown, HTTP/TLS telemetry, and recon summary
   (`?window=24h|7d|30d|all`).
+- **`/robots-scorecard`** — robots.txt compliance scorecard: for each named bot over 30 days, how
+  many traces fetched the robots.txt-disallowed `/r-disallowed/` trap, how many robots.txt requests
+  named it (7 days), and spoofed-UA trap fetches kept apart from the real bot's verdict.
 - **`/trace/{id}`** — trace detail page with server-side SVG request waterfall, edge telemetry strip,
   cookie/hint badges, redacted headers, client-side resource waterfall, and auto-refresh via
   `/static/trace-live.js`.
@@ -96,6 +99,7 @@ Claude-SearchBot, Applebot, PerplexityBot, and Perplexity-User**.
   - `/api/stats` — full analytics snapshot JSON backing `/reports`.
   - `/api/drift` — Bot Drift Watchlist JSON comparing verified bot capability rates in the last 7 days vs the prior 30-day baseline (day -37 to day -7).
   - `/drift.xml` — Atom 1.0 XML feed of notable verified bot capability shifts in the Bot Drift Watchlist.
+  - `/api/robots-scorecard` — the robots.txt compliance scorecard as JSON.
   - `/api/security-probes` — recon probe summary + recent deduplicated scanner buckets.
   - `/api/health` — `{ ok, ts, build, repair }` (`CF_VERSION_METADATA.id` + cron health).
 

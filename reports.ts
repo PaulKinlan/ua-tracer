@@ -67,33 +67,58 @@ export interface TraceQueryFilters {
   sinceMs?: number;
   limit?: number;
   offset?: number;
+  /**
+   * Keyset cursor from a previous page's `nextBefore`: return traces strictly older than it in
+   * `ts DESC, id ASC` order. Takes precedence over `offset`.
+   */
+  before?: string;
 }
 
 /**
- * Filtered trace counts stop at this many rows, so a broad filter reads at most this many index
- * entries instead of the whole table. Paging past it is refused for the same reason.
+ * Legacy `offset` paging (old `?p=` / `?offset=` links) reads every skipped row, so it stops here.
+ * New links page with `before` cursors, which read only the rows they return.
  */
-export const TRACE_COUNT_CAP = 10_000;
+export const TRACE_OFFSET_CAP = 10_000;
+
+export interface TraceCursor {
+  ts: number;
+  id: string;
+}
+
+/** Encode a keyset cursor (`<ts>.<id>`) for the row after which the next page starts. */
+export function encodeTraceCursor(c: TraceCursor): string {
+  return `${c.ts}.${c.id}`;
+}
+
+/** Parse a `before` cursor; anything malformed is ignored (first page). */
+export function parseTraceCursor(raw: string | null | undefined): TraceCursor | null {
+  const m = /^(\d{1,16})\.([A-Za-z0-9_-]{1,64})$/.exec((raw ?? "").trim());
+  if (!m) return null;
+  const ts = Number(m[1]);
+  return Number.isSafeInteger(ts) ? { ts, id: m[2] } : null;
+}
 
 export interface TraceQueryResult {
   traces: TraceStats[];
-  /** Matching traces, or `TRACE_COUNT_CAP` when `totalCapped` is set. */
-  total: number;
-  /** True when more than `TRACE_COUNT_CAP` traces match and `total` is a lower bound. */
-  totalCapped?: boolean;
+  /**
+   * Total traces, only for the unfiltered list (from a cheap snapshot). Filtered lists report no
+   * total: counting their matches meant scanning the whole table on every page view.
+   */
+  total?: number;
+  /** More traces match beyond this page. */
+  hasMore: boolean;
+  /** Cursor for the next (older) page, when `hasMore`. */
+  nextBefore?: string;
 }
 
 export async function queryTraces(
   db: D1Database,
   filters: TraceQueryFilters,
   opts: {
-    /** Cheap source for the unfiltered total (e.g. a snapshot), instead of `COUNT(*)`. */
+    /** Cheap source for the unfiltered total (e.g. a snapshot); never `COUNT(*)`. */
     unfilteredTotal?: () => Promise<number>;
-    /** Override `TRACE_COUNT_CAP` (tests). */
-    countCap?: number;
   } = {},
 ): Promise<TraceQueryResult> {
-  const countCap = Math.max(1, opts.countCap ?? TRACE_COUNT_CAP);
   const limit = Math.min(Math.max(1, filters.limit ?? 50), 200);
   const offset = Math.max(0, filters.offset ?? 0);
   const where: string[] = [];
@@ -101,7 +126,7 @@ export async function queryTraces(
 
   const uaTrimmed = (filters.ua ?? "").trim();
   if (uaTrimmed.length > MAX_TRACE_UA_CHARS) {
-    return { traces: [], total: 0 };
+    return { traces: [], hasMore: false };
   }
   if (uaTrimmed) {
     const exactKey = normUa(uaTrimmed);
@@ -141,8 +166,9 @@ export async function queryTraces(
     params.push(filters.asn);
   }
   if (filters.country) {
-    where.push("UPPER(country) = UPPER(?)");
-    params.push(filters.country.trim().slice(0, 16));
+    // Countries are stored upper-case (Cloudflare ISO codes), so `country = ?` uses its index.
+    where.push("country = ?");
+    params.push(filters.country.trim().slice(0, 16).toUpperCase());
   }
   if (filters.proto) {
     where.push("http_protocol = ?");
@@ -153,33 +179,20 @@ export async function queryTraces(
     params.push(filters.sinceMs);
   }
 
-  const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
-  let total: number;
-  let totalCapped = false;
-  // A snapshot total of 0 may predate the first traces, so it falls through to a bounded count.
-  const hinted = where.length === 0 && opts.unfilteredTotal ? await opts.unfilteredTotal() : 0;
-  if (hinted > 0) {
-    total = hinted;
-    if (total > countCap) {
-      total = countCap;
-      totalCapped = true;
-    }
-  } else {
-    const countRow = await db
-      .prepare(
-        `SELECT COUNT(*) AS total FROM (SELECT 1 FROM traces ${whereSql} LIMIT ${countCap + 1})`,
-      )
-      .bind(...params)
-      .first<{ total: number }>();
-    total = Number(countRow?.total ?? 0);
-    if (total > countCap) {
-      total = countCap;
-      totalCapped = true;
-    }
+  const unfiltered = where.length === 0;
+  const cursor = parseTraceCursor(filters.before);
+  if (cursor) {
+    // `ts <= ?` gives SQLite an index range; the OR breaks ties within the same millisecond.
+    where.push("ts <= ? AND (ts < ? OR id > ?)");
+    params.push(cursor.ts, cursor.ts, cursor.id);
   }
-  if (total === 0) return { traces: [], total: 0 };
-  if (offset >= countCap) return { traces: [], total, ...(totalCapped ? { totalCapped } : {}) };
+  const useOffset = cursor ? 0 : offset;
+  const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+  const total = unfiltered && opts.unfilteredTotal ? await opts.unfilteredTotal() : undefined;
+  const withTotal = total !== undefined ? { total } : {};
+  if (useOffset >= TRACE_OFFSET_CAP) return { traces: [], hasMore: false, ...withTotal };
 
+  // One extra row says whether an older page exists, without counting every match.
   const rows = await db
     .prepare(
       `SELECT id, ts, ua, ip, verified_json, asset_count, js_ran, kinds_json,
@@ -188,13 +201,17 @@ export async function queryTraces(
      ORDER BY ts DESC, id ASC
      LIMIT ? OFFSET ?`,
     )
-    .bind(...params, limit, offset)
+    .bind(...params, limit + 1, useOffset)
     .all<Parameters<typeof traceStatsFromRow>[0]>();
 
+  const hasMore = rows.results.length > limit;
+  const traces = rows.results.slice(0, limit).map(traceStatsFromRow);
+  const last = traces[traces.length - 1];
   return {
-    traces: rows.results.map(traceStatsFromRow),
-    total,
-    ...(totalCapped ? { totalCapped } : {}),
+    traces,
+    hasMore,
+    ...(hasMore && last ? { nextBefore: encodeTraceCursor({ ts: last.ts, id: last.id }) } : {}),
+    ...withTotal,
   };
 }
 
@@ -1004,6 +1021,35 @@ export async function compareAgentsReport(
  * Compare a single trace's sub-resource count and JS execution against recent traces
  * from the same agent family (or exact normalized UA for generic buckets).
  */
+/** Per-family baseline totals over the most recent traces (at most `BASELINE_SAMPLE_LIMIT` each). */
+export type FamilyBaselines = Record<string, { n: number; totalAssets: number; jsCount: number }>;
+
+/**
+ * Scan the latest `BASELINE_SCAN_LIMIT` traces once and total them per agent family. Shared by every
+ * trace page, so callers should serve it from a snapshot rather than rescan per view.
+ */
+export async function computeFamilyBaselines(db: D1Database): Promise<FamilyBaselines> {
+  const res = await db
+    .prepare(
+      `SELECT ua, bot_name, asset_count, js_ran FROM traces
+       ORDER BY ts DESC, id ASC
+       LIMIT ?`,
+    )
+    .bind(BASELINE_SCAN_LIMIT)
+    .all<{ ua: string; bot_name: string | null; asset_count: number; js_ran: number }>();
+  const out: FamilyBaselines = {};
+  for (const r of res.results) {
+    const slug = classifyAgentFamily(r.ua, r.bot_name).slug;
+    const b = out[slug] ?? { n: 0, totalAssets: 0, jsCount: 0 };
+    if (b.n >= BASELINE_SAMPLE_LIMIT) continue;
+    b.n += 1;
+    b.totalAssets += Number(r.asset_count ?? 0);
+    if (r.js_ran) b.jsCount += 1;
+    out[slug] = b;
+  }
+  return out;
+}
+
 export async function traceBaselineComparison(
   db: D1Database,
   trace: {
@@ -1013,13 +1059,20 @@ export async function traceBaselineComparison(
     jsRan: boolean;
     sinceMs?: number;
   },
+  opts: {
+    /** Cached `computeFamilyBaselines`, used for named families when there is no `sinceMs`. */
+    familyBaselines?: () => Promise<FamilyBaselines>;
+  } = {},
 ): Promise<TraceBaselineComparison | null> {
   const family = classifyAgentFamily(trace.ua, trace.botName);
   const isGenericFamily = family.slug === "other" || family.slug === "other-bots";
   const hasSince = trace.sinceMs !== undefined && Number.isFinite(trace.sinceMs);
 
   const samples: Array<{ assetCount: number; jsRan: boolean }> = [];
-  if (isGenericFamily) {
+  let totals: { n: number; totalAssets: number; jsCount: number } | null = null;
+  if (!isGenericFamily && !hasSince && opts.familyBaselines) {
+    totals = (await opts.familyBaselines())[family.slug] ?? { n: 0, totalAssets: 0, jsCount: 0 };
+  } else if (isGenericFamily) {
     const clauses = ["norm_ua = ?"];
     const params: unknown[] = [normUa(trace.ua)];
     if (hasSince) {
@@ -1056,15 +1109,18 @@ export async function traceBaselineComparison(
     }
   }
 
-  if (samples.length === 0) return null;
-
-  const sampleSize = samples.length;
-  let totalAssets = 0;
-  let jsCount = 0;
-  for (const s of samples) {
-    totalAssets += s.assetCount;
-    if (s.jsRan) jsCount += 1;
+  if (!totals) {
+    totals = { n: samples.length, totalAssets: 0, jsCount: 0 };
+    for (const s of samples) {
+      totals.totalAssets += s.assetCount;
+      if (s.jsRan) totals.jsCount += 1;
+    }
   }
+  if (totals.n === 0) return null;
+
+  const sampleSize = totals.n;
+  const totalAssets = totals.totalAssets;
+  const jsCount = totals.jsCount;
 
   const avgAssets = round2(totalAssets / sampleSize);
   const jsRatePct = pct(jsCount, sampleSize);

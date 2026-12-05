@@ -813,13 +813,7 @@ function traceRows(traces: TraceStats[]): string {
 const REQ_TABLE_HEAD =
   "<thead><tr><th scope='col'>Timestamp</th><th scope='col'>User Agent</th><th scope='col'>Assets</th></tr></thead>";
 
-function pager(
-  page: number,
-  total: number,
-  size: number,
-  href: (p: number) => string,
-  totalIsLowerBound = false,
-): string {
+function pager(page: number, total: number, size: number, href: (p: number) => string): string {
   const pages = Math.max(1, Math.ceil(total / size));
   if (pages <= 1) return "";
   const prev =
@@ -830,7 +824,30 @@ function pager(
       : `<span class="muted">next →</span>`;
   const start = total === 0 ? 0 : page * size + 1;
   const end = Math.min(total, (page + 1) * size);
-  return `<div class="pager">${prev}<span class="muted">${start}–${end} of ${total}${totalIsLowerBound ? "+" : ""}</span>${next}</div>`;
+  return `<div class="pager">${prev}<span class="muted">${start}–${end} of ${total}</span>${next}</div>`;
+}
+
+/** Newest / older links for keyset-paged lists, which know whether more rows exist but not how many. */
+function keysetPager(o: {
+  isFirstPage: boolean;
+  hasMore: boolean;
+  shown: number;
+  total?: number;
+  newestHref: string;
+  olderHref: string;
+}): string {
+  if (o.isFirstPage && !o.hasMore) return "";
+  const newest = o.isFirstPage
+    ? `<span class="muted">← newest</span>`
+    : `<a href="${o.newestHref}">← newest</a>`;
+  const older = o.hasMore
+    ? `<a href="${o.olderHref}">older →</a>`
+    : `<span class="muted">older →</span>`;
+  const label =
+    o.total !== undefined && o.total >= o.shown
+      ? `${o.shown} shown of ${o.total.toLocaleString()}`
+      : `${o.shown} shown${o.hasMore ? ", more below" : ""}`;
+  return `<div class="pager">${newest}<span class="muted">${label}</span>${older}</div>`;
 }
 
 const UA_PAGE_SIZE = 25;
@@ -1188,6 +1205,7 @@ function tracesUrl(
   p: number,
   extra: TracesFilterState = {},
   pathFilter = "",
+  before = "",
 ): string {
   const params = new URLSearchParams();
   if (uaFilter) params.set("ua", uaFilter);
@@ -1202,7 +1220,8 @@ function tracesUrl(
   if (pathFilter) params.set("path", pathFilter);
   if (extra.secCategory) params.set("sec_cat", extra.secCategory);
   if (uap) params.set("uap", String(uap));
-  if (p) params.set("p", String(p));
+  if (before) params.set("before", before);
+  else if (p) params.set("p", String(p));
   const qs = params.toString();
   return qs ? `/traces?${qs}` : "/traces";
 }
@@ -1240,9 +1259,17 @@ interface TracesOpts {
   reqPage: number;
   probes: ProbeRecord[];
   pathEntries: readonly (readonly [string, { count: number; uas: number }])[];
+  /** Total traces, known only for the unfiltered list. */
   totalFiltered?: number;
-  /** `totalFiltered` stopped at the count cap; more traces match. */
-  totalFilteredCapped?: boolean;
+  /**
+   * Set when `traces` is one SQL page (keyset paging): whether older traces exist. Leave
+   * undefined to page `traces` in memory.
+   */
+  hasMoreTraces?: boolean;
+  /** Cursor for the older page (`?before=`), when `hasMoreTraces`. */
+  nextBefore?: string;
+  /** The `?before=` cursor that produced this page, if any (so it is not the newest page). */
+  currentBefore?: string;
   /** Distinct user agents overall, when `uaEntries` holds only the busiest ones. */
   distinctUas?: number;
   filters?: TracesFilterState;
@@ -1265,7 +1292,9 @@ export function tracesPageHtml(opts: TracesOpts): string {
     probes,
     pathEntries,
     totalFiltered,
-    totalFilteredCapped = false,
+    hasMoreTraces,
+    nextBefore = "",
+    currentBefore = "",
     filters = {},
     securityProbes = [],
     securitySummary,
@@ -1291,31 +1320,40 @@ export function tracesPageHtml(opts: TracesOpts): string {
       filters.proto ||
       filters.window,
   );
+  const sqlPaged = hasMoreTraces !== undefined;
   const totalCount = totalFiltered ?? traces.length;
   // Support both in-memory slicing (unit tests passing full list) and pre-paged SQL results.
-  const reqSlice =
-    totalFiltered !== undefined
-      ? traces
-      : traces.slice(reqPage * REQ_PAGE_SIZE, (reqPage + 1) * REQ_PAGE_SIZE);
+  const reqSlice = sqlPaged
+    ? traces
+    : traces.slice(reqPage * REQ_PAGE_SIZE, (reqPage + 1) * REQ_PAGE_SIZE);
+  const reqPager = sqlPaged
+    ? keysetPager({
+        isFirstPage: !currentBefore && reqPage === 0,
+        hasMore: Boolean(hasMoreTraces),
+        shown: reqSlice.length,
+        total: totalFiltered,
+        newestHref: tracesUrl(uaFilter, jsOnly, uaPage, 0, filters, pathFilter),
+        olderHref: tracesUrl(uaFilter, jsOnly, uaPage, 0, filters, pathFilter, nextBefore),
+      })
+    : pager(reqPage, totalCount, REQ_PAGE_SIZE, (p) =>
+        tracesUrl(uaFilter, jsOnly, uaPage, p, filters, pathFilter),
+      );
   const rows = traceRows(reqSlice);
   const table =
-    totalCount > 0
+    reqSlice.length > 0
       ? `<div class="scrollx"><table>
 ${REQ_TABLE_HEAD}
 <tbody>${rows}</tbody>
 </table></div>
-${pager(
-  reqPage,
-  totalCount,
-  REQ_PAGE_SIZE,
-  (p) => tracesUrl(uaFilter, jsOnly, uaPage, p, filters, pathFilter),
-  totalFilteredCapped,
-)}`
-      : `<p class="empty">${
-          hasTraceFilters
-            ? `No homepage requests match${uaFilter ? ` <code>${escapeHtml(uaFilter)}</code>` : " the current filters"}.`
-            : "No traces recorded yet."
-        }</p>`;
+${reqPager}`
+      : sqlPaged && (currentBefore || reqPage > 0)
+        ? `<p class="empty">No more traces on this page.</p>
+${reqPager}`
+        : `<p class="empty">${
+            hasTraceFilters
+              ? `No homepage requests match${uaFilter ? ` <code>${escapeHtml(uaFilter)}</code>` : " the current filters"}.`
+              : "No traces recorded yet."
+          }</p>`;
 
   const uaSlice = uaEntries.slice(uaPage * UA_PAGE_SIZE, (uaPage + 1) * UA_PAGE_SIZE);
   const uaRows = uaSlice
@@ -1342,7 +1380,7 @@ ${pager(
 <tbody>${uaRows}</tbody>
 </table></div>
 ${pager(uaPage, uaEntries.length, UA_PAGE_SIZE, (p) =>
-  tracesUrl(uaFilter, jsOnly, p, reqPage, filters, pathFilter),
+  tracesUrl(uaFilter, jsOnly, p, reqPage, filters, pathFilter, currentBefore),
 )}`
     : `<p class="empty">No user agents seen yet.</p>`;
 

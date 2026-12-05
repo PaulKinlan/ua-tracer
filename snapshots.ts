@@ -6,7 +6,12 @@
 // hourly cron (`refreshStatsSnapshots`) or by the first reader that finds the snapshot stale.
 // The table is created on first write if the D1 migration has not been applied.
 
-import { type TimeWindow, windowToSinceMs } from "./reports.ts";
+import {
+  computeFamilyBaselines,
+  type FamilyBaselines,
+  type TimeWindow,
+  windowToSinceMs,
+} from "./reports.ts";
 import { type SecurityProbeSummary, securityProbeSummary } from "./security-probes.ts";
 import { uaAggregate } from "./storage.ts";
 
@@ -149,6 +154,17 @@ export function securityProbeSummarySnapshot(
   );
 }
 
+/**
+ * Per-family "compared with typical" totals for `/trace/{id}`, from the snapshot, so a trace view
+ * no longer scans the latest 3,000 traces.
+ */
+export function familyBaselinesSnapshot(
+  db: D1Database,
+  opts: { now?: number } = {},
+): Promise<FamilyBaselines> {
+  return readThroughSnapshot(db, "family-baselines", () => computeFamilyBaselines(db), opts);
+}
+
 const SUMMARY_WINDOWS: TimeWindow[] = ["24h", "7d", "30d", "all"];
 
 /** Recompute every snapshot; run by the hourly cron so readers usually find a warm row. */
@@ -156,6 +172,7 @@ export async function refreshStatsSnapshots(db: D1Database, now = Date.now()): P
   const jobs: Promise<unknown>[] = [
     writeSnapshot(db, "ua-leaderboard", () => computeUaLeaderboard(db), now),
     writeSnapshot(db, "traces-total", () => computeTracesTotal(db), now),
+    writeSnapshot(db, "family-baselines", () => computeFamilyBaselines(db), now),
     ...SUMMARY_WINDOWS.map((win) =>
       writeSnapshot(
         db,

@@ -623,7 +623,7 @@ export function boundCfMeta(cf?: CfEdgeMeta | null): CfEdgeMeta | undefined {
   const asOrg = cleanStr(cf.asOrg, 128);
   if (asOrg) out.asOrg = asOrg;
   const country = cleanStr(cf.country, 16);
-  if (country) out.country = country;
+  if (country) out.country = country.toUpperCase(); // stored upper-case so `country = ?` uses its index
   const colo = cleanStr(cf.colo, 16);
   if (colo) out.colo = colo;
   const httpProtocol = cleanStr(cf.httpProtocol, 64);

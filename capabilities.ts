@@ -209,18 +209,41 @@ function parseJson<T>(raw: string | null | undefined, fallback: T): T {
 }
 
 export function supportLevel(count: number, samples: number, inverted = false): CapabilityCell {
-  if (samples < CAPABILITY_MIN_SAMPLES) return { level: "unknown", pct: 0, count };
-  const n = inverted ? samples - count : count;
-  const pct = Math.round((n / samples) * 1000) / 10;
+  // `count` is always reported as the number of supporting traces, inverted features included.
+  const n = inverted ? Math.max(0, samples - count) : count;
+  if (samples < CAPABILITY_MIN_SAMPLES) return { level: "unknown", pct: 0, count: n };
+  // Classify on the exact share; round only what is displayed.
+  const share = (n / samples) * 100;
+  const pct = Math.round(share * 10) / 10;
   const level: SupportLevel =
     n === 0
       ? "no"
-      : pct >= CAPABILITY_YES_PCT
+      : share >= CAPABILITY_YES_PCT
         ? inverted && count > 0
           ? "partial"
           : "yes"
         : "partial";
   return { level, pct, count: n };
+}
+
+/**
+ * Column for a trace that only a Web Bot Auth signature vouches for. The signature proves who
+ * holds the Signature-Agent key directory, not which bot the UA claims to be, so such traces are
+ * grouped by the signer's host and never credited to a named crawler family.
+ */
+export function signerColumn(
+  agent: string | null | undefined,
+): { slug: string; label: string } | null {
+  if (!agent) return null;
+  const raw = agent.trim().replace(/^"|"$/g, "");
+  let host: string;
+  try {
+    host = new URL(raw.includes("://") ? raw : `https://${raw}`).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+  if (!host) return null;
+  return { slug: `signed-${host.replace(/[^a-z0-9]+/g, "-")}`, label: `Signed by ${host}` };
 }
 
 export async function computeCapabilityMatrix(
@@ -242,7 +265,8 @@ export async function computeCapabilityMatrix(
     ),
     db
       .prepare(
-        `SELECT ${cols} FROM traces WHERE web_bot_auth_json IS NOT NULL AND ts >= ? AND ts <= ?
+        `SELECT ${cols} FROM traces WHERE web_bot_auth_json IS NOT NULL
+           AND json_extract(web_bot_auth_json, '$.verified') = 1 AND ts >= ? AND ts <= ?
          ORDER BY ts DESC LIMIT ${CAPABILITY_PER_BOT_LIMIT}`,
       )
       .bind(since, now),
@@ -254,21 +278,32 @@ export async function computeCapabilityMatrix(
     if (seen.has(r.id)) continue;
     seen.add(r.id);
     const wbaInfo = parseJson<WebBotAuthInfo | null>(r.web_bot_auth_json, null);
-    if (r.verified_status !== "verified" && wbaInfo?.verified !== true) continue;
-    const family = classifyAgentFamily(r.ua, r.bot_name ?? wbaInfo?.agent ?? null);
-    if (family.category === "browser" || family.slug === "other") continue;
+    let column: { slug: string; label: string };
+    if (r.verified_status === "verified") {
+      // IP-verified: the bot identity is trusted, so use its named family.
+      const family = classifyAgentFamily(r.ua, r.bot_name);
+      if (family.category === "browser" || family.slug === "other") continue;
+      column = {
+        slug: family.slug,
+        label: family.slug === "other-bots" ? (r.bot_name ?? family.label) : family.label,
+      };
+    } else if (wbaInfo?.verified === true) {
+      // Signature-only: trust the signer, not the claimed UA.
+      const signer = signerColumn(wbaInfo.agent);
+      if (!signer) continue;
+      column = signer;
+    } else {
+      continue;
+    }
     const kinds = new Set(parseJson<string[]>(r.kinds_json, []));
     if (Number(r.js_ran) === 1) kinds.add("js-ran");
     const rawHeaders = parseJson<Record<string, string>>(r.headers_json, {});
     const headers: Record<string, string> = {};
     for (const [k, v] of Object.entries(rawHeaders)) headers[k.toLowerCase()] = String(v);
-    let entry = byFamily.get(family.slug);
+    let entry = byFamily.get(column.slug);
     if (!entry) {
-      entry = {
-        label: family.slug === "other-bots" ? (r.bot_name ?? family.label) : family.label,
-        samples: [],
-      };
-      byFamily.set(family.slug, entry);
+      entry = { label: column.label, samples: [] };
+      byFamily.set(column.slug, entry);
     }
     entry.samples.push({ kinds, headers, wba: wbaInfo });
   }
@@ -340,9 +375,11 @@ export function capabilityMatrixHtml(m: CapabilityMatrix, build?: BuildInfo): st
   const head = `<tr><th>Feature</th>${m.bots
     .map(
       (b) =>
-        `<th class="bot" scope="col"><a href="/agent/${encodeURIComponent(b.familySlug)}">${escapeHtml(
-          b.label,
-        )}</a> <span class="muted">(${b.samples})</span></th>`,
+        `<th class="bot" scope="col">${
+          b.familySlug.startsWith("signed-")
+            ? escapeHtml(b.label)
+            : `<a href="/agent/${encodeURIComponent(b.familySlug)}">${escapeHtml(b.label)}</a>`
+        } <span class="muted">(${b.samples})</span></th>`,
     )
     .join("")}</tr>`;
   let lastGroup = "";

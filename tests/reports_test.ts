@@ -25,6 +25,7 @@ import { computeRobotsScorecard, robotsScorecard } from "../robots-scorecard.ts"
 import {
   CAPABILITY_FEATURES,
   capabilityMatrix,
+  capabilityMatrixHtml,
   computeCapabilityMatrix,
   supportLevel,
 } from "../capabilities.ts";
@@ -1877,6 +1878,11 @@ describe("reports", () => {
 
     test("supportLevel thresholds", () => {
       expect(supportLevel(5, 2)).toEqual({ level: "unknown", pct: 0, count: 5 });
+      // Inverted counts are supporting traces even below the sample minimum.
+      expect(supportLevel(0, 2, true)).toEqual({ level: "unknown", pct: 0, count: 2 });
+      expect(supportLevel(2, 2, true)).toEqual({ level: "unknown", pct: 0, count: 0 });
+      // Classification uses the exact share: 49.95% rounds to 50 but is still "partial".
+      expect(supportLevel(999, 2000)).toMatchObject({ level: "partial", pct: 50 });
       expect(supportLevel(0, 4).level).toBe("no");
       expect(supportLevel(1, 4)).toMatchObject({ level: "partial", pct: 25 });
       expect(supportLevel(2, 4)).toMatchObject({ level: "yes", pct: 50 });
@@ -1915,6 +1921,56 @@ describe("reports", () => {
       expect(cell("robots")).toMatchObject({ level: "partial", pct: 66.7 });
       expect(cell("css", "gptbot")?.level).toBe("unknown");
       expect(m.features).toHaveLength(CAPABILITY_FEATURES.length);
+    });
+
+    test("signature-only traces are credited to the signer, not the claimed bot", async () => {
+      const g = "Mozilla/5.0 (compatible; Googlebot/2.1)";
+      const wba = (id: string, verified: boolean, agent: string) =>
+        seedTrace(
+          testDb(),
+          {
+            id,
+            ts: now - DAY,
+            ua: g,
+            ip: "198.51.100.7",
+            ipSource: "peer",
+            method: "GET",
+            headers: {},
+            verified: { bot: "Googlebot", status: "unverified", note: "test" },
+            webBotAuth: {
+              present: true,
+              label: "sig1",
+              agent,
+              keyId: "k1",
+              tag: "web-bot-auth",
+              coveredComponents: ["@authority"],
+              created: 1,
+              expires: 2,
+              verified,
+              verifyNote: verified ? "ok" : "bad signature",
+            },
+          },
+          {
+            id,
+            ts: now - DAY,
+            ua: g,
+            ip: "198.51.100.7",
+            assetCount: 1,
+            jsRan: true,
+            kinds: ["js-ran"] as never,
+            verified: { bot: "Googlebot", status: "unverified", note: "test" },
+          },
+        );
+      for (let i = 0; i < 3; i++) await wba(`ok${i}`, true, '"https://signer.example"');
+      // Failed signatures are filtered out in SQL, so they can't crowd out real ones.
+      for (let i = 0; i < 3; i++) await wba(`bad${i}`, false, '"https://signer.example"');
+
+      const m = await computeCapabilityMatrix(testDb(), { now });
+      expect(m.bots).toEqual([
+        { familySlug: "signed-signer-example", label: "Signed by signer.example", samples: 3 },
+      ]);
+      const html = capabilityMatrixHtml(m);
+      expect(html).not.toContain("/agent/signed-");
     });
 
     test("routes serve the cached table", async () => {

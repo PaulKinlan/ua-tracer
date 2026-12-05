@@ -5,12 +5,21 @@
 #  2. `repair.expected` is true — `wrangler.jsonc` sets `UA_TRACER_CRON="1"` so the hourly cron trigger
 #     (`handleScheduledRepair`) runs in Production.
 #
-# Runs on every push to main and on demand. Public repo, standard runners, no secrets required.
+#  3. The repair is not stale and its last run did not error. `/api/health` reports `ok=false` with
+#     HTTP 200 when the cron has stopped, so the status code alone is not enough.
+#
+# Runs on every push to main, every 3 hours (so a dead cron fails a run within one stale window,
+# REPAIR_STALE_AFTER_MS = 150 min, plus 3 h), and on demand. A failed scheduled run emails the
+# workflow owner through GitHub's normal Actions notifications.
+# Public repo, standard runners, no secrets required.
 name: production-health
 
 on:
   push:
     branches: [main]
+  schedule:
+    # Minute 17 avoids the top-of-hour GitHub scheduler backlog and the Worker's own "0 * * * *" cron.
+    - cron: "17 */3 * * *"
   workflow_dispatch:
 
 permissions:
@@ -60,13 +69,25 @@ jobs:
             fi
             echo "- repair: \`$(printf '%s' "$body" | jq -c '.repair')\`"
           } >> "$GITHUB_STEP_SUMMARY"
-          if [ "$expected" != "true" ]; then
-            echo "::warning title=Hourly snapshot repair is NOT registered::/api/health reports repair.expected=${expected}. Ensure UA_TRACER_CRON=1 and cron trigger '0 * * * *' are configured in wrangler.jsonc."
+          stale=$(printf '%s' "$body" | jq -r '.repair.stale')
+          status=$(printf '%s' "$body" | jq -r '.repair.status')
+          age_min=$(printf '%s' "$body" | jq -r 'if .repair.ageMs == null then "n/a" else (.repair.ageMs / 60000 | floor | tostring) end')
+          fail() {
+            echo "::error title=$1::$2"
             {
               echo ""
-              echo "> [!WARNING]"
-              echo "> The hourly snapshot repair is not registered (\`repair.expected=${expected}\`)."
-              echo "> Verify \`UA_TRACER_CRON=\"1\"\` and cron trigger \`0 * * * *\` in \`wrangler.jsonc\`."
+              echo "> [!CAUTION]"
+              echo "> $2"
             } >> "$GITHUB_STEP_SUMMARY"
-            exit 0
+            exit 1
+          }
+          if [ "$expected" != "true" ]; then
+            fail "Hourly snapshot repair is NOT registered" "/api/health reports repair.expected=${expected}. Ensure UA_TRACER_CRON=1 and cron trigger '0 * * * *' are configured in wrangler.jsonc."
           fi
+          if [ "$stale" = "true" ]; then
+            fail "Hourly snapshot repair is stale" "repair.status=${status}, last run ${age_min} min ago. The Worker's hourly cron has stopped or keeps failing; check Workers logs for the scheduled() handler."
+          fi
+          case "$status" in
+            ok) echo "Repair ok, last run ${age_min} min ago." ;;
+            *) fail "Hourly snapshot repair reports ${status}" "repair.status=${status}, error=$(printf '%s' "$body" | jq -r '.repair.error // "none"')." ;;
+          esac

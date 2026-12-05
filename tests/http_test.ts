@@ -18,6 +18,7 @@ import worker, {
   boundTiming,
   edgeCacheKeyUrl,
   handler,
+  TRACE_MINT_LIMIT,
   type HitRecord,
   MAX_PROBE_BODY_BYTES,
   MAX_TIMING_ENTRIES,
@@ -52,6 +53,38 @@ async function mint(ua = UA, ip = IP, claimedIps: string | null = SPOOFED_IP) {
 describe("http", () => {
   beforeEach(async () => {
     await clearDb();
+  });
+
+  test("trace minting on / is rate limited per address and fails open", async () => {
+    const seen: string[] = [];
+    let allow = 2;
+    const limiter = {
+      limit: ({ key }: { key: string }) => {
+        seen.push(key);
+        return Promise.resolve({ success: allow-- > 0 });
+      },
+    } as unknown as RateLimit;
+    const env = testEnv({ TRACE_RATE_LIMITER: limiter });
+    const visit = () => handler(req("/", { headers: { "user-agent": UA } }), env, connInfo(IP));
+    expect((await visit()).status).toBe(200);
+    expect((await visit()).status).toBe(200);
+    const limited = await visit();
+    expect(limited.status).toBe(429);
+    expect(limited.headers.get("retry-after")).toBe(String(TRACE_MINT_LIMIT.periodSec));
+    expect(limited.headers.get("cache-control")).toContain("no-store");
+    expect(await countTable("traces")).toBe(2);
+    expect(seen).toEqual([`mint:${IP}`, `mint:${IP}`, `mint:${IP}`]);
+
+    const broken = {
+      limit: () => Promise.reject(new Error("limiter down")),
+    } as unknown as RateLimit;
+    const open = await handler(
+      req("/", { headers: { "user-agent": UA } }),
+      testEnv({ TRACE_RATE_LIMITER: broken }),
+      connInfo(IP),
+    );
+    expect(open.status).toBe(200);
+    expect(await countTable("traces")).toBe(3);
   });
 
   test("GET / mints a trace, gates the probe base with a secret, sets cookie & Accept-CH", async () => {
@@ -96,9 +129,25 @@ describe("http", () => {
       tlsCipher: "AEAD-AES128-GCM-SHA256",
       clientTcpRtt: 8,
     };
-    const res = await worker.fetch(cfReq, testEnv());
+    const pending: Promise<unknown>[] = [];
+    const execCtx = {
+      waitUntil: (p: Promise<unknown>) => pending.push(p),
+      passThroughOnException() {},
+    } as unknown as ExecutionContext;
+    const res = await worker.fetch(cfReq, testEnv(), execCtx);
     expect(res.status).toBe(200);
     const { id } = traceBaseFromHtml(await res.text());
+    // The homepage hit is written after the response, through waitUntil; the trace is not.
+    expect(pending.length).toBe(1);
+    await Promise.all(pending);
+    expect(
+      (
+        await testDb()
+          .prepare("SELECT COUNT(*) AS n FROM hits WHERE trace_id = ?")
+          .bind(id)
+          .first<{ n: number }>()
+      )?.n,
+    ).toBe(1);
     const stored = (await getTrace(testDb(), id))!;
     expect(stored.ip).toBe(GOOGLE_IP);
     expect(stored.ipSource).toBe("peer");

@@ -1141,17 +1141,21 @@ export async function appendTraceAnomalyFlag(
   flag: string,
 ): Promise<void> {
   if (!traceId || !flag) return;
-  const row = await db
-    .prepare("SELECT anomaly_flags_json FROM traces WHERE id = ?")
-    .bind(traceId)
-    .first<{ anomaly_flags_json: string | null }>();
-  if (!row) return;
-  const existing = row.anomaly_flags_json ? parseJsonOr<string[]>(row.anomaly_flags_json, []) : [];
-  if (existing.includes(flag)) return;
-  const next = [...existing, flag].slice(0, 16);
+  // One atomic UPDATE: concurrent appends (hit logging runs in waitUntil) cannot overwrite
+  // each other's flags. Malformed JSON counts as an empty list; the list is capped at 16.
   await db
-    .prepare("UPDATE traces SET anomaly_flags_json = ? WHERE id = ?")
-    .bind(JSON.stringify(next), traceId)
+    .prepare(
+      `WITH cur AS (
+         SELECT COALESCE(CASE WHEN json_valid(anomaly_flags_json) THEN anomaly_flags_json END, '[]') AS j
+         FROM traces WHERE id = ?1
+       )
+       UPDATE traces
+       SET anomaly_flags_json = json_insert((SELECT j FROM cur), '$[#]', ?2)
+       WHERE id = ?1
+         AND json_array_length((SELECT j FROM cur)) < 16
+         AND NOT EXISTS (SELECT 1 FROM json_each((SELECT j FROM cur)) WHERE value = ?2)`,
+    )
+    .bind(traceId, flag)
     .run();
 }
 

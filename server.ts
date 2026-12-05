@@ -147,11 +147,67 @@ export interface Env {
   UA_TRACER_CRON?: string;
   GIT_COMMIT?: string;
   WORKERS_CI_COMMIT_SHA?: string;
+  /** Workers Rate Limiting binding for trace minting on `/` (wrangler.jsonc `ratelimits`). */
+  TRACE_RATE_LIMITER?: RateLimit;
+}
+
+/** Per-address trace-minting allowance, mirrored in wrangler.jsonc `ratelimits`. */
+export const TRACE_MINT_LIMIT = { limit: 30, periodSec: 60 } as const;
+
+/**
+ * Every homepage visit mints a trace and writes D1 rows, so one address looping on `/` could
+ * grow the database without bound. Over the allowance the visit gets a 429 and writes nothing.
+ * The limit is approximate and per Cloudflare location. Without the binding (tests, local dev)
+ * nothing is limited, and a limiter failure fails open.
+ */
+async function traceMintAllowed(env: Env, key: string): Promise<boolean> {
+  if (!env.TRACE_RATE_LIMITER) return true;
+  try {
+    const { success } = await env.TRACE_RATE_LIMITER.limit({ key: `mint:${key}` });
+    return success;
+  } catch (err) {
+    console.warn(`[ratelimit] limiter unavailable, allowing: ${String(err)}`);
+    return true;
+  }
+}
+
+function traceMintLimitedResponse(): Response {
+  return new Response(
+    `Too many new traces from this address. Each visit to / records a trace; the limit is ${TRACE_MINT_LIMIT.limit} per ${TRACE_MINT_LIMIT.periodSec} seconds. Try again shortly.\n`,
+    {
+      status: 429,
+      headers: noStore({
+        "content-type": "text/plain; charset=utf-8",
+        "retry-after": String(TRACE_MINT_LIMIT.periodSec),
+      }),
+    },
+  );
 }
 
 export interface HandlerContext {
   peerIp?: string | null;
   cf?: CfEdgeMeta;
+  /** `ExecutionContext.waitUntil` in production; absent in tests, where writes are awaited. */
+  waitUntil?: (promise: Promise<unknown>) => void;
+}
+
+/**
+ * Run a write that the response does not depend on (hit and probe logging) after the response
+ * is sent, through `waitUntil`, so D1 latency stays off the request path. Without `waitUntil`
+ * (tests, tools) the write is awaited as before.
+ */
+async function afterResponse(
+  ctx: HandlerContext | undefined,
+  label: string,
+  task: () => Promise<unknown>,
+): Promise<void> {
+  if (!ctx?.waitUntil) {
+    await task();
+    return;
+  }
+  ctx.waitUntil(
+    task().catch((err) => console.warn(`[${label}] background write failed: ${String(err)}`)),
+  );
 }
 
 function unmapIpv4(ip: string): string {
@@ -645,6 +701,7 @@ async function handleAsset(
   ip: string,
   providedSecret?: string,
   disallowedOnly = false,
+  ctx?: HandlerContext,
 ): Promise<Response> {
   if (
     !PROBE_SEGMENT.test(id) ||
@@ -745,27 +802,29 @@ async function handleAsset(
   }
 
   if (trace) {
-    await logHit(
-      db,
-      {
-        id,
-        kind,
-        ts,
-        ua,
-        ip,
-        method: req.method,
-        headers,
-        timing,
-        ...(cookieSent ? { cookieSent: true } : {}),
-      },
-      evidence,
-    );
-    if (kind === "robots-disallowed") {
-      await appendTraceAnomalyFlag(db, id, "robots-disallowed-fetched");
-    }
-    if (kind === "css-never") {
-      await appendTraceAnomalyFlag(db, id, "css-media-trap-fetched");
-    }
+    await afterResponse(ctx, "hit", async () => {
+      await logHit(
+        db,
+        {
+          id,
+          kind,
+          ts,
+          ua,
+          ip,
+          method: req.method,
+          headers,
+          timing,
+          ...(cookieSent ? { cookieSent: true } : {}),
+        },
+        evidence,
+      );
+      if (kind === "robots-disallowed") {
+        await appendTraceAnomalyFlag(db, id, "robots-disallowed-fetched");
+      }
+      if (kind === "css-never") {
+        await appendTraceAnomalyFlag(db, id, "css-media-trap-fetched");
+      }
+    });
   }
 
   const rgb8x8 = PNG_8X8_PROBE_RGB[asset];
@@ -1003,6 +1062,7 @@ async function handleHomepage(
   cf?: CfEdgeMeta,
   build?: BuildInfo,
   cacheVersion?: string,
+  ctx?: HandlerContext,
 ): Promise<Response> {
   const ua = req.headers.get("user-agent") ?? "";
   const headers = clientHeaders(req.headers);
@@ -1059,7 +1119,9 @@ async function handleHomepage(
     console.warn(`[homepage] could not complete seed for trace ${id}; storage may be incomplete`);
   }
   try {
-    await logHit(db, { id, kind: "homepage", ts, ua, ip, method: req.method, headers });
+    await afterResponse(ctx, "homepage", () =>
+      logHit(db, { id, kind: "homepage", ts, ua, ip, method: req.method, headers }),
+    );
   } catch {
     console.warn(`[homepage] could not store root hit for trace ${id}; seed may still exist`);
   }
@@ -2310,7 +2372,7 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
   }
 
   if (path === "/favicon.ico") {
-    await logProbe(env.DB, path, req, ip, ctx?.cf);
+    await afterResponse(ctx, "probe", () => logProbe(env.DB, path, req, ip, ctx?.cf));
     return new Response(ICO_FAVICON, {
       headers: { "content-type": "image/x-icon", "cache-control": "max-age=86400" },
     });
@@ -2320,22 +2382,22 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
   const assetMatchSecret = path.match(/^\/r\/([^/]+)\/([^/]+)\/(.+)$/);
   if (assetMatchSecret) {
     const [, id, secret, asset] = assetMatchSecret;
-    return await handleAsset(req, env.DB, id, asset, ip, secret);
+    return await handleAsset(req, env.DB, id, asset, ip, secret, false, ctx);
   }
   const assetMatch = path.match(/^\/r\/([^/]+)\/(.+)$/);
   if (assetMatch) {
     const [, id, asset] = assetMatch;
-    return await handleAsset(req, env.DB, id, asset, ip);
+    return await handleAsset(req, env.DB, id, asset, ip, undefined, false, ctx);
   }
   const disallowedMatchSecret = path.match(/^\/r-disallowed\/([^/]+)\/([^/]+)\/(.+)$/);
   if (disallowedMatchSecret) {
     const [, id, secret, asset] = disallowedMatchSecret;
-    return await handleAsset(req, env.DB, id, asset, ip, secret, true);
+    return await handleAsset(req, env.DB, id, asset, ip, secret, true, ctx);
   }
   const disallowedMatch = path.match(/^\/r-disallowed\/([^/]+)\/(.+)$/);
   if (disallowedMatch) {
     const [, id, asset] = disallowedMatch;
-    return await handleAsset(req, env.DB, id, asset, ip, undefined, true);
+    return await handleAsset(req, env.DB, id, asset, ip, undefined, true, ctx);
   }
 
   // Trace detail, agent profile, comparison, OG cards, & JSON endpoints.
@@ -2427,7 +2489,20 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
   }
 
   if (path === "/") {
-    return await handleHomepage(req, env.DB, ip, trustedPeerIp(ctx), ctx?.cf, build, cacheVersion);
+    if (!(await traceMintAllowed(env, trustedPeerIp(ctx) ?? ip))) {
+      console.log(`[ratelimit] trace mint refused ip=${ip.slice(0, 80)}`);
+      return traceMintLimitedResponse();
+    }
+    return await handleHomepage(
+      req,
+      env.DB,
+      ip,
+      trustedPeerIp(ctx),
+      ctx?.cf,
+      build,
+      cacheVersion,
+      ctx,
+    );
   }
 
   const host = req.headers.get("x-forwarded-host") ?? req.headers.get("host") ?? url.host;
@@ -2435,7 +2510,7 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
   const origin = `${proto}://${host}`;
 
   if (path === "/sitemap.xml" || path === "/sitemap_index.xml") {
-    await logProbe(env.DB, path, req, ip, ctx?.cf);
+    await afterResponse(ctx, "probe", () => logProbe(env.DB, path, req, ip, ctx?.cf));
     return new Response(await buildSitemap(env.DB, origin), {
       headers: noStore({ "content-type": "application/xml; charset=utf-8" }),
     });
@@ -2443,7 +2518,7 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
 
   const probeResp = wellKnownResponse(path, origin);
   if (probeResp) {
-    await logProbe(env.DB, path, req, ip, ctx?.cf);
+    await afterResponse(ctx, "probe", () => logProbe(env.DB, path, req, ip, ctx?.cf));
     return probeResp;
   }
 
@@ -2459,7 +2534,9 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
   ) {
     const secMatch = classifySecurityProbe(path, url.search);
     if (secMatch) {
-      await logSecurityProbe(env.DB, req, ip, ctx?.cf, secMatch);
+      await afterResponse(ctx, "security-probe", () =>
+        logSecurityProbe(env.DB, req, ip, ctx?.cf, secMatch),
+      );
     }
   }
 
@@ -2487,9 +2564,13 @@ export async function handler(req: Request, env: Env, ctx?: HandlerContext): Pro
 }
 
 export default {
-  fetch(req: Request, env: Env): Promise<Response> {
+  fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const cfIp = req.headers.get("cf-connecting-ip");
-    return handler(req, env, { peerIp: cfIp, cf: extractCfMeta(req) });
+    return handler(req, env, {
+      peerIp: cfIp,
+      cf: extractCfMeta(req),
+      waitUntil: (p) => ctx.waitUntil(p),
+    });
   },
   async scheduled(_controller: ScheduledController, env: Env): Promise<void> {
     await handleScheduledRepair(env);

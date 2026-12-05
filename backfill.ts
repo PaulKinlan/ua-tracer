@@ -17,6 +17,12 @@ export interface BackfillOptions {
   settleMs?: number;
   now?: () => number;
   log?: (line: string) => void;
+  /**
+   * Incremental mode. Only traces created at or after `traceTs`, or that received a hit whose
+   * `hits.rowid` is above `hitRowid`, are checked, and the per-UA aggregate reconciliation (a
+   * full GROUP BY over `traces`) is skipped. Without it the pass scans every trace, as before.
+   */
+  since?: { traceTs: number; hitRowid: number };
 }
 
 export interface BackfillResult {
@@ -27,6 +33,16 @@ export interface BackfillResult {
   aggregates: number;
   deferred: number;
   unsettled: number;
+  /** "incremental" when `since` was given, otherwise "full". */
+  mode?: "full" | "incremental";
+  /** UTC days (YYYY-MM-DD) of the traces an incremental pass checked; their rollups may have moved. */
+  touchedDays?: string[];
+}
+
+/** Highest `hits.rowid` so far: the watermark an incremental pass starts after. */
+export async function maxHitRowid(db: D1Database): Promise<number> {
+  const row = await db.prepare("SELECT MAX(rowid) AS r FROM hits").first<{ r: number | null }>();
+  return Number(row?.r ?? 0);
 }
 
 function buildStats(t: TraceRecord, hits: HitRecord[]): TraceStats {
@@ -79,22 +95,39 @@ export async function runBackfill(
   const settleMs = options.settleMs ?? DEFAULT_SETTLE_MS;
   const log = options.log ?? ((line: string) => console.log(line));
   const cutoff = now() - settleMs;
+  const since = options.since;
 
-  log("backfill: scanning traces…");
+  // Incremental mode narrows every scan to a candidate set found through two cheap range reads:
+  // idx_traces_ts_id for new traces and the hits rowid b-tree for new hits. The per-trace hit
+  // aggregation then goes through idx_hits_trace_ts for those ids only.
+  const cand = since
+    ? `cand AS (
+         SELECT id FROM traces WHERE ts >= ?1
+         UNION ALL
+         SELECT trace_id AS id FROM hits WHERE rowid > ?2
+       ),`
+    : "";
+  const candFilter = (col: string) => (since ? `${col} IN (SELECT id FROM cand)` : "1");
+  const candParams: number[] = since ? [since.traceTs, since.hitRowid] : [];
+  const cutoffParam = since ? "?3" : "?1";
+
+  log(since ? "backfill: scanning recently active traces…" : "backfill: scanning traces…");
   const summary = await db
     .prepare(
-      `WITH hit_max AS (
+      `WITH ${cand} hit_max AS (
          SELECT trace_id, MAX(ts) AS max_hit_ts
          FROM hits
+         WHERE ${candFilter("trace_id")}
          GROUP BY trace_id
        )
        SELECT
          COUNT(*) AS scanned,
-         COALESCE(SUM(CASE WHEN MAX(t.ts, COALESCE(hm.max_hit_ts, t.ts)) > ? THEN 1 ELSE 0 END), 0) AS deferred
+         COALESCE(SUM(CASE WHEN MAX(t.ts, COALESCE(hm.max_hit_ts, t.ts)) > ${cutoffParam} THEN 1 ELSE 0 END), 0) AS deferred
        FROM traces t
-       LEFT JOIN hit_max hm ON hm.trace_id = t.id`,
+       LEFT JOIN hit_max hm ON hm.trace_id = t.id
+       WHERE ${candFilter("t.id")}`,
     )
-    .bind(cutoff)
+    .bind(...candParams, cutoff)
     .first<{ scanned: number; deferred: number }>();
 
   const scanned = Number(summary?.scanned ?? 0);
@@ -102,10 +135,10 @@ export async function runBackfill(
 
   const driftedRes = await db
     .prepare(
-      `WITH first_kind AS (
+      `WITH ${cand} first_kind AS (
          SELECT trace_id, kind, MIN(ts) AS first_ts, MIN(hit_id) AS first_hit_id
          FROM hits
-         WHERE kind != '' AND kind != 'homepage'
+         WHERE kind != '' AND kind != 'homepage' AND ${candFilter("trace_id")}
          GROUP BY trace_id, kind
        ),
        hit_agg AS (
@@ -115,6 +148,7 @@ export async function runBackfill(
            SUM(CASE WHEN kind != '' AND kind != 'homepage' THEN 1 ELSE 0 END) AS calc_assets,
            MAX(CASE WHEN kind = 'js-ran' THEN 1 ELSE 0 END) AS calc_js
          FROM hits
+         WHERE ${candFilter("trace_id")}
          GROUP BY trace_id
        ),
        ordered_kinds AS (
@@ -132,14 +166,15 @@ export async function runBackfill(
        FROM traces t
        LEFT JOIN hit_agg ha ON ha.trace_id = t.id
        LEFT JOIN ordered_kinds ok ON ok.trace_id = t.id
-       WHERE MAX(t.ts, COALESCE(ha.max_hit_ts, t.ts)) <= ?
+       WHERE MAX(t.ts, COALESCE(ha.max_hit_ts, t.ts)) <= ${cutoffParam}
+         AND ${candFilter("t.id")}
          AND (
            t.asset_count != COALESCE(ha.calc_assets, 0)
            OR t.js_ran != COALESCE(ha.calc_js, 0)
            OR t.kinds_json != COALESCE(ok.calc_kinds_json, '[]')
          )`,
     )
-    .bind(cutoff)
+    .bind(...candParams, cutoff)
     .all<{
       id: string;
       calc_assets: number;
@@ -158,6 +193,32 @@ export async function runBackfill(
   }
   const rebuilt = updates.length;
   const written = updates.length;
+
+  if (since) {
+    const daysRes = await db
+      .prepare(
+        `WITH ${cand.replace(/,$/, "")}
+         SELECT DISTINCT strftime('%Y-%m-%d', ts / 1000, 'unixepoch') AS day
+         FROM traces WHERE id IN (SELECT id FROM cand)`,
+      )
+      .bind(...candParams)
+      .all<{ day: string }>();
+    const touchedDays = daysRes.results.map((r) => r.day).sort();
+    log(
+      `backfill: incremental done. ${scanned} recent trace(s) scanned, ${written} rebuilt, ${deferred} deferred, ${touchedDays.length} day(s) touched.`,
+    );
+    return {
+      scanned,
+      written,
+      rebuilt,
+      upgraded: 0,
+      aggregates: 0,
+      deferred,
+      unsettled: 0,
+      mode: "incremental",
+      touchedDays,
+    };
+  }
 
   log("backfill: reconciling per-UA aggregates…");
   const expectedAggs = await db
@@ -226,5 +287,6 @@ export async function runBackfill(
     aggregates,
     deferred,
     unsettled: 0,
+    mode: "full",
   };
 }

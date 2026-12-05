@@ -4,7 +4,13 @@
 
 import { clearDb, testDb } from "./testenv.ts";
 import { beforeEach, describe, expect, test } from "vitest";
-import { backfillExitCode, DEFAULT_SETTLE_MS, rebuildStats, runBackfill } from "../backfill.ts";
+import {
+  backfillExitCode,
+  DEFAULT_SETTLE_MS,
+  maxHitRowid,
+  rebuildStats,
+  runBackfill,
+} from "../backfill.ts";
 import { type AssetKind, getTraceStats, type HitRecord, uaAggregate } from "../storage.ts";
 
 const UA = "LegacyBot/1.0";
@@ -256,6 +262,60 @@ describe("backfill", () => {
     expect(clean.scanned).toBe(40);
     expect(clean.rebuilt).toBe(0);
     expect(prepareCalls).toBeLessThan(15);
+  });
+
+  test("incremental runBackfill checks only new traces and traces with new hits", async () => {
+    const db = testDb();
+    const DAY = 86_400_000;
+    const oldTs = NOW - 10 * DAY;
+    // Two old traces, both drifted. Only one gets a late hit after the watermark.
+    await insertTraceRow(db, { id: "old-late", ts: oldTs, assetCount: 0, kinds: [] });
+    await insertTraceRow(db, { id: "old-quiet", ts: oldTs + 1, assetCount: 7, kinds: [] });
+    await seedHits(db, "old-quiet", [["css", oldTs + 2]]);
+    const watermark = await maxHitRowid(db);
+    expect(watermark).toBeGreaterThan(0);
+
+    await seedHits(db, "old-late", [["img", OLD]]);
+    await insertTraceRow(db, { id: "new-one", ts: OLD, assetCount: 3, kinds: [] });
+    // A stale aggregate the full pass would fix; the incremental pass leaves aggregates alone.
+    await db.prepare("DELETE FROM ua_aggregates").run();
+
+    const inc = await runBackfill(db, {
+      ...NO_WAIT,
+      log: () => {},
+      since: { traceTs: OLD - 1_000, hitRowid: watermark },
+    });
+    expect(inc.mode).toBe("incremental");
+    expect(inc.scanned).toBe(2);
+    expect(inc.rebuilt).toBe(2);
+    expect(inc.aggregates).toBe(0);
+    expect(inc.touchedDays).toEqual(
+      [oldTs, OLD].map((t) => new Date(t).toISOString().slice(0, 10)).sort(),
+    );
+    expect((await getTraceStats(db, "old-late"))?.kinds).toEqual(["img"]);
+    expect((await getTraceStats(db, "new-one"))?.assetCount).toBe(0);
+    // Outside the window: untouched until the next full pass.
+    expect((await getTraceStats(db, "old-quiet"))?.assetCount).toBe(7);
+    expect((await uaAggregate(db)).entries.length).toBe(0);
+
+    const full = await runBackfill(db, { ...NO_WAIT, log: () => {} });
+    expect(full.mode).toBe("full");
+    expect(full.scanned).toBe(3);
+    expect((await getTraceStats(db, "old-quiet"))?.assetCount).toBe(1);
+    expect((await uaAggregate(db)).entries[0]?.[1].count).toBe(3);
+  });
+
+  test("incremental runBackfill defers recent activity like the full pass", async () => {
+    const db = testDb();
+    await insertTraceRow(db, { id: "fresh", ts: NOW - 1_000, assetCount: 5 });
+    const res = await runBackfill(db, {
+      ...NO_WAIT,
+      log: () => {},
+      since: { traceTs: NOW - 60_000, hitRowid: 0 },
+    });
+    expect(res.scanned).toBe(1);
+    expect(res.deferred).toBe(1);
+    expect(res.rebuilt).toBe(0);
   });
 
   test("backfillExitCode returns non-zero when unsettled > 0 and 0 when settled", () => {

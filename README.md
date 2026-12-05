@@ -90,6 +90,10 @@ Claude-SearchBot, Applebot, PerplexityBot, and Perplexity-User**.
 - **`/robots-scorecard`** — robots.txt compliance scorecard: for each named bot over 30 days, how
   many traces fetched the robots.txt-disallowed `/r-disallowed/` trap, how many robots.txt requests
   named it (7 days), and spoofed-UA trap fetches kept apart from the real bot's verdict.
+- **`/spoofing`** — bot spoofing alerts: an hourly detector flags any network that sends 5+ requests
+  in 24 hours claiming a bot whose published IP ranges it is not in (once a week per bot and
+  network). Atom at `/spoofing.xml`, JSON at `/api/spoofing-alerts`, and email/webhook delivery for
+  `/changes` subscribers who tick "spoofing alerts" (webhook event `spoofing.alerts`).
 - **`/trace/{id}`** — trace detail page with server-side SVG request waterfall, edge telemetry strip,
   cookie/hint badges, redacted headers, client-side resource waterfall, and auto-refresh via
   `/static/trace-live.js`.

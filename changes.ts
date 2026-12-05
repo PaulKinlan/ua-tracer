@@ -1100,6 +1100,41 @@ export interface CreateSubscriptionInput {
   channel: string;
   target: string;
   botFilter?: string | string[] | null;
+  /**
+   * Alert topics, e.g. `["changes", "spoofing"]`. When given, they are saved every time this call
+   * creates or re-arms a subscription (unchecked topics are cleared). An already-active email
+   * subscription is left as it is, so the response cannot reveal whether an address is subscribed.
+   */
+  topics?: readonly string[];
+}
+
+export const SUBSCRIPTION_TOPICS = ["changes", "spoofing"] as const;
+
+// Topics live in their own table, not a column on change_subscriptions, so the Worker can create
+// it on first use and the migration (CREATE TABLE IF NOT EXISTS) stays safe to run afterwards.
+export const SUBSCRIPTION_TOPICS_SQL = `CREATE TABLE IF NOT EXISTS subscription_topics (
+  subscription_id TEXT PRIMARY KEY,
+  topics TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+)`;
+
+/** Save the alert topics for a subscription. Unknown topics are dropped. */
+export async function setSubscriptionTopics(
+  db: D1Database,
+  subscriptionId: string,
+  topics: readonly string[],
+  now = Date.now(),
+): Promise<void> {
+  await db.prepare(SUBSCRIPTION_TOPICS_SQL).run();
+  const known: readonly string[] = SUBSCRIPTION_TOPICS;
+  const clean = [...new Set(topics.filter((t) => known.includes(t)))].sort();
+  await db
+    .prepare(
+      `INSERT INTO subscription_topics (subscription_id, topics, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(subscription_id) DO UPDATE SET topics = excluded.topics, updated_at = excluded.updated_at`,
+    )
+    .bind(subscriptionId, clean.join(","), now)
+    .run();
 }
 
 export interface CreateSubscriptionResult {
@@ -1267,6 +1302,10 @@ export async function createSubscription(
         .bind(subId, email, botFilter, confirmToken, unsubToken, ipHash, now)
         .run();
     }
+    if (input.topics) await setSubscriptionTopics(db, subId, input.topics, now);
+    const topicNote = input.topics?.includes("spoofing")
+      ? " This includes bot spoofing alerts."
+      : "";
 
     try {
       await deps.email.send({
@@ -1274,7 +1313,7 @@ export async function createSubscription(
         to: email,
         subject: "Confirm your ua-tracer bot capability alert subscription",
         text: [
-          `Confirm your subscription to ua-tracer alerts (${filterLabel}):`,
+          `Confirm your subscription to ua-tracer alerts (${filterLabel}).${topicNote}`,
           "",
           confirmUrl,
           "",
@@ -1398,6 +1437,7 @@ export async function createSubscription(
       .bind(subId, webhookUrl, botFilter, unsubToken, signingSecret, ipHash, now, now)
       .run();
   }
+  if (input.topics) await setSubscriptionTopics(db, subId, input.topics, now);
 
   return {
     ok: true,

@@ -12,6 +12,7 @@ import {
 } from "./changes.ts";
 import { refreshDailyRollups } from "./reports.ts";
 import { pruneExpiredSecurityProbes } from "./security-probes.ts";
+import { runSpoofAlerts } from "./spoof-alerts.ts";
 import { getRepairStatus, pruneExpiredProbes, setRepairStatus } from "./storage.ts";
 
 export const REPAIR_CRON_NAME = "ua-tracer-snapshot-repair";
@@ -99,6 +100,8 @@ export interface RepairStatus {
   historicalChanges?: number;
   detectedChanges?: number;
   notifiedDeliveries?: number;
+  spoofAlerts?: number;
+  spoofDeliveries?: number;
   /** Bot range feeds refreshed this run, and the ones whose fetch failed. */
   rangesRefreshed?: number;
   rangesFailed?: string[];
@@ -167,6 +170,12 @@ export async function runRepairPass(
       email: opts.email,
       fetchImpl: opts.fetchImpl,
     });
+    const spoof = await runSpoofAlerts(db, {
+      now: tsNow,
+      email: opts.email,
+      fetchImpl: opts.fetchImpl,
+      log,
+    });
     const mark = { at: runStart, hitRowid };
     await setIncrementalState(db, {
       marks: [...(state?.marks ?? []), mark].slice(-2),
@@ -189,6 +198,8 @@ export async function runRepairPass(
       historicalChanges: historical.inserted,
       detectedChanges: detected.inserted,
       notifiedDeliveries: dispatched.emailsSent + dispatched.webhooksSent,
+      spoofAlerts: spoof.detected,
+      spoofDeliveries: spoof.delivered,
       rangesRefreshed: ranges.refreshed,
       rangesFailed: ranges.failed,
     };

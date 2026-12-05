@@ -274,29 +274,99 @@ function rangeMediaResponse(
   });
 }
 
+/**
+ * Build the edge-cache key URL for a request.
+ *
+ * With `keyParams`, only those query parameters (non-empty, raw values, sorted by name) are kept, so a
+ * crawler appending junk or reordering the query string still lands on the same cache entry.
+ * Every parameter the handler reads must be listed, or distinct responses would share a key.
+ */
+export function edgeCacheKeyUrl(
+  rawUrl: string,
+  versionTag?: string,
+  keyParams?: readonly string[],
+): string {
+  const url = new URL(rawUrl);
+  url.hash = "";
+  if (keyParams) {
+    const kept: [string, string][] = [];
+    for (const name of [...keyParams].sort()) {
+      // Keep the raw value: handlers compare some params untrimmed (`js === "1"`,
+      // `format === "csv"`), so normalising here could merge responses that differ.
+      const value = url.searchParams.get(name);
+      if (value) kept.push([name, value]);
+    }
+    url.search = "";
+    for (const [name, value] of kept) url.searchParams.set(name, value);
+  }
+  if (versionTag) url.searchParams.set("__v", versionTag);
+  return url.toString();
+}
+
+function defaultEdgeCache(): Cache | undefined {
+  if (typeof caches === "undefined") return undefined;
+  try {
+    return (caches as unknown as { default?: Cache })?.default;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Memoise a JSON-serialisable D1 read in the Cloudflare edge cache under a synthetic same-origin
+ * key, for pages (like `/`) whose HTML cannot be cached but whose shared stats can.
+ * Bypasses cleanly when `caches` is unavailable (tests, local dev without a cache).
+ */
+async function edgeCachedData<T>(
+  origin: string,
+  name: string,
+  ttlSeconds: number,
+  load: () => Promise<T>,
+  versionTag?: string,
+): Promise<T> {
+  const cache = defaultEdgeCache();
+  if (!cache) return await load();
+  const keyUrl = new URL(`/__edge-data/${encodeURIComponent(name)}`, origin);
+  if (versionTag) keyUrl.searchParams.set("__v", versionTag);
+  const cacheKey = new Request(keyUrl.toString(), { method: "GET" });
+  try {
+    const hit = await cache.match(cacheKey);
+    if (hit) return (await hit.json()) as T;
+  } catch {
+    // Cache read is best-effort.
+  }
+  const value = await load();
+  try {
+    await cache.put(
+      cacheKey,
+      new Response(JSON.stringify(value), {
+        headers: {
+          "content-type": "application/json",
+          "cache-control": `public, max-age=${ttlSeconds}`,
+        },
+      }),
+    );
+  } catch {
+    // Cache write is best-effort.
+  }
+  return value;
+}
+
 /** Cache public read-only GET responses via Cloudflare Edge Cache (`caches.default`), bypassing cleanly in tests. */
 async function edgeCached(
   req: Request,
   ttlSeconds: number,
   build: () => Promise<Response>,
   versionTag?: string,
+  keyParams?: readonly string[],
 ): Promise<Response> {
   if (req.method !== "GET" || typeof caches === "undefined") {
     return await build();
   }
-  let cache: Cache | undefined;
-  try {
-    cache = (caches as unknown as { default?: Cache })?.default;
-  } catch {
-    cache = undefined;
-  }
-  let cacheKeyUrl = req.url;
-  if (versionTag) {
-    const tagged = new URL(req.url);
-    tagged.searchParams.set("__v", versionTag);
-    cacheKeyUrl = tagged.toString();
-  }
-  const cacheKey = new Request(cacheKeyUrl, { method: "GET" });
+  const cache = defaultEdgeCache();
+  const cacheKey = new Request(edgeCacheKeyUrl(req.url, versionTag, keyParams), {
+    method: "GET",
+  });
   if (cache) {
     try {
       const hit = await cache.match(cacheKey);
@@ -318,6 +388,7 @@ async function edgeCached(
       "cache-control",
       `public, max-age=${ttlSeconds}, stale-while-revalidate=${ttlSeconds * 4}`,
     );
+    headers.delete("pragma");
     securityHeaders(headers);
     const cacheable = new Response(built.body, { status: built.status, headers });
     if (cache) {
@@ -912,6 +983,9 @@ async function handleAsset(
   }
 }
 
+/** How long the homepage's shared recent-traces list and UA leaderboard are served from the edge cache. */
+const HOME_DATA_TTL_SEC = 60;
+
 async function handleHomepage(
   req: Request,
   db: D1Database,
@@ -919,6 +993,7 @@ async function handleHomepage(
   trustedIp: string | null,
   cf?: CfEdgeMeta,
   build?: BuildInfo,
+  cacheVersion?: string,
 ): Promise<Response> {
   const ua = req.headers.get("user-agent") ?? "";
   const headers = clientHeaders(req.headers);
@@ -983,10 +1058,36 @@ async function handleHomepage(
   console.log(`[homepage] trace=${id} ip=${ip.slice(0, 80)} ua="${ua.slice(0, 80)}"`);
 
   const uaFilter = reqUrl.searchParams.get("ua")?.trim() ?? "";
+  // The page itself is per-visit (it mints a trace), but the recent list and UA leaderboard are
+  // shared by every visitor, so they come from the edge cache rather than D1 on each request.
+  const dataOrigin = reqUrl.origin;
+  const uaFilterKey = uaFilter.toLowerCase();
   const [recent, aggResult, filteredRes] = await Promise.all([
-    recentTraces(db, 200),
-    uaAggregate(db),
-    uaFilter ? queryTraces(db, { ua: uaFilter, limit: 100 }) : Promise.resolve(null),
+    edgeCachedData(
+      dataOrigin,
+      "home-recent",
+      HOME_DATA_TTL_SEC,
+      () => recentTraces(db, 200),
+      cacheVersion,
+    ),
+    edgeCachedData(
+      dataOrigin,
+      "home-ua-aggregate",
+      HOME_DATA_TTL_SEC,
+      () => uaAggregate(db),
+      cacheVersion,
+    ),
+    uaFilter
+      ? uaFilterKey.length <= 256
+        ? edgeCachedData(
+            dataOrigin,
+            `home-ua-filter:${uaFilterKey}`,
+            HOME_DATA_TTL_SEC,
+            () => queryTraces(db, { ua: uaFilter, limit: 100 }),
+            cacheVersion,
+          )
+        : queryTraces(db, { ua: uaFilter, limit: 100 })
+      : Promise.resolve(null),
   ]);
   const { entries: uaEntriesAll, total: totalTracesAll } = aggResult;
   const uaGroups = new Map<string, { count: number; jsRan: number }>(uaEntriesAll);
@@ -1042,7 +1143,40 @@ async function handleHomepage(
   );
 }
 
-async function handleTraces(req: Request, db: D1Database, build?: BuildInfo): Promise<Response> {
+/** Query parameters handleTraces reads; the edge-cache key keeps only these. */
+const HANDLETRACES_KEY_PARAMS = [
+  "ua",
+  "path",
+  "js",
+  "verified",
+  "bot",
+  "kind",
+  "asn",
+  "country",
+  "proto",
+  "window",
+  "sec_cat",
+  "uap",
+  "p",
+] as const;
+
+/** `/traces` runs ~6 D1 reads (COUNT, OFFSET page, aggregates, probe scans); serve it from the edge cache. */
+async function handleTraces(
+  req: Request,
+  db: D1Database,
+  build?: BuildInfo,
+  cacheVersion?: string,
+): Promise<Response> {
+  return edgeCached(
+    req,
+    120,
+    () => renderTraces(req, db, build),
+    cacheVersion,
+    HANDLETRACES_KEY_PARAMS,
+  );
+}
+
+async function renderTraces(req: Request, db: D1Database, build?: BuildInfo): Promise<Response> {
   const url = new URL(req.url);
   const uaFilter = url.searchParams.get("ua")?.trim() ?? "";
   const pathFilter = url.searchParams.get("path")?.trim() ?? "";
@@ -1200,7 +1334,38 @@ async function handleApiTrace(db: D1Database, id: string): Promise<Response> {
   );
 }
 
-async function handleApiTraces(req: Request, db: D1Database): Promise<Response> {
+/** Query parameters handleApiTraces reads; the edge-cache key keeps only these. */
+const HANDLEAPITRACES_KEY_PARAMS = [
+  "ua",
+  "js",
+  "verified",
+  "bot",
+  "kind",
+  "asn",
+  "country",
+  "proto",
+  "window",
+  "limit",
+  "offset",
+  "format",
+] as const;
+
+/** `/api/traces` (JSON/CSV) from the edge cache. */
+async function handleApiTraces(
+  req: Request,
+  db: D1Database,
+  cacheVersion?: string,
+): Promise<Response> {
+  return edgeCached(
+    req,
+    60,
+    () => renderApiTraces(req, db),
+    cacheVersion,
+    HANDLEAPITRACES_KEY_PARAMS,
+  );
+}
+
+async function renderApiTraces(req: Request, db: D1Database): Promise<Response> {
   const url = new URL(req.url);
   const ua = url.searchParams.get("ua")?.trim() || undefined;
   const jsOnly = url.searchParams.get("js") === "1";
@@ -1377,7 +1542,31 @@ async function handleApiStats(
   );
 }
 
-async function handleApiSecurityProbes(req: Request, db: D1Database): Promise<Response> {
+/** Query parameters handleApiSecurityProbes reads; the edge-cache key keeps only these. */
+const HANDLEAPISECURITYPROBES_KEY_PARAMS = [
+  "category",
+  "asn",
+  "window",
+  "limit",
+  "format",
+] as const;
+
+/** `/api/security-probes` (four security_probes scans) from the edge cache. */
+async function handleApiSecurityProbes(
+  req: Request,
+  db: D1Database,
+  cacheVersion?: string,
+): Promise<Response> {
+  return edgeCached(
+    req,
+    120,
+    () => renderApiSecurityProbes(req, db),
+    cacheVersion,
+    HANDLEAPISECURITYPROBES_KEY_PARAMS,
+  );
+}
+
+async function renderApiSecurityProbes(req: Request, db: D1Database): Promise<Response> {
   const url = new URL(req.url);
   const category = parseSecurityCategoryParam(url.searchParams.get("category")?.trim() ?? null);
   const asnRaw = url.searchParams.get("asn")?.trim();
@@ -2141,7 +2330,7 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
   }
 
   if (path === "/traces" || path === "/traces/") {
-    return await handleTraces(req, env.DB, build);
+    return await handleTraces(req, env.DB, build, cacheVersion);
   }
   if (path === "/reports") {
     return await handleReports(req, env.DB, build, cacheVersion);
@@ -2173,7 +2362,7 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
     return await handleAbout(req, build, cacheVersion);
   }
   if (path === "/api/traces") {
-    return await handleApiTraces(req, env.DB);
+    return await handleApiTraces(req, env.DB, cacheVersion);
   }
   if (path === "/api/stats") {
     return await handleApiStats(req, env.DB, cacheVersion);
@@ -2188,11 +2377,11 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
     return await handleApiSubscriptions(req, env, ip, trustedPeerIp(ctx), build);
   }
   if (path === "/api/security-probes") {
-    return await handleApiSecurityProbes(req, env.DB);
+    return await handleApiSecurityProbes(req, env.DB, cacheVersion);
   }
 
   if (path === "/") {
-    return await handleHomepage(req, env.DB, ip, trustedPeerIp(ctx), ctx?.cf, build);
+    return await handleHomepage(req, env.DB, ip, trustedPeerIp(ctx), ctx?.cf, build, cacheVersion);
   }
 
   const host = req.headers.get("x-forwarded-host") ?? req.headers.get("host") ?? url.host;

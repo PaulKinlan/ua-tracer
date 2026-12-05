@@ -87,17 +87,6 @@ describe("http", () => {
     expect(await countTable("traces")).toBe(3);
   });
 
-  test("wrangler.jsonc's trace rate limit matches TRACE_MINT_LIMIT", async () => {
-    const { readFile } = await import("node:fs/promises");
-    const text = await readFile(new URL("../wrangler.jsonc", import.meta.url), "utf8");
-    const json = JSON.parse(text.replace(/^\s*\/\/.*$/gm, ""));
-    const rl = json.ratelimits.find((r: { name: string }) => r.name === "TRACE_RATE_LIMITER");
-    expect(rl.simple).toEqual({
-      limit: TRACE_MINT_LIMIT.limit,
-      period: TRACE_MINT_LIMIT.periodSec,
-    });
-  });
-
   test("GET / mints a trace, gates the probe base with a secret, sets cookie & Accept-CH", async () => {
     const { res, html, id, secret } = await mint();
     expect(res.status).toBe(200);

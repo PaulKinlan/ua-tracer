@@ -6,6 +6,7 @@ import { cp, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promi
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "vitest";
+import { TRACE_MINT_LIMIT } from "../server.ts";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -891,6 +892,18 @@ describe("gate_mapping", () => {
       expect(audit.failures.length, c.name).toBeGreaterThan(0);
       expect(audit.failures.join("\n"), c.name).toMatch(c.expect);
     }
+  });
+
+  // Here rather than in http_test.ts: the fast gate maps a wrangler.jsonc-only change to this
+  // suite alone, so a drifted binding name or allowance must fail here.
+  test("wrangler.jsonc's trace rate limit matches TRACE_MINT_LIMIT", async () => {
+    const text = await readFile(join(repoRoot, "wrangler.jsonc"), "utf8");
+    const json = JSON.parse(text.replace(/^\s*\/\/.*$/gm, ""));
+    const rl = json.ratelimits?.find((r: { name: string }) => r.name === "TRACE_RATE_LIMITER");
+    expect(rl?.simple).toEqual({
+      limit: TRACE_MINT_LIMIT.limit,
+      period: TRACE_MINT_LIMIT.periodSec,
+    });
   });
 
   test("symbolsIn reads dotted identifiers as code, prose abbreviations as prose", () => {

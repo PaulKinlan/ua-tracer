@@ -136,6 +136,9 @@ map_one() {
         tests/http_test.ts \
         tests/storage_behaviour_test.ts
       ;;
+    robots-scorecard.ts)
+      printf '%s\n' tests/reports_test.ts tests/http_test.ts
+      ;;
     snapshots.ts)
       printf '%s\n' \
         tests/reports_test.ts \

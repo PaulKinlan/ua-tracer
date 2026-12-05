@@ -98,6 +98,10 @@ Claude-SearchBot, Applebot, PerplexityBot, and Perplexity-User**.
   in 24 hours claiming a bot whose published IP ranges it is not in (once a week per bot and
   network). Atom at `/spoofing.xml`, JSON at `/api/spoofing-alerts`, and email/webhook delivery for
   `/changes` subscribers who tick "spoofing alerts" (webhook event `spoofing.alerts`).
+- **`/links`** — private labelled test links for your own agent: create a link with a label
+  (`POST /api/test-links`), point the agent at `/?l={linkId}`, and read only its traces at a private
+  `/links/{viewToken}` (JSON at `/api/links/{viewToken}`). Links expire after 30 days; the traces are
+  still ordinary public traces.
 - **`/trace/{id}`** — trace detail page with server-side SVG request waterfall, edge telemetry strip,
   cookie/hint badges, redacted headers, client-side resource waterfall, and auto-refresh via
   `/static/trace-live.js`.

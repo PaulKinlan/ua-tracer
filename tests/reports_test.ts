@@ -242,6 +242,24 @@ describe("reports", () => {
     expect(calls).toBe(1);
   });
 
+  test("stats snapshots create their own table when the migration was never applied", async () => {
+    const db = testDb();
+    await db.prepare("DROP TABLE stats_snapshots").run();
+    try {
+      let computed = 0;
+      const compute = async () => ++computed;
+      expect(await readThroughSnapshot(db, "k", compute)).toBe(1);
+      expect(await readThroughSnapshot(db, "k", compute)).toBe(1);
+      expect(computed).toBe(1);
+    } finally {
+      await db
+        .prepare(
+          "CREATE TABLE IF NOT EXISTS stats_snapshots (key TEXT PRIMARY KEY, json TEXT NOT NULL, computed_at INTEGER NOT NULL)",
+        )
+        .run();
+    }
+  });
+
   test("stats snapshots are read as one row until stale, then recomputed", async () => {
     const db = testDb();
     let computed = 0;

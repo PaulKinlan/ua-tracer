@@ -4,6 +4,7 @@
 // probe summaries) used to be recomputed with full-table scans on every page view. They are now
 // read as a single row and recomputed at most once per `SNAPSHOT_MAX_AGE_MS`, either by the
 // hourly cron (`refreshStatsSnapshots`) or by the first reader that finds the snapshot stale.
+// The table is created on first write if the D1 migration has not been applied.
 
 import { type TimeWindow, windowToSinceMs } from "./reports.ts";
 import { type SecurityProbeSummary, securityProbeSummary } from "./security-probes.ts";
@@ -41,6 +42,26 @@ export async function readThroughSnapshot<T>(
   return await writeSnapshot(db, key, compute, now);
 }
 
+/**
+ * Same DDL as `migrations/0004_stats_snapshots.sql`. The Worker creates the table itself the first
+ * time a write finds it missing, so a deploy needs no manual `wrangler d1 migrations apply`.
+ */
+const CREATE_STATS_SNAPSHOTS_SQL = `CREATE TABLE IF NOT EXISTS stats_snapshots (
+  key TEXT PRIMARY KEY,
+  json TEXT NOT NULL,
+  computed_at INTEGER NOT NULL
+)`;
+
+async function upsertSnapshot(db: D1Database, key: string, json: string, now: number) {
+  await db
+    .prepare(
+      `INSERT INTO stats_snapshots (key, json, computed_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET json = excluded.json, computed_at = excluded.computed_at`,
+    )
+    .bind(key, json, now)
+    .run();
+}
+
 async function writeSnapshot<T>(
   db: D1Database,
   key: string,
@@ -48,16 +69,17 @@ async function writeSnapshot<T>(
   now: number,
 ): Promise<T> {
   const value = await compute();
+  const json = JSON.stringify(value);
   try {
-    await db
-      .prepare(
-        `INSERT INTO stats_snapshots (key, json, computed_at) VALUES (?, ?, ?)
-         ON CONFLICT(key) DO UPDATE SET json = excluded.json, computed_at = excluded.computed_at`,
-      )
-      .bind(key, JSON.stringify(value), now)
-      .run();
-  } catch {
-    // Snapshot writes are best-effort.
+    await upsertSnapshot(db, key, json, now);
+  } catch (err) {
+    if (!/no such table/i.test(String(err))) return value; // Snapshot writes are best-effort.
+    try {
+      await db.prepare(CREATE_STATS_SNAPSHOTS_SQL).run();
+      await upsertSnapshot(db, key, json, now);
+    } catch {
+      // Still best-effort: readers fall back to live queries.
+    }
   }
   return value;
 }

@@ -1219,17 +1219,49 @@ async function runStatementChunks(
   }
 }
 
+/** `YYYY-MM-DD` (UTC) to `[startMs, endMs)` for range reads on `ts` indexes. */
+function utcDayRange(day: string): [number, number] {
+  const start = Date.parse(`${day}T00:00:00Z`);
+  return [start, start + 86_400_000];
+}
+
+function isUtcDay(day: string): boolean {
+  return /^\d{4}-\d{2}-\d{2}$/.test(day) && Number.isFinite(Date.parse(`${day}T00:00:00Z`));
+}
+
+type TraceRollupRow = {
+  day: string;
+  ua: string;
+  norm_ua: string;
+  bot_name: string | null;
+  verified_bucket: string;
+  traces: number;
+  js_ran: number;
+  total_assets: number;
+};
+
 /**
  * Recompute daily trace and security-probe rollups in D1.
  * Clears and rewrites recomputed days in `daily_trace_rollups` so verification
  * re-tagging never leaves stale buckets, while upserting `daily_security_rollups`
  * so expired historical security-probe summaries remain intact.
+ *
+ * With no `opts` every day is rebuilt from a full scan of `traces` and `security_probes`.
+ * Incremental callers pass `traceDays` (UTC days whose traces may have changed) and
+ * `securitySinceMs` (probes whose `last_ts` moved since then); only those days are rebuilt,
+ * each read through a `ts` index range instead of a table scan.
  */
 export async function refreshDailyRollups(
   db: D1Database,
   _now?: number,
+  opts: { traceDays?: readonly string[]; securitySinceMs?: number } = {},
 ): Promise<{ traceRollupRows: number; securityRollupRows: number }> {
-  const [traceRes, secRes] = await Promise.all([
+  const traceDays = opts.traceDays ? [...new Set(opts.traceDays)].filter(isUtcDay) : undefined;
+  const secSince =
+    opts.securitySinceMs !== undefined
+      ? utcDayRange(new Date(opts.securitySinceMs).toISOString().slice(0, 10))[0]
+      : undefined;
+  const traceRollupQuery = (range?: [number, number]) =>
     db
       .prepare(
         `SELECT strftime('%Y-%m-%d', ts / 1000, 'unixepoch') AS day,
@@ -1241,18 +1273,18 @@ export async function refreshDailyRollups(
                 COALESCE(SUM(js_ran), 0) AS js_ran,
                 COALESCE(SUM(asset_count), 0) AS total_assets
          FROM traces
+         ${range ? "WHERE ts >= ? AND ts < ?" : ""}
          GROUP BY day, norm_ua, bot_name, verified_bucket`,
       )
-      .all<{
-        day: string;
-        ua: string;
-        norm_ua: string;
-        bot_name: string | null;
-        verified_bucket: string;
-        traces: number;
-        js_ran: number;
-        total_assets: number;
-      }>(),
+      .bind(...(range ?? []))
+      .all<TraceRollupRow>()
+      .then((r) => r.results);
+  const [traceRows, secRes] = await Promise.all([
+    traceDays
+      ? Promise.all(traceDays.map((day) => traceRollupQuery(utcDayRange(day)))).then((parts) =>
+          parts.flat(),
+        )
+      : traceRollupQuery(),
     db
       .prepare(
         `SELECT strftime('%Y-%m-%d', last_ts / 1000, 'unixepoch') AS day,
@@ -1260,8 +1292,10 @@ export async function refreshDailyRollups(
                 COALESCE(SUM(hit_count), 0) AS hits,
                 COUNT(*) AS unique_events
          FROM security_probes
+         ${secSince !== undefined ? "WHERE last_ts >= ?" : ""}
          GROUP BY day, category`,
       )
+      .bind(...(secSince !== undefined ? [secSince] : []))
       .all<{
         day: string;
         category: string;
@@ -1282,7 +1316,7 @@ export async function refreshDailyRollups(
     }
   >();
 
-  for (const r of traceRes.results) {
+  for (const r of traceRows) {
     const family = classifyAgentFamily(r.ua, r.bot_name).slug;
     const key = `${r.day}\0${family}\0${r.verified_bucket}`;
     const existing = traceBuckets.get(key);
@@ -1302,7 +1336,9 @@ export async function refreshDailyRollups(
     }
   }
 
-  const traceStmts: D1PreparedStatement[] = [db.prepare("DELETE FROM daily_trace_rollups")];
+  const traceStmts: D1PreparedStatement[] = traceDays
+    ? traceDays.map((day) => db.prepare("DELETE FROM daily_trace_rollups WHERE day = ?").bind(day))
+    : [db.prepare("DELETE FROM daily_trace_rollups")];
   for (const row of traceBuckets.values()) {
     traceStmts.push(
       db

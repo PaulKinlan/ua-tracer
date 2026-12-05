@@ -49,8 +49,8 @@ JS?". It runs on Cloudflare Workers + Cloudflare D1 (live at uatracer.com):
   changes.ts:1163; `confirmSubscription`, changes.ts:1455; `unsubscribeByToken`, changes.ts:1483),
   and dispatches digests and HMAC-signed webhooks (`dispatchChangeNotifications`, changes.ts:1574).
 - `views.ts` renders all HTML and dynamic `1200×630` OpenGraph SVG cards (`homepageHtml`,
-  views.ts:870; `aboutPageHtml`, views.ts:3973; `changesPageHtml`, views.ts:4094; `traceOgSvg`,
-  views.ts:3817; `agentOgSvg`, views.ts:3915); `probes.ts` generates probe assets and the external
+  views.ts:870; `aboutPageHtml`, views.ts:3976; `changesPageHtml`, views.ts:4097; `traceOgSvg`,
+  views.ts:3820; `agentOgSvg`, views.ts:3918); `probes.ts` generates probe assets and the external
   live-poller script `TRACE_LIVE_JS` (probes.ts:639).
 - `crons.ts` runs the hourly D1 snapshot-repair, rollup, change-detection, and notification pass via
   `handleScheduledRepair` (crons.ts:297) when `UA_TRACER_CRON` is enabled (wrangler.jsonc:14).
@@ -109,7 +109,7 @@ Actors:
 - **Server-minted identifiers**: `shortId()` (storage.ts:566, `crypto.getRandomValues`, 12 bytes
   mapped onto a 62-char alphabet) and the per-trace secret minted beside it (`shortId`,
   storage.ts:566). Interpolating these into HTML or probe bodies is safe by construction.
-- **Server-owned constants in templates**: `KIND_LABEL` (views.ts:1598), badge classes,
+- **Server-owned constants in templates**: `KIND_LABEL` (views.ts:1601), badge classes,
   `INLINE_STYLE` (views.ts:195), fixed route templates, build commit SHAs validated via
   `parseGitCommit` (views.ts:143), and static `/static/trace-live.js`
   (`TRACE_LIVE_JS`, probes.ts:639). Only client-derived values need escaping (invariant I3).
@@ -253,11 +253,11 @@ Actors:
 
 - All client strings (UA, headers, Client Hints, probe paths, query filters, report/form bodies,
   security recon paths, Web Bot Auth notes, anomaly flags, baseline comparisons, change summaries) pass
-  through `escapeHtml` (views.ts:86) across `traceDetailHtml` (views.ts:1944), `serverWaterfallSvg`
-  (views.ts:1795), `reportsPageHtml` (views.ts:2847), `securityPageHtml` (views.ts:3266), `agentPageHtml`
-  (views.ts:3488), `comparePageHtml` (views.ts:3682), `changesPageHtml` (views.ts:4094),
-  `subscriptionResultPageHtml` (views.ts:4307), `traceOgSvg` (views.ts:3817), and `agentOgSvg`
-  (views.ts:3915); Atom XML `/changes.xml` escapes every field via `escapeXml` inside `changesAtomXml`
+  through `escapeHtml` (views.ts:86) across `traceDetailHtml` (views.ts:1947), `serverWaterfallSvg`
+  (views.ts:1798), `reportsPageHtml` (views.ts:2850), `securityPageHtml` (views.ts:3269), `agentPageHtml`
+  (views.ts:3491), `comparePageHtml` (views.ts:3685), `changesPageHtml` (views.ts:4097),
+  `subscriptionResultPageHtml` (views.ts:4310), `traceOgSvg` (views.ts:3820), and `agentOgSvg`
+  (views.ts:3918); Atom XML `/changes.xml` escapes every field via `escapeXml` inside `changesAtomXml`
   (changes.ts:895).
 - Client-side live updates load only from static first-party `/static/trace-live.js` (`TRACE_LIVE_JS`,
   probes.ts:639) using DOM node text construction.
@@ -347,8 +347,8 @@ does the same shape recur at the next ingress?"**
   from wire headers (`clientHeaders`, storage.ts:72; `withEvidence`, storage.ts:971); annotations come
   only from `EVIDENCE_KEYS` (storage.ts:52).
 - **I3 — Escape HTML/SVG/XML & neutralize CSV.** All untrusted strings go through `escapeHtml`
-  (views.ts:86) in HTML/SVG cards (`traceOgSvg`, views.ts:3817; `agentOgSvg`, views.ts:3915;
-  `changesPageHtml`, views.ts:4094), `escapeXml` in `changesAtomXml` (changes.ts:895), and CSV
+  (views.ts:86) in HTML/SVG cards (`traceOgSvg`, views.ts:3820; `agentOgSvg`, views.ts:3918;
+  `changesPageHtml`, views.ts:4097), `escapeXml` in `changesAtomXml` (changes.ts:895), and CSV
   formula escaping (`csvCell`, reports.ts:743; `securityProbesToCsv`, security-probes.ts:645).
 - **I4 — Unenumerable trace secrets.** Wrong/missing secrets on `/r/`, `speculation.json`, and
   `/r-disallowed/` return indistinguishable 404s via `storedSecret` (server.ts:733-742);

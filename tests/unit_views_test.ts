@@ -64,6 +64,26 @@ function renderedBadges(kinds: AssetKind[]): string[] {
 }
 
 describe("unit_views", () => {
+  test("an empty cursor page past the end keeps the newest link instead of claiming no traces", () => {
+    const html = tracesPageHtml({
+      traces: [],
+      allTraces: [],
+      uaEntries: [],
+      uaFilter: "",
+      pathFilter: "",
+      jsOnly: false,
+      totalTraces: 3,
+      uaPage: 0,
+      reqPage: 1,
+      hasMoreTraces: false,
+      probes: [],
+      pathEntries: [],
+    });
+    expect(html).not.toContain("No traces recorded yet");
+    expect(html).toContain("No more traces on this page");
+    expect(html).toMatch(/<a href="[^"]*">← newest<\/a>/);
+  });
+
   test("oversized probe records have bounded /traces row and path-summary output", () => {
     const path = `/.well-known/${"p".repeat(80_000)}`;
     const ua = "u".repeat(80_000);

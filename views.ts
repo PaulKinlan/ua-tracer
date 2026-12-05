@@ -1346,11 +1346,14 @@ ${REQ_TABLE_HEAD}
 <tbody>${rows}</tbody>
 </table></div>
 ${reqPager}`
-      : `<p class="empty">${
-          hasTraceFilters
-            ? `No homepage requests match${uaFilter ? ` <code>${escapeHtml(uaFilter)}</code>` : " the current filters"}.`
-            : "No traces recorded yet."
-        }</p>`;
+      : sqlPaged && (currentBefore || reqPage > 0)
+        ? `<p class="empty">No more traces on this page.</p>
+${reqPager}`
+        : `<p class="empty">${
+            hasTraceFilters
+              ? `No homepage requests match${uaFilter ? ` <code>${escapeHtml(uaFilter)}</code>` : " the current filters"}.`
+              : "No traces recorded yet."
+          }</p>`;
 
   const uaSlice = uaEntries.slice(uaPage * UA_PAGE_SIZE, (uaPage + 1) * UA_PAGE_SIZE);
   const uaRows = uaSlice

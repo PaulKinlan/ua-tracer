@@ -182,17 +182,31 @@ export async function runBackfill(
       calc_kinds_json: string;
     }>();
 
-  const updates: D1PreparedStatement[] = driftedRes.results.map((r) =>
-    db
-      .prepare("UPDATE traces SET asset_count = ?, js_ran = ?, kinds_json = ? WHERE id = ?")
-      .bind(Number(r.calc_assets), Number(r.calc_js) ? 1 : 0, r.calc_kinds_json || "[]", r.id),
-  );
+  // Each repair is a pair, run in one batch: first move the trace's UA aggregate js_ran by the
+  // change in the trace's flag (read before the update), then repair the trace. commitHit only
+  // bumps the aggregate while the trace flag is 0, so a flag repaired here would otherwise
+  // leave the aggregate short until the next full reconciliation.
+  const updates: D1PreparedStatement[] = driftedRes.results.flatMap((r) => {
+    const js = Number(r.calc_js) ? 1 : 0;
+    return [
+      db
+        .prepare(
+          `UPDATE ua_aggregates
+           SET js_ran = MAX(0, js_ran + ?1 - (SELECT js_ran FROM traces WHERE id = ?2))
+           WHERE norm_ua = (SELECT norm_ua FROM traces WHERE id = ?2)`,
+        )
+        .bind(js, r.id),
+      db
+        .prepare("UPDATE traces SET asset_count = ?, js_ran = ?, kinds_json = ? WHERE id = ?")
+        .bind(Number(r.calc_assets), js, r.calc_kinds_json || "[]", r.id),
+    ];
+  });
 
   for (let i = 0; i < updates.length; i += 100) {
     await db.batch(updates.slice(i, i + 100));
   }
-  const rebuilt = updates.length;
-  const written = updates.length;
+  const rebuilt = driftedRes.results.length;
+  const written = rebuilt;
 
   if (since) {
     const daysRes = await db

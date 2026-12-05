@@ -305,6 +305,31 @@ describe("backfill", () => {
     expect((await uaAggregate(db)).entries[0]?.[1].count).toBe(3);
   });
 
+  test("incremental runBackfill moves the UA aggregate's js_ran with a repaired trace flag", async () => {
+    const db = testDb();
+    await insertTraceRow(db, { id: "js-miss", ts: OLD, assetCount: 0, jsRan: false, kinds: [] });
+    await db
+      .prepare("INSERT INTO ua_aggregates (norm_ua, ua, count, js_ran) VALUES (?, ?, 1, 0)")
+      .bind(UA.toLowerCase(), UA)
+      .run();
+    await seedHits(db, "js-miss", [["js-ran", OLD + 1]]);
+    const res = await runBackfill(db, {
+      ...NO_WAIT,
+      log: () => {},
+      since: { traceTs: OLD - 1_000, hitRowid: 0 },
+    });
+    expect(res.rebuilt).toBe(1);
+    expect((await getTraceStats(db, "js-miss"))?.jsRan).toBe(true);
+    expect((await uaAggregate(db, UA)).entries[0]?.[1]).toEqual({ count: 1, jsRan: 1 });
+    // A second pass finds nothing to repair and leaves the aggregate alone.
+    await runBackfill(db, {
+      ...NO_WAIT,
+      log: () => {},
+      since: { traceTs: OLD - 1_000, hitRowid: 0 },
+    });
+    expect((await uaAggregate(db, UA)).entries[0]?.[1]).toEqual({ count: 1, jsRan: 1 });
+  });
+
   test("incremental runBackfill defers recent activity like the full pass", async () => {
     const db = testDb();
     await insertTraceRow(db, { id: "fresh", ts: NOW - 1_000, assetCount: 5 });

@@ -73,7 +73,11 @@ const wranglerBin = existsSync(localWrangler) ? localWrangler : binName;
 // Opt-in D1 migrations before a deploy. Workers Builds' default token has no D1 permission,
 // so this only runs when the build sets UA_TRACER_MIGRATE=1 (and the token has D1 Edit).
 // A failed migration stops the deploy: new code must not go live ahead of its schema.
-if (mode === "deploy" && process.env.UA_TRACER_MIGRATE === "1") {
+// Never for a dry run or help: those must not change production's schema.
+const nonDeploying = args.some(
+  (a) => a === "--dry-run" || a.startsWith("--dry-run=") || a === "--help" || a === "-h",
+);
+if (mode === "deploy" && process.env.UA_TRACER_MIGRATE === "1" && !nonDeploying) {
   console.error("[deploy] Applying D1 migrations (UA_TRACER_MIGRATE=1)");
   const migrate = spawnSync(
     wranglerBin,

@@ -24,5 +24,10 @@ CREATE INDEX IF NOT EXISTS idx_spoof_alerts_detected ON spoof_alerts (detected_a
 CREATE INDEX IF NOT EXISTS idx_spoof_alerts_pair ON spoof_alerts (pair_key, detected_at DESC);
 CREATE INDEX IF NOT EXISTS idx_spoof_alerts_unnotified ON spoof_alerts (notified_at, detected_at);
 
--- Alert topics per subscription: NULL means capability changes only; "changes,spoofing" adds spoofing alerts.
-ALTER TABLE change_subscriptions ADD COLUMN topics TEXT;
+-- Alert topics per subscription ("changes", "spoofing"). No row means capability changes only.
+-- A separate table (not a new column) so this file stays safe to run after the Worker created it.
+CREATE TABLE IF NOT EXISTS subscription_topics (
+  subscription_id TEXT PRIMARY KEY,
+  topics TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);

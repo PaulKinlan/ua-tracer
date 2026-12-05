@@ -5,8 +5,8 @@
 //
 // Detection runs in the hourly cron over the last 24 hours of `verified_status = 'unverified'`
 // traces only (through `idx_traces_verified_ts`). Pages read at most 100 `spoof_alerts` rows.
-// The Worker creates `spoof_alerts` and the `change_subscriptions.topics` column on first use,
-// so a deploy needs no manual migration.
+// The Worker creates `spoof_alerts` and `subscription_topics` on first use (CREATE ... IF NOT
+// EXISTS only, so running migration 0006 afterwards is harmless); a deploy needs no manual step.
 
 import {
   ALERT_FROM_ADDRESS,
@@ -16,9 +16,13 @@ import {
   MAX_EMAILS_PER_RUN,
   MAX_WEBHOOK_FAILURES,
   MAX_WEBHOOKS_PER_RUN,
+  SUBSCRIPTION_TOPICS_SQL,
+  setSubscriptionTopics,
   signWebhookPayload,
   validateWebhookUrl,
 } from "./changes.ts";
+
+export { setSubscriptionTopics };
 import { classifyAgentFamily, shortId } from "./storage.ts";
 import { type BuildInfo, escapeHtml, fmtTs, pageShell } from "./views.ts";
 
@@ -31,6 +35,8 @@ export const SPOOF_MIN_TRACES = 5;
 export const SPOOF_COOLDOWN_MS = 7 * DAY_MS;
 const SPOOF_SCAN_LIMIT = 20_000;
 const MAX_ALERTS_PER_RUN = 25;
+/** A failed delivery is retried on later runs until the alert is this old. */
+export const SPOOF_DELIVERY_RETRY_MS = DAY_MS;
 export const SPOOF_TOPIC = "spoofing";
 
 export interface SpoofAlert {
@@ -82,11 +88,7 @@ let schemaEnsured = false;
 export async function ensureSpoofSchema(db: D1Database): Promise<void> {
   if (schemaEnsured) return;
   for (const sql of SPOOF_SCHEMA_SQL) await db.prepare(sql).run();
-  try {
-    await db.prepare("ALTER TABLE change_subscriptions ADD COLUMN topics TEXT").run();
-  } catch (err) {
-    if (!/duplicate column/i.test(String(err))) throw err;
-  }
+  await db.prepare(SUBSCRIPTION_TOPICS_SQL).run();
   schemaEnsured = true;
 }
 
@@ -190,18 +192,23 @@ export async function detectSpoofAlerts(
     if (g.samples.length < 5) g.samples.push(r.id);
   }
 
+  // Pairs still in cooldown are dropped BEFORE taking the busiest few, so a busy pair that already
+  // alerted can't hide a newly qualifying one.
+  const cooling = new Set(
+    (
+      await db
+        .prepare("SELECT DISTINCT pair_key FROM spoof_alerts WHERE detected_at > ?")
+        .bind(now - SPOOF_COOLDOWN_MS)
+        .all<{ pair_key: string }>()
+    ).results?.map((r) => r.pair_key) ?? [],
+  );
   const candidates = [...groups.entries()]
-    .filter(([, g]) => g.traces >= SPOOF_MIN_TRACES)
+    .filter(([key, g]) => g.traces >= SPOOF_MIN_TRACES && !cooling.has(key))
     .sort((a, b) => b[1].traces - a[1].traces)
     .slice(0, MAX_ALERTS_PER_RUN);
 
   let inserted = 0;
   for (const [key, g] of candidates) {
-    const recent = await db
-      .prepare("SELECT 1 AS ok FROM spoof_alerts WHERE pair_key = ? AND detected_at > ? LIMIT 1")
-      .bind(key, now - SPOOF_COOLDOWN_MS)
-      .first<{ ok: number }>();
-    if (recent) continue;
     let topCountry: string | null = null;
     let topCount = 0;
     for (const [c, n] of g.countries) {
@@ -321,20 +328,6 @@ export async function listSpoofAlerts(
     if (/no such table/i.test(String(err))) return [];
     throw err;
   }
-}
-
-/** Record the alert topics for a subscription, e.g. `["changes", "spoofing"]`. */
-export async function setSubscriptionTopics(
-  db: D1Database,
-  subscriptionId: string,
-  topics: readonly string[],
-): Promise<void> {
-  await ensureSpoofSchema(db);
-  const clean = [...new Set(topics.filter((t) => t === "changes" || t === SPOOF_TOPIC))].sort();
-  await db
-    .prepare("UPDATE change_subscriptions SET topics = ? WHERE id = ?")
-    .bind(clean.join(",") || null, subscriptionId)
-    .run();
 }
 
 function escapeXml(s: string): string {
@@ -520,16 +513,20 @@ export async function dispatchSpoofAlerts(
 
   const subs = await db
     .prepare(
-      `SELECT id, channel, target, bot_filter, status, unsubscribe_token, signing_secret, failure_count
-       FROM change_subscriptions
-       WHERE status = 'active' AND topics LIKE '%${SPOOF_TOPIC}%'
-       ORDER BY created_at ASC LIMIT ?`,
+      `SELECT s.id, s.channel, s.target, s.bot_filter, s.status, s.unsubscribe_token, s.signing_secret,
+              s.failure_count
+       FROM change_subscriptions s
+       JOIN subscription_topics t ON t.subscription_id = s.id
+       WHERE s.status = 'active' AND (',' || t.topics || ',') LIKE '%,${SPOOF_TOPIC},%'
+       ORDER BY s.created_at ASC LIMIT ?`,
     )
     .bind(MAX_ACTIVE_SUBSCRIPTIONS)
     .all<SpoofSubscriptionRow>();
 
   const fetchFn = opts.fetchImpl ?? fetch;
   let throttled = false;
+  // Alerts with at least one eligible subscriber not yet reached stay pending for a retry.
+  const incomplete = new Set<string>();
   for (const sub of subs.results ?? []) {
     const slugs = sub.bot_filter ? sub.bot_filter.split(",").filter(Boolean) : null;
     const matching = pending.filter((a) => !slugs || slugs.includes(a.familySlug));
@@ -549,7 +546,10 @@ export async function dispatchSpoofAlerts(
     let errorNote: string | null = null;
 
     if (sub.channel === "email") {
-      if (!opts.email) continue;
+      if (!opts.email) {
+        for (const a of relevant) incomplete.add(a.id);
+        continue;
+      }
       if (result.emailsSent >= MAX_EMAILS_PER_RUN) {
         throttled = true;
         continue;
@@ -642,6 +642,7 @@ export async function dispatchSpoofAlerts(
         .bind(now, sub.id)
         .run();
     } else {
+      for (const a of relevant) incomplete.add(a.id);
       result.failures += 1;
       const failures = Number(sub.failure_count ?? 0) + 1;
       const status =
@@ -657,6 +658,9 @@ export async function dispatchSpoofAlerts(
 
   if (!throttled) {
     for (const a of pending) {
+      // Retry failed deliveries on later runs (successful ones are skipped through
+      // change_deliveries), but give up once the alert is a day old.
+      if (incomplete.has(a.id) && now - a.detectedAt < SPOOF_DELIVERY_RETRY_MS) continue;
       await db
         .prepare("UPDATE spoof_alerts SET notified_at = ? WHERE id = ? AND notified_at IS NULL")
         .bind(now, a.id)

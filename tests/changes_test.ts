@@ -28,6 +28,7 @@ import {
   dispatchSpoofAlerts,
   listSpoofAlerts,
   resetSpoofSchemaFlag,
+  SPOOF_DELIVERY_RETRY_MS,
   SPOOF_MIN_TRACES,
 } from "../spoof-alerts.ts";
 import { type AssetKind, seedTrace } from "../storage.ts";
@@ -840,6 +841,138 @@ describe("changes", () => {
       const html = await (await handler(req("/spoofing"), testEnv())).text();
       expect(html).toContain("Bot spoofing alerts");
       expect(html).toContain('href="/trace/s-0"');
+    });
+
+    async function seedBurst(asn: number, n = SPOOF_MIN_TRACES) {
+      for (let i = 0; i < n; i++) {
+        await seedSpoof(`b-${asn}-${i}`, NOW - (i + 1) * 60_000, asn, `203.0.113.${i % 200}`);
+      }
+    }
+
+    test("a busy pair in cooldown does not hide a new qualifying pair", async () => {
+      // 25 busy pairs alerted earlier this week; a quieter 26th pair is new.
+      for (let asn = 65000; asn < 65025; asn++) await seedBurst(asn, SPOOF_MIN_TRACES + 2);
+      expect((await detectSpoofAlerts(testDb(), { now: NOW })).inserted).toBe(25);
+      await seedBurst(65100);
+      expect((await detectSpoofAlerts(testDb(), { now: NOW + 3_600_000 })).inserted).toBe(1);
+      const asns = (await listSpoofAlerts(testDb())).map((a) => a.asn);
+      expect(asns).toContain(65100);
+    });
+
+    test("email signups keep their topic, and re-subscribing without it clears it", async () => {
+      await seedBurst(64600);
+      await detectSpoofAlerts(testDb(), { now: NOW });
+      const sent: EmailSendPayload[] = [];
+      const email: EmailSenderBinding = {
+        async send(msg) {
+          sent.push(msg);
+          return { messageId: `m-${sent.length}` };
+        },
+      };
+      await createSubscription(
+        testDb(),
+        { channel: "email", target: "bob@example.com", topics: ["changes", "spoofing"] },
+        { email, peerIp: "198.51.100.40", now: NOW },
+      );
+      expect(sent[0].text).toContain("bot spoofing alerts");
+      const token = sent[0].text?.match(/\/changes\/confirm\/([A-Za-z0-9_-]+)/)?.[1] as string;
+      expect((await confirmSubscription(testDb(), token, NOW)).ok).toBe(true);
+      const res = await dispatchSpoofAlerts(testDb(), { now: NOW, email });
+      expect(res.emailsSent).toBe(1);
+      expect(sent.at(-1)?.subject).toContain("spoofed");
+
+      // A webhook that re-subscribes with the box unchecked stops getting spoofing alerts.
+      const ok = () => Promise.resolve(new Response(null, { status: 204 }));
+      const hook = "https://hooks.slack.com/services/T0/B0/RESUB";
+      const first = await withMockFetch(ok, () =>
+        createSubscription(
+          testDb(),
+          { channel: "webhook", target: hook, topics: ["changes", "spoofing"] },
+          { peerIp: "198.51.100.41", now: NOW },
+        ),
+      );
+      const unsub = String(first.unsubscribeUrl).split("/").pop() as string;
+      expect(await unsubscribeByToken(testDb(), unsub)).toBe(true);
+      await withMockFetch(ok, () =>
+        createSubscription(
+          testDb(),
+          { channel: "webhook", target: hook, topics: ["changes"] },
+          { peerIp: "198.51.100.41", now: NOW },
+        ),
+      );
+      await seedBurst(64601);
+      await detectSpoofAlerts(testDb(), { now: NOW });
+      const posts: string[] = [];
+      await dispatchSpoofAlerts(testDb(), {
+        now: NOW,
+        email,
+        fetchImpl: async (input) => {
+          posts.push(String(input));
+          return new Response(null, { status: 204 });
+        },
+      });
+      expect(posts).toEqual([]);
+    });
+
+    test("failed deliveries stay pending and are retried, for up to a day", async () => {
+      await seedBurst(64700);
+      await detectSpoofAlerts(testDb(), { now: NOW });
+      const ok = () => Promise.resolve(new Response(null, { status: 204 }));
+      await withMockFetch(ok, () =>
+        createSubscription(
+          testDb(),
+          {
+            channel: "webhook",
+            target: "https://hooks.slack.com/services/T0/B0/FLAKY",
+            topics: ["spoofing"],
+          },
+          { peerIp: "198.51.100.42", now: NOW },
+        ),
+      );
+      const failing = async () => new Response(null, { status: 500 });
+      expect((await dispatchSpoofAlerts(testDb(), { now: NOW, fetchImpl: failing })).failures).toBe(
+        1,
+      );
+      // Still pending: the next run retries and succeeds.
+      const retry = await dispatchSpoofAlerts(testDb(), { now: NOW + 3_600_000, fetchImpl: ok });
+      expect(retry).toMatchObject({ alertsProcessed: 1, webhooksSent: 1 });
+      expect(
+        (await dispatchSpoofAlerts(testDb(), { now: NOW + 7_200_000, fetchImpl: ok }))
+          .alertsProcessed,
+      ).toBe(0);
+
+      // An alert that keeps failing is given up on once it is a day old.
+      await seedBurst(64701);
+      await detectSpoofAlerts(testDb(), { now: NOW });
+      await dispatchSpoofAlerts(testDb(), { now: NOW, fetchImpl: failing });
+      await dispatchSpoofAlerts(testDb(), {
+        now: NOW + SPOOF_DELIVERY_RETRY_MS,
+        fetchImpl: failing,
+      });
+      expect(
+        (
+          await dispatchSpoofAlerts(testDb(), {
+            now: NOW + SPOOF_DELIVERY_RETRY_MS + 1,
+            fetchImpl: ok,
+          })
+        ).alertsProcessed,
+      ).toBe(0);
+    });
+
+    test("migration 0006 runs cleanly after the Worker created the schema", async () => {
+      resetSpoofSchemaFlag();
+      await listSpoofAlerts(testDb());
+      const { readFileSync } = await import("node:fs");
+      const sql = readFileSync(
+        new URL("../migrations/0006_spoof_alerts.sql", import.meta.url),
+        "utf8",
+      ).replace(/--[^\n]*/g, "");
+      for (const stmt of sql
+        .split(";")
+        .map((x) => x.trim())
+        .filter(Boolean)) {
+        await testDb().prepare(stmt).run();
+      }
     });
 
     test("pages render before the spoof_alerts table exists", async () => {

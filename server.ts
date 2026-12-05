@@ -15,7 +15,6 @@ import { robotsScorecard, robotsScorecardHtml } from "./robots-scorecard.ts";
 import {
   listSpoofAlerts,
   SPOOF_TOPIC,
-  setSubscriptionTopics,
   spoofAlertsAtomXml,
   spoofAlertsPageHtml,
 } from "./spoof-alerts.ts";
@@ -1976,16 +1975,13 @@ async function handleApiSubscriptions(
 
   const result = await createSubscription(
     env.DB,
-    { channel, target, botFilter },
+    { channel, target, botFilter, topics: spoofTopic ? ["changes", SPOOF_TOPIC] : ["changes"] },
     {
       email: env.EMAIL,
       peerIp: trustedIp ?? ip,
       origin: CANONICAL_ORIGIN,
     },
   );
-  if (result.ok && spoofTopic && result.subscriptionId) {
-    await setSubscriptionTopics(env.DB, result.subscriptionId, ["changes", SPOOF_TOPIC]);
-  }
 
   if (wantsJson) {
     return new Response(JSON.stringify(result), {

@@ -4252,7 +4252,7 @@ ${warmupHtml}
         <label><input type="checkbox" name="topics" value="spoofing"> Also send <a href="/spoofing">bot spoofing alerts</a></label>
         <button type="submit">Verify &amp; activate webhook</button>
       </form>
-      <p class="sub-note">Verified immediately with a signed <code>subscription.verify</code> POST (must return HTTP 2xx). Subsequent alerts include an HMAC-SHA256 <code>X-UATracer-Signature</code> header.</p>
+      <p class="sub-note">Verified immediately with a signed <code>subscription.verify</code> POST (must return HTTP 2xx). Subsequent alerts include an HMAC-SHA256 <code>X-UATracer-Signature</code> header. To change the alerts an active subscription gets, use its unsubscribe link and sign up again (a webhook gets a new signing secret).</p>
     </div>
   </div>
 </section>

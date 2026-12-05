@@ -14,7 +14,7 @@ Live at uatracer.com, **Cloudflare Workers + Cloudflare D1** (`wrangler.jsonc`).
 
 The **entrypoint is `server.ts`** (exported `handler` + Cloudflare Worker `default` export with
 `fetch` and `scheduled`). All runtime Worker modules (`server.ts`, `storage.ts`,
-`bot-verification.ts`, `signals.ts`, `probes.ts`, `security-probes.ts`, `reports.ts`, `snapshots.ts`, `robots-scorecard.ts`, `views.ts`,
+`bot-verification.ts`, `signals.ts`, `probes.ts`, `security-probes.ts`, `reports.ts`, `snapshots.ts`, `robots-scorecard.ts`, `capabilities.ts`, `views.ts`,
 `crons.ts`, `changes.ts`, `backfill.ts`, `backfill-verified.ts`) are free of `node:*` imports so they bundle
 cleanly for Cloudflare Workers. Node-only SQLite/REST adapters live in `d1-client.ts` and CLI
 scripts live under `tools/` and `deploy-check.ts`. Every tracked top-level `.ts` module must appear
@@ -32,6 +32,7 @@ enforces both):
 | `security-probes.ts`                  | Unknown-404 recon classifier (6 categories), burst-deduplicated D1 writer, hourly spike series, campaigns, CSV export, 30-day pruning.           |
 | `snapshots.ts`                        | `stats_snapshots` read-through cache: UA leaderboard, trace total and security summaries as one-row reads, refreshed every 5 min or by the cron. |
 | `robots-scorecard.ts`                 | robots.txt compliance scorecard (`/robots-scorecard`, `/api/robots-scorecard`): trap fetches vs robots.txt requests per named bot, one snapshot row. |
+| `capabilities.ts`                     | "Can bots use it?" table (`/capabilities`, `/api/capabilities`): feature support per verified bot family (fetching, JS, client hints, Web Bot Auth, politeness), one snapshot row. |
 | `reports.ts`                          | Multi-filter trace queries, crawler capability heatmap, agent scorecards & comparisons, cohorts, ASN spoofing breakdown, daily rollups, CSV export. |
 | `views.ts`                            | Pure HTML + inline SVG rendering (`homepageHtml`, `tracesPageHtml`, `traceDetailHtml`, `reportsPageHtml`, `/changes`, `/security`, `/agent/*`, `/compare`, OG SVGs). |
 | `crons.ts`                            | Cloudflare Cron Trigger repair handler (`handleScheduledRepair`), rollup refresh, expired probe pruning, change detection dispatch, `/api/health` repair telemetry. |
@@ -82,6 +83,7 @@ verifies all three):
 | `security-probes.ts`                                                                                                                                               | `security_probes_test`, `reports_test`, `cron_test`, `http_test`                                                |
 | `snapshots.ts`                                                                                                                                                    | `reports_test`, `cron_test`, `http_test`                                                                         |
 | `robots-scorecard.ts`                                                                                                                                             | `reports_test`, `http_test`                                                                                      |
+| `capabilities.ts`                                                                                                                                                 | `reports_test`, `http_test`                                                                                      |
 | `reports.ts`                                                                                                                                                       | `reports_test`, `http_test`, `scale_and_profiles_test`                                                          |
 | `views.ts`                                                                                                                                                         | `unit_views_test`, `unit_format_test`, `reports_test`, `http_test`                                              |
 | `crons.ts`                                                                                                                                                         | `cron_test`, `http_test`, `gate_mapping_test` (`/api/health` and scheduled repair contract)                     |

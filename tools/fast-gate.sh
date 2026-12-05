@@ -139,6 +139,9 @@ map_one() {
     robots-scorecard.ts)
       printf '%s\n' tests/reports_test.ts tests/http_test.ts
       ;;
+    capabilities.ts)
+      printf '%s\n' tests/reports_test.ts tests/http_test.ts
+      ;;
     snapshots.ts)
       printf '%s\n' \
         tests/reports_test.ts \

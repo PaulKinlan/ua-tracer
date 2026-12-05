@@ -488,6 +488,8 @@ describe("http", () => {
       ["/api/drift", "DELETE", read],
       ["/robots-scorecard", "POST", read],
       ["/api/robots-scorecard", "DELETE", read],
+      ["/capabilities", "POST", read],
+      ["/api/capabilities", "DELETE", read],
       ["/api/changes", "DELETE", read],
       ["/api/subscriptions", "GET", "POST, OPTIONS"],
       ["/changes/confirm/token1234567890123", "POST", read],

@@ -12,6 +12,7 @@ import {
 } from "./changes.ts";
 import { securityProbeSummarySnapshot, tracesTotal, uaLeaderboard } from "./snapshots.ts";
 import { robotsScorecard, robotsScorecardHtml } from "./robots-scorecard.ts";
+import { capabilityMatrix, capabilityMatrixHtml } from "./capabilities.ts";
 import { handleScheduledRepair, repairHealth } from "./crons.ts";
 import {
   assetBase,
@@ -2083,6 +2084,8 @@ function allowedMethodsFor(path: string): string[] | null {
     path === "/api/drift" ||
     path === "/robots-scorecard" ||
     path === "/api/robots-scorecard" ||
+    path === "/capabilities" ||
+    path === "/api/capabilities" ||
     path === "/api/changes" ||
     path === "/api/security-probes"
   ) {
@@ -2152,6 +2155,7 @@ async function buildSitemap(db: D1Database, origin: string): Promise<string> {
   urls.push({ loc: `${origin}/changes.xml`, priority: "0.6", lastmod: now });
   urls.push({ loc: `${origin}/drift.xml`, priority: "0.6", lastmod: now });
   urls.push({ loc: `${origin}/robots-scorecard`, priority: "0.7", lastmod: now });
+  urls.push({ loc: `${origin}/capabilities`, priority: "0.8", lastmod: now });
   urls.push({ loc: `${origin}/compare`, priority: "0.7", lastmod: now });
   urls.push({ loc: `${origin}/security`, priority: "0.7", lastmod: now });
   urls.push({ loc: `${origin}/about`, priority: "0.7", lastmod: now });
@@ -2394,6 +2398,9 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
   if (path === "/robots-scorecard" || path === "/api/robots-scorecard") {
     return await handleRobotsScorecard(req, env.DB, build, cacheVersion);
   }
+  if (path === "/capabilities" || path === "/api/capabilities") {
+    return await handleCapabilities(req, env.DB, build, cacheVersion);
+  }
   if (path === "/api/changes") {
     return await handleApiChanges(req, env.DB, cacheVersion);
   }
@@ -2540,6 +2547,30 @@ async function handleRobotsScorecard(
   );
 }
 
+async function handleCapabilities(
+  req: Request,
+  db: D1Database,
+  build?: BuildInfo,
+  cacheVersion?: string,
+): Promise<Response> {
+  return edgeCached(
+    req,
+    300,
+    async () => {
+      const matrix = await capabilityMatrix(db);
+      if (new URL(req.url).pathname === "/api/capabilities") {
+        return new Response(JSON.stringify(matrix), {
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(capabilityMatrixHtml(matrix, build), {
+        headers: { "content-type": "text/html; charset=utf-8" },
+      });
+    },
+    cacheVersion,
+  );
+}
+
 function llmsTxtBody(origin: string): string {
   return [
     "# ua-tracer",
@@ -2554,6 +2585,8 @@ function llmsTxtBody(origin: string): string {
     `- Bot Drift Watchlist (Atom 1.0): ${origin}/drift.xml`,
     `- robots.txt compliance scorecard: ${origin}/robots-scorecard`,
     `- robots.txt compliance scorecard (JSON): ${origin}/api/robots-scorecard`,
+    `- Can bots use it? (verified bot capability table): ${origin}/capabilities`,
+    `- Bot capability table (JSON): ${origin}/api/capabilities`,
     `- Verified Bot Capability Changes: ${origin}/changes`,
     `- Verified Bot Capability Changes (Atom 1.0): ${origin}/changes.xml`,
     `- Capability Changes JSON API: ${origin}/api/changes`,

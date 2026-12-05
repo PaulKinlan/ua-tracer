@@ -22,6 +22,12 @@ import {
 } from "../reports.ts";
 import { classifySecurityProbe, logSecurityProbe } from "../security-probes.ts";
 import { computeRobotsScorecard, robotsScorecard } from "../robots-scorecard.ts";
+import {
+  CAPABILITY_FEATURES,
+  capabilityMatrix,
+  computeCapabilityMatrix,
+  supportLevel,
+} from "../capabilities.ts";
 import { handler } from "../server.ts";
 import {
   readThroughSnapshot,
@@ -1836,6 +1842,92 @@ describe("reports", () => {
         rows: Array<Record<string, unknown>>;
       };
       expect(json.rows[0]).toMatchObject({ familySlug: "ccbot", grade: "violates" });
+    });
+  });
+
+  describe("can bots use it? capability table", () => {
+    const DAY = 24 * 60 * 60 * 1000;
+    const now = Date.UTC(2026, 11, 1, 12, 0, 0);
+
+    async function seed(
+      id: string,
+      ua: string,
+      bot: string,
+      status: "verified" | "unverified",
+      kinds: string[],
+      headers: Record<string, string> = {},
+    ) {
+      const verified = { bot, status, note: "test" } as const;
+      const ts = now - DAY;
+      await seedTrace(
+        testDb(),
+        { id, ts, ua, ip: "66.249.66.1", ipSource: "peer", method: "GET", headers, verified },
+        {
+          id,
+          ts,
+          ua,
+          ip: "66.249.66.1",
+          assetCount: kinds.length,
+          jsRan: kinds.includes("js-ran"),
+          kinds: kinds as never,
+          verified,
+        },
+      );
+    }
+
+    test("supportLevel thresholds", () => {
+      expect(supportLevel(5, 2)).toEqual({ level: "unknown", pct: 0, count: 5 });
+      expect(supportLevel(0, 4).level).toBe("no");
+      expect(supportLevel(1, 4)).toMatchObject({ level: "partial", pct: 25 });
+      expect(supportLevel(2, 4)).toMatchObject({ level: "yes", pct: 50 });
+      // Inverted (politeness): nobody hit the trap is "yes"; some did is "partial".
+      expect(supportLevel(0, 4, true)).toMatchObject({ level: "yes", pct: 100 });
+      expect(supportLevel(1, 4, true)).toMatchObject({ level: "partial", pct: 75 });
+      expect(supportLevel(4, 4, true).level).toBe("no");
+    });
+
+    test("builds cells from verified traces only", async () => {
+      const g = "Mozilla/5.0 (compatible; Googlebot/2.1) Chrome/140";
+      await seed("g1", g, "Googlebot", "verified", ["css", "js", "js-ran", "module-ran"], {
+        "Sec-CH-UA": '"Chromium";v="140"',
+      });
+      await seed("g2", g, "Googlebot", "verified", ["css", "js", "js-ran"], {
+        "sec-ch-ua": '"Chromium";v="140"',
+      });
+      await seed("g3", g, "Googlebot", "verified", ["css", "robots-disallowed"]);
+      // Spoofers ran Wasm: must not show up.
+      for (let i = 0; i < 3; i++) await seed(`s${i}`, g, "Googlebot", "unverified", ["wasm-ran"]);
+      await seed("gpt1", "GPTBot/1.1", "GPTBot", "verified", []);
+
+      const m = await computeCapabilityMatrix(testDb(), { now });
+      expect(m.bots).toEqual([
+        { familySlug: "googlebot", label: "Googlebot", samples: 3 },
+        { familySlug: "gptbot", label: "GPTBot", samples: 1 },
+      ]);
+      const cell = (key: string, bot = "googlebot") =>
+        m.features.find((f) => f.key === key)?.cells[bot];
+      expect(cell("css")).toMatchObject({ level: "yes", pct: 100 });
+      expect(cell("js-ran")).toMatchObject({ level: "yes", pct: 66.7 });
+      expect(cell("module-ran")).toMatchObject({ level: "partial", pct: 33.3 });
+      expect(cell("wasm-ran")?.level).toBe("no");
+      expect(cell("client-hints")).toMatchObject({ level: "yes", count: 2 });
+      expect(cell("web-bot-auth")?.level).toBe("no");
+      expect(cell("robots")).toMatchObject({ level: "partial", pct: 66.7 });
+      expect(cell("css", "gptbot")?.level).toBe("unknown");
+      expect(m.features).toHaveLength(CAPABILITY_FEATURES.length);
+    });
+
+    test("routes serve the cached table", async () => {
+      await seed("g1", "Googlebot/2.1", "Googlebot", "verified", ["css"]);
+      const cached = await capabilityMatrix(testDb());
+      expect(cached.bots).toHaveLength(1);
+      const html = await (await handler(req("/capabilities"), testEnv())).text();
+      expect(html).toContain("Can bots use it?");
+      expect(html).toContain('href="/agent/googlebot"');
+      const json = (await (await handler(req("/api/capabilities"), testEnv())).json()) as {
+        bots: unknown[];
+      };
+      expect(json.bots).toHaveLength(1);
     });
   });
 });

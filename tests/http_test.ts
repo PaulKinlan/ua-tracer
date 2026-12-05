@@ -1380,6 +1380,11 @@ describe("http", () => {
     expect(a).toBe("https://uatracer.com/traces?p=2&ua=Bot&__v=v1");
     expect(b).toBe(a);
     expect(edgeCacheKeyUrl("https://uatracer.com/traces?ua=Other&p=2", "v1", keys)).not.toBe(a);
+    // Values are not trimmed: handlers read `js=%201` and `format=%20csv` differently from `js=1`.
+    expect(edgeCacheKeyUrl("https://uatracer.com/traces?ua=%20Bot&p=2", "v1", keys)).not.toBe(a);
+    expect(edgeCacheKeyUrl("https://uatracer.com/api/traces?js=%201", "v1", ["js"])).not.toBe(
+      edgeCacheKeyUrl("https://uatracer.com/api/traces?js=1", "v1", ["js"]),
+    );
     // Without keyParams the full query string still forms the key, as before.
     expect(edgeCacheKeyUrl("https://uatracer.com/reports?window=7d", "v2")).toBe(
       "https://uatracer.com/reports?window=7d&__v=v2",

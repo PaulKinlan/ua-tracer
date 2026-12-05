@@ -277,7 +277,7 @@ function rangeMediaResponse(
 /**
  * Build the edge-cache key URL for a request.
  *
- * With `keyParams`, only those query parameters (non-empty, sorted by name) are kept, so a
+ * With `keyParams`, only those query parameters (non-empty, raw values, sorted by name) are kept, so a
  * crawler appending junk or reordering the query string still lands on the same cache entry.
  * Every parameter the handler reads must be listed, or distinct responses would share a key.
  */
@@ -291,7 +291,9 @@ export function edgeCacheKeyUrl(
   if (keyParams) {
     const kept: [string, string][] = [];
     for (const name of [...keyParams].sort()) {
-      const value = url.searchParams.get(name)?.trim();
+      // Keep the raw value: handlers compare some params untrimmed (`js === "1"`,
+      // `format === "csv"`), so normalising here could merge responses that differ.
+      const value = url.searchParams.get(name);
       if (value) kept.push([name, value]);
     }
     url.search = "";

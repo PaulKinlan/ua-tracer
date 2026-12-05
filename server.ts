@@ -138,6 +138,41 @@ export interface Env {
   UA_TRACER_CRON?: string;
   GIT_COMMIT?: string;
   WORKERS_CI_COMMIT_SHA?: string;
+  /** Workers Rate Limiting binding for trace minting on `/` (wrangler.jsonc `ratelimits`). */
+  TRACE_RATE_LIMITER?: RateLimit;
+}
+
+/** Per-address trace-minting allowance, mirrored in wrangler.jsonc `ratelimits`. */
+export const TRACE_MINT_LIMIT = { limit: 30, periodSec: 60 } as const;
+
+/**
+ * Every homepage visit mints a trace and writes D1 rows, so one address looping on `/` could
+ * grow the database without bound. Over the allowance the visit gets a 429 and writes nothing.
+ * The limit is approximate and per Cloudflare location. Without the binding (tests, local dev)
+ * nothing is limited, and a limiter failure fails open.
+ */
+async function traceMintAllowed(env: Env, key: string): Promise<boolean> {
+  if (!env.TRACE_RATE_LIMITER) return true;
+  try {
+    const { success } = await env.TRACE_RATE_LIMITER.limit({ key: `mint:${key}` });
+    return success;
+  } catch (err) {
+    console.warn(`[ratelimit] limiter unavailable, allowing: ${String(err)}`);
+    return true;
+  }
+}
+
+function traceMintLimitedResponse(): Response {
+  return new Response(
+    `Too many new traces from this address. Each visit to / records a trace; the limit is ${TRACE_MINT_LIMIT.limit} per ${TRACE_MINT_LIMIT.periodSec} seconds. Try again shortly.\n`,
+    {
+      status: 429,
+      headers: noStore({
+        "content-type": "text/plain; charset=utf-8",
+        "retry-after": String(TRACE_MINT_LIMIT.periodSec),
+      }),
+    },
+  );
 }
 
 export interface HandlerContext {
@@ -2432,6 +2467,10 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
   }
 
   if (path === "/") {
+    if (!(await traceMintAllowed(env, trustedPeerIp(ctx) ?? ip))) {
+      console.log(`[ratelimit] trace mint refused ip=${ip.slice(0, 80)}`);
+      return traceMintLimitedResponse();
+    }
     return await handleHomepage(
       req,
       env.DB,

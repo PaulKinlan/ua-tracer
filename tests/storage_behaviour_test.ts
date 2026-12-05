@@ -15,6 +15,7 @@ import { beforeEach, describe, expect, test } from "vitest";
 import { runBackfill } from "../backfill.ts";
 import { handler, type HitRecord, type TraceRecord } from "../server.ts";
 import {
+  appendTraceAnomalyFlag,
   type AssetKind,
   commitHit,
   EVIDENCE_KEYS,
@@ -444,6 +445,41 @@ describe("storage_behaviour", () => {
     expect(loaded?.cf).toEqual(cf);
     const hits = await listHits(db, "cf1");
     expect(hits[0].cookieSent).toBe(true);
+  });
+
+  test("appendTraceAnomalyFlag is atomic: concurrent appends keep every flag, once each", async () => {
+    const db = testDb();
+    await seedTrace(
+      db,
+      {
+        id: "af1",
+        ts: TRACE_TS,
+        ua: UA,
+        ip: IP,
+        method: "GET",
+        headers: {},
+        anomalyFlags: ["seed"],
+      },
+      { id: "af1", ts: TRACE_TS, ua: UA, ip: IP, assetCount: 0, jsRan: false, kinds: [] },
+    );
+    await Promise.all([
+      appendTraceAnomalyFlag(db, "af1", "robots-disallowed-fetched"),
+      appendTraceAnomalyFlag(db, "af1", "css-media-trap-fetched"),
+      appendTraceAnomalyFlag(db, "af1", "css-media-trap-fetched"),
+    ]);
+    expect((await getTrace(db, "af1"))?.anomalyFlags).toEqual([
+      "seed",
+      "robots-disallowed-fetched",
+      "css-media-trap-fetched",
+    ]);
+
+    await db.prepare("UPDATE traces SET anomaly_flags_json = 'not json' WHERE id = 'af1'").run();
+    await appendTraceAnomalyFlag(db, "af1", "x");
+    expect((await getTrace(db, "af1"))?.anomalyFlags).toEqual(["x"]);
+
+    for (let i = 0; i < 20; i++) await appendTraceAnomalyFlag(db, "af1", `f${i}`);
+    expect((await getTrace(db, "af1"))?.anomalyFlags?.length).toBe(16);
+    await appendTraceAnomalyFlag(db, "missing", "x");
   });
 
   test("reserved evidence header names match regardless of case", () => {

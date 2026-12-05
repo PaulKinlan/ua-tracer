@@ -129,9 +129,25 @@ describe("http", () => {
       tlsCipher: "AEAD-AES128-GCM-SHA256",
       clientTcpRtt: 8,
     };
-    const res = await worker.fetch(cfReq, testEnv());
+    const pending: Promise<unknown>[] = [];
+    const execCtx = {
+      waitUntil: (p: Promise<unknown>) => pending.push(p),
+      passThroughOnException() {},
+    } as unknown as ExecutionContext;
+    const res = await worker.fetch(cfReq, testEnv(), execCtx);
     expect(res.status).toBe(200);
     const { id } = traceBaseFromHtml(await res.text());
+    // The homepage hit is written after the response, through waitUntil; the trace is not.
+    expect(pending.length).toBe(1);
+    await Promise.all(pending);
+    expect(
+      (
+        await testDb()
+          .prepare("SELECT COUNT(*) AS n FROM hits WHERE trace_id = ?")
+          .bind(id)
+          .first<{ n: number }>()
+      )?.n,
+    ).toBe(1);
     const stored = (await getTrace(testDb(), id))!;
     expect(stored.ip).toBe(GOOGLE_IP);
     expect(stored.ipSource).toBe("peer");

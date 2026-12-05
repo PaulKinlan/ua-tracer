@@ -4,7 +4,10 @@ import { beforeEach, describe, expect, test } from "vitest";
 import type { BackfillResult } from "../backfill.ts";
 import { createSubscription, DAY_MS, V2_PROBE_INTRODUCED_AT_MS } from "../changes.ts";
 import {
+  FULL_REPAIR_EVERY_MS,
+  getIncrementalState,
   handleScheduledRepair,
+  incrementalWindow,
   REPAIR_STALE_AFTER_MS,
   type RepairStatus,
   repairHealth,
@@ -124,6 +127,88 @@ describe("cron", () => {
     expect(await countTable("daily_trace_rollups")).toBe(1);
     expect(await countTable("daily_security_rollups")).toBe(1);
     expect((await getRepairStatus<RepairStatus>(db))?.rollupRows).toBe(2);
+  });
+
+  test("incrementalWindow needs two marks, an hour apart, and a full pass in the last day", () => {
+    const now = Date.UTC(2026, 11, 5, 12, 0, 0);
+    const H = 3_600_000;
+    expect(incrementalWindow(null, now)).toBeNull();
+    expect(
+      incrementalWindow({ marks: [{ at: now - H, hitRowid: 5 }], lastFullAt: now - H }, now),
+    ).toBeNull();
+    const state = {
+      marks: [
+        { at: now - 2 * H, hitRowid: 5 },
+        { at: now - H, hitRowid: 9 },
+      ],
+      lastFullAt: now - 2 * H,
+    };
+    expect(incrementalWindow(state, now)).toEqual({ traceTs: now - 2 * H - 300_000, hitRowid: 5 });
+    expect(incrementalWindow({ ...state, lastFullAt: now - FULL_REPAIR_EVERY_MS }, now)).toBeNull();
+    const tooClose = {
+      marks: [
+        { at: now - H, hitRowid: 5 },
+        { at: now - H + 60_000, hitRowid: 9 },
+      ],
+      lastFullAt: now - H,
+    };
+    expect(incrementalWindow(tooClose, now)).toBeNull();
+  });
+
+  test("hourly runs go incremental after two full runs, rebuild only touched rollup days, and go full daily", async () => {
+    const db = testDb();
+    const H = 3_600_000;
+    const t0 = Date.UTC(2026, 11, 5, 1, 0, 0);
+    const oldDayTs = t0 - 5 * 86_400_000;
+    const oldDay = new Date(oldDayTs).toISOString().slice(0, 10);
+    const ua = "Mozilla/5.0 (compatible; ExampleBot/1.0)";
+    const base = { ua, ip: "203.0.113.7", method: "GET", headers: {} };
+    await seedTrace(
+      db,
+      { id: "inc-old", ts: oldDayTs, ...base },
+      { id: "inc-old", ts: oldDayTs, ua, ip: base.ip, assetCount: 0, jsRan: false, kinds: [] },
+    );
+    const run = (at: number) => runRepairPass(db, { now: () => at, log: () => {} });
+
+    expect((await run(t0)).mode).toBe("full");
+    expect((await run(t0 + H)).mode).toBe("full");
+
+    // Tamper with the old day's rollup: an incremental run must not touch that day.
+    await db.prepare("UPDATE daily_trace_rollups SET traces = 99 WHERE day = ?").bind(oldDay).run();
+    await seedTrace(
+      db,
+      { id: "inc-new", ts: t0 + H + 60_000, ...base },
+      {
+        id: "inc-new",
+        ts: t0 + H + 60_000,
+        ua,
+        ip: base.ip,
+        assetCount: 0,
+        jsRan: false,
+        kinds: [],
+      },
+    );
+    const inc = await run(t0 + 2 * H);
+    expect(inc.mode).toBe("incremental");
+    expect(inc.scanned).toBe(1);
+    expect(inc.error).toBeUndefined();
+    const rollup = async (day: string) =>
+      Number(
+        (
+          await db
+            .prepare("SELECT SUM(traces) AS n FROM daily_trace_rollups WHERE day = ?")
+            .bind(day)
+            .first<{ n: number }>()
+        )?.n ?? 0,
+      );
+    expect(await rollup(oldDay)).toBe(99);
+    expect(await rollup(new Date(t0).toISOString().slice(0, 10))).toBe(1);
+    expect((await getIncrementalState(db))?.marks.length).toBe(2);
+
+    // A day after the last full pass the run is full again and repairs the old day.
+    const daily = await run(t0 + H + FULL_REPAIR_EVERY_MS);
+    expect(daily.mode).toBe("full");
+    expect(await rollup(oldDay)).toBe(1);
   });
 
   test("a run is recorded, and failing/unsettled runs record evidence and reject", async () => {

@@ -1,0 +1,50 @@
+# Pull-request and main-branch tests. Hermetic: in-memory SQLite D1, fetch blocked
+# (tests/testenv.ts), so no secrets and no network beyond npm.
+#
+#  1. `fast-gate.sh` against the PR's base: fmt + lint + typecheck, the gate guards, the
+#     suites the delta affects, and a hard failure on any changed path no suite covers. An
+#     affected browser journey is skipped with a warning (FAST_GATE_SKIP_BROWSER=1).
+#  2. Every hermetic suite, whatever the delta. The browser journey is excluded: it needs a
+#     local Chrome bridge and already fails headless on main (css-fine/css-hover).
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+
+      - run: npm ci --no-audit --no-fund
+
+      - name: Fast gate (affected suites, unmapped paths fail)
+        env:
+          FAST_GATE_SKIP_BROWSER: "1"
+          GIT_BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before || 'origin/main' }}
+        run: |
+          # A new branch push has an all-zero "before"; fall back to main.
+          case "$GIT_BASE" in 0000000*) GIT_BASE=origin/main ;; esac
+          GIT_BASE="$GIT_BASE" bash tools/fast-gate.sh
+
+      - name: Every hermetic suite
+        run: npx vitest run --exclude '**/browser_journey_test.ts'

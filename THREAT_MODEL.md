@@ -41,7 +41,7 @@ JS?". It runs on Cloudflare Workers + Cloudflare D1 (live at uatracer.com):
   family profiles (`agentProfileReport`, reports.ts:787), comparisons (`compareAgentsReport`,
   reports.ts:917), cohorts (`cohortDailySeries`, reports.ts:1092), ASN spoofing (`asnSpoofingBreakdown`,
   reports.ts:1161), media/Client-Hint/actuation summaries (`mediaEnvironmentBreakdown`,
-  reports.ts:1532), daily rollups (`refreshDailyRollups`, reports.ts:1223), and CSV exports
+  reports.ts:1568), daily rollups (`refreshDailyRollups`, reports.ts:1254), and CSV exports
   (`tracesToCsv`, reports.ts:736).
 - `changes.ts` detects significant verified-bot capability shifts (`detectCapabilityChanges`,
   changes.ts:618; `scanHistoricalChanges`, changes.ts:658), renders `/changes.xml` (`changesAtomXml`,
@@ -53,7 +53,7 @@ JS?". It runs on Cloudflare Workers + Cloudflare D1 (live at uatracer.com):
   views.ts:3776; `agentOgSvg`, views.ts:3874); `probes.ts` generates probe assets and the external
   live-poller script `TRACE_LIVE_JS` (probes.ts:639).
 - `crons.ts` runs the hourly D1 snapshot-repair, rollup, change-detection, and notification pass via
-  `handleScheduledRepair` (crons.ts:189) when `UA_TRACER_CRON` is enabled (wrangler.jsonc:14).
+  `handleScheduledRepair` (crons.ts:269) when `UA_TRACER_CRON` is enabled (wrangler.jsonc:14).
   `backfill.ts` / `backfill-verified.ts` are operator-run maintenance CLIs wired through `d1-client.ts`
   (`createRemoteD1`, d1-client.ts:289); `tools/export-deno-kv.ts`, `tools/deno-kv-to-d1.ts`,
   `tools/import-d1.ts`, and `tools/verify-migration.ts` migrate historical Deno KV state into D1;
@@ -246,8 +246,8 @@ Actors:
   security-probes.ts:23) and queries (`MAX_SEC_PROBE_QUERY_CHARS`, security-probes.ts:24), redacts headers,
   and deduplicates per `UNIQUE (hour_bucket` (migrations/0001_initial.sql:94).
 - Recon rows expire after `SECURITY_PROBE_TTL_MS` (security-probes.ts:22) via
-  `pruneExpiredSecurityProbes` (security-probes.ts:458) inside `runRepairPass` (crons.ts:60), alongside
-  hourly rollup maintenance (`refreshDailyRollups`, reports.ts:1223).
+  `pruneExpiredSecurityProbes` (security-probes.ts:458) inside `runRepairPass` (crons.ts:123), alongside
+  hourly rollup maintenance (`refreshDailyRollups`, reports.ts:1254).
 
 ### 4.8 Stored corpus rendered publicly (XSS & SVG card surface)
 
@@ -268,10 +268,10 @@ Actors:
   `BOT_RANGE_FETCH_TIMEOUT_MS` (bot-verification.ts:98), cached for `BOT_RANGES_TTL_MS`
   (bot-verification.ts:97) via `getBotRanges` (bot-verification.ts:282). Failures fail closed.
 - Hit counts update atomically in D1 `db.batch` via `commitHit` (storage.ts:827); listing and rollup
-  queries are strictly bounded (`recentTraces`, storage.ts:1185; `searchTracesByUa`, storage.ts:1198;
+  queries are strictly bounded (`recentTraces`, storage.ts:1189; `searchTracesByUa`, storage.ts:1202;
   `crawlerCapabilityMatrix`, reports.ts:499; `botSpoofingReport`, reports.ts:529; `dailyActivitySeries`,
   reports.ts:596; `protocolAndNetworkBreakdown`, reports.ts:671; `mediaEnvironmentBreakdown`,
-  reports.ts:1532; `recentSecurityProbes`, security-probes.ts:338; `securityProbeSummary`,
+  reports.ts:1568; `recentSecurityProbes`, security-probes.ts:338; `securityProbeSummary`,
   security-probes.ts:388; `securityProbeHourlySeries`, security-probes.ts:467; `securityProbeCampaigns`,
   security-probes.ts:526).
 
@@ -314,7 +314,7 @@ does the same shape recur at the next ingress?"**
 | Reserved evidence spoofed from wire | Client sending reserved `x-*` headers | `SYNTHETIC_HEADER_PREFIXES` (storage.ts:31) stripped in `clientHeaders` (storage.ts:62) and `withEvidence` (storage.ts:961) |
 | Stored XSS / SVG / CSV / XML injection | Unescaped strings in HTML/SVG/CSV/Atom | `escapeHtml` (views.ts:86); `CANONICAL_ORIGIN` (views.ts:130); `csvCell` (reports.ts:726); `changesAtomXml` (changes.ts:895) |
 | Credential disclosure in headers/APIs | `Cookie` / `Authorization` / `secret` exposed | `redactHeaders` (storage.ts:9) on write + read; `handleApiTrace` strips secret (server.ts:1341) |
-| Concurrent hit count loss | Async read-modify-write drops | Atomic `commitHit` (storage.ts:828) + hourly `runRepairPass` (crons.ts:60) |
+| Concurrent hit count loss | Async read-modify-write drops | Atomic `commitHit` (storage.ts:828) + hourly `runRepairPass` (crons.ts:123) |
 | Security headers missing on throws/404s | Bare 500s or edge-cached responses missing CSP | `securityHeaders` (server.ts:213-228) in `handler` (skipped only on immutable `101` WS upgrade, server.ts:2493) and `edgeCached` (server.ts:377) |
 
 ## 6. Security invariants for auditors
@@ -343,7 +343,7 @@ does the same shape recur at the next ingress?"**
   storage.ts:62), recon capture (`logSecurityProbe`, security-probes.ts:235), and output
   (`redactHeaders`, storage.ts:9); `cookieSent` (server.ts:669) never records cookie values.
 - **I8 — Probe durability & rollups.** `commitHit` (storage.ts:828) updates hit rows and counters
-  atomically, and `runRepairPass` (crons.ts:60) reconciles counts, refreshes `daily_trace_rollups`
+  atomically, and `runRepairPass` (crons.ts:123) reconciles counts, refreshes `daily_trace_rollups`
   (migrations/0002_rollups_and_signals.sql:4) and `daily_security_rollups`
   (migrations/0002_rollups_and_signals.sql:16), and expires old probes.
 - **I9 — Defensive headers & safe edge cache.** `securityHeaders` (server.ts:213-228) wraps every

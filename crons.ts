@@ -1,6 +1,7 @@
 // Hourly scheduled maintenance pass on Cloudflare Workers Cron Triggers:
 // repairs settled trace stats, prunes expired unsolicited & security probes,
 // records run evidence in D1, and drives /api/health's `repair` status.
+import { refreshBotRanges } from "./bot-verification.ts";
 import { refreshStatsSnapshots } from "./snapshots.ts";
 import { type BackfillResult, DEFAULT_SETTLE_MS, maxHitRowid, runBackfill } from "./backfill.ts";
 import {
@@ -98,6 +99,9 @@ export interface RepairStatus {
   historicalChanges?: number;
   detectedChanges?: number;
   notifiedDeliveries?: number;
+  /** Bot range feeds refreshed this run, and the ones whose fetch failed. */
+  rangesRefreshed?: number;
+  rangesFailed?: string[];
   error?: string;
 }
 
@@ -124,6 +128,8 @@ export async function runRepairPass(
     log?: (line: string) => void;
     email?: EmailSenderBinding;
     fetchImpl?: typeof fetch;
+    /** Fetch for bot IP-range feeds; defaults to the global fetch. */
+    rangeFetch?: typeof fetch;
   } = {},
 ): Promise<RepairStatus> {
   const now = opts.now ?? (() => Date.now());
@@ -150,6 +156,8 @@ export async function runRepairPass(
     } catch (err) {
       log(`[cron] stats snapshot refresh failed: ${bounded(err)}`);
     }
+    // Kept off the request path: a failed feed only leaves the stored ranges to age out.
+    const ranges = await refreshBotRanges(db, { fetch: opts.rangeFetch, now: () => tsNow });
     const prunedProbes = await pruneExpiredProbes(db, tsNow);
     const prunedSecurityProbes = await pruneExpiredSecurityProbes(db, tsNow);
     const historical = await scanHistoricalChangesIfNeeded(db, tsNow);
@@ -181,6 +189,8 @@ export async function runRepairPass(
       historicalChanges: historical.inserted,
       detectedChanges: detected.inserted,
       notifiedDeliveries: dispatched.emailsSent + dispatched.webhooksSent,
+      rangesRefreshed: ranges.refreshed,
+      rangesFailed: ranges.failed,
     };
   } catch (err) {
     status = {
@@ -201,6 +211,9 @@ export async function runRepairPass(
     `[cron] ${status.mode ?? "full"} snapshot repair ${status.error ? "failed" : "finished"}: ` +
       `${status.scanned} scanned, ${status.written} written, ${status.rebuilt} rebuilt, ` +
       `${status.unsettled} unsettled, ${status.durationMs}ms` +
+      (status.rangesFailed?.length
+        ? `, bot range refresh failed: ${status.rangesFailed.join(", ")}`
+        : "") +
       (status.error ? `, error: ${status.error}` : ""),
   );
   return status;

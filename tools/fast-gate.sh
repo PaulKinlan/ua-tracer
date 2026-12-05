@@ -153,6 +153,9 @@ map_one() {
     rdns.ts)
       printf '%s\n' tests/unit_bot_test.ts tests/cron_test.ts tests/http_test.ts
       ;;
+    dataset.ts)
+      printf '%s\n' tests/cron_test.ts tests/http_test.ts
+      ;;
     snapshots.ts)
       printf '%s\n' \
         tests/reports_test.ts \

@@ -14,6 +14,14 @@ import {
   runRepairPass,
 } from "../crons.ts";
 import { classifySecurityProbe, logSecurityProbe } from "../security-probes.ts";
+import {
+  dataPathToKey,
+  type DatasetIndex,
+  type DatasetManifest,
+  ipPrefix,
+  isDayArchived,
+  runDatasetExport,
+} from "../dataset.ts";
 import { handler } from "../server.ts";
 import { getRepairStatus, seedTrace, setRepairStatus } from "../storage.ts";
 import { clearDb, countTable, req, testDb, testEnv } from "./testenv.ts";
@@ -451,5 +459,236 @@ describe("cron", () => {
       "status",
       "unsettled",
     ]);
+  });
+});
+
+/** In-memory stand-in for the parts of an R2 bucket the dataset uses. */
+function fakeBucket() {
+  const store = new Map<
+    string,
+    { bytes: Uint8Array; contentType?: string; contentEncoding?: string }
+  >();
+  const toBytes = (v: unknown) =>
+    typeof v === "string" ? new TextEncoder().encode(v) : new Uint8Array(v as ArrayBuffer);
+  const bucket = {
+    store,
+    async put(
+      key: string,
+      value: unknown,
+      opts?: { httpMetadata?: { contentType?: string; contentEncoding?: string } },
+    ) {
+      store.set(key, { bytes: toBytes(value), ...opts?.httpMetadata });
+      return {};
+    },
+    async head(key: string) {
+      return store.has(key) ? { key } : null;
+    },
+    async get(key: string) {
+      const o = store.get(key);
+      if (!o) return null;
+      return {
+        body: new Blob([o.bytes as Uint8Array<ArrayBuffer>]).stream(),
+        httpEtag: '"etag"',
+        json: async () => JSON.parse(new TextDecoder().decode(o.bytes)),
+        writeHttpMetadata(h: Headers) {
+          if (o.contentType) h.set("content-type", o.contentType);
+          if (o.contentEncoding) h.set("content-encoding", o.contentEncoding);
+        },
+      };
+    },
+  };
+  return bucket;
+}
+
+async function gunzipText(bytes: Uint8Array): Promise<string> {
+  const stream = new Blob([bytes as Uint8Array<ArrayBuffer>])
+    .stream()
+    .pipeThrough(new DecompressionStream("gzip"));
+  return await new Response(stream).text();
+}
+
+describe("daily open dataset", () => {
+  beforeEach(async () => {
+    await clearDb();
+  });
+
+  test("ipPrefix and dataPathToKey", () => {
+    expect(ipPrefix("203.0.113.77")).toBe("203.0.113.0/24");
+    expect(ipPrefix("::ffff:203.0.113.77")).toBe("203.0.113.0/24");
+    expect(ipPrefix("2001:db8:abcd:12::1")).toBe("2001:db8:abcd::/48");
+    expect(ipPrefix("2001:db8::1")).toBe("2001:db8:0::/48");
+    // Compression after the first group must be expanded before taking three groups.
+    expect(ipPrefix("2001::abcd:12:34:56:78:9")).toBe("2001:0:abcd::/48");
+    expect(ipPrefix("::1")).toBe("0:0:0::/48");
+    expect(ipPrefix("1:2:3:4:5:6:7")).toBeNull();
+    expect(ipPrefix("unknown")).toBeNull();
+    expect(dataPathToKey("/data/v1/index.json")).toBe("dataset/v1/index.json");
+    expect(dataPathToKey("/data/v1/daily/2026-12-01/traces-0001.ndjson.gz")).toBe(
+      "dataset/v1/daily/2026-12-01/traces-0001.ndjson.gz",
+    );
+    expect(dataPathToKey("/data/v1/../secret")).toBeNull();
+    expect(dataPathToKey("/data/v1/daily/2026-12-01/other.json")).toBeNull();
+  });
+
+  test("exports one completed day per run, anonymised, manifest last, and serves it", async () => {
+    const DAY = 24 * 60 * 60 * 1000;
+    const now = Date.UTC(2026, 11, 3, 7);
+    const seed = async (id: string, ts: number, ip: string) => {
+      await seedTrace(
+        testDb(),
+        {
+          id,
+          ts,
+          ua: "TestBot/1.0",
+          ip,
+          ipSource: "peer",
+          method: "GET",
+          headers: { cookie: "secret=1", "user-agent": "TestBot/1.0" },
+          secret: "probe-secret",
+          cf: { asn: 64500, country: "NL" },
+        },
+        {
+          id,
+          ts,
+          ua: "TestBot/1.0",
+          ip,
+          assetCount: 2,
+          jsRan: true,
+          kinds: ["css", "js-ran"] as never,
+          cf: { asn: 64500, country: "NL" },
+        },
+      );
+    };
+    await seed("d1-a", Date.UTC(2026, 11, 1, 1), "203.0.113.77");
+    await seed("d1-b", Date.UTC(2026, 11, 1, 23), "2001:db8:abcd:12::1");
+    await seed("d2-a", Date.UTC(2026, 11, 2, 12), "198.51.100.9");
+    await seed("today", now - 1000, "198.51.100.10");
+
+    const bucket = fakeBucket();
+    const r2 = bucket as unknown as R2Bucket;
+    expect(await isDayArchived(r2, "2026-12-01")).toBe(false);
+    expect((await runDatasetExport(testDb(), r2, { now })).exported).toEqual(["2026-12-01"]);
+    expect(await isDayArchived(r2, "2026-12-01")).toBe(true);
+    expect((await runDatasetExport(testDb(), r2, { now })).exported).toEqual(["2026-12-02"]);
+    // Today is never exported.
+    expect((await runDatasetExport(testDb(), r2, { now })).exported).toEqual([]);
+    expect((await runDatasetExport(testDb(), r2, { now: now + DAY })).exported).toEqual([
+      "2026-12-03",
+    ]);
+
+    const manifest = JSON.parse(
+      new TextDecoder().decode(
+        bucket.store.get("dataset/v1/daily/2026-12-01/manifest.json")?.bytes,
+      ),
+    ) as DatasetManifest;
+    expect(manifest.rows).toBe(2);
+    expect(manifest.parts).toHaveLength(1);
+    const text = await gunzipText(bucket.store.get(manifest.parts[0].key)?.bytes as Uint8Array);
+    const records = text
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+    expect(records.map((r) => r.ts)).toEqual([
+      "2026-12-01T01:00:00.000Z",
+      "2026-12-01T23:00:00.000Z",
+    ]);
+    // No trace ids: they would map rows back to the full public trace.
+    expect(text).not.toContain("d1-a");
+    expect(records[0]).toMatchObject({
+      ip_prefix: "203.0.113.0/24",
+      asn: 64500,
+      js_ran: true,
+      kinds: ["css", "js-ran"],
+    });
+    expect(records[1].ip_prefix).toBe("2001:db8:abcd::/48");
+    expect(text).not.toContain("203.0.113.77");
+    expect(text).not.toContain("probe-secret");
+    expect(text).not.toContain("secret=1");
+
+    const index = JSON.parse(
+      new TextDecoder().decode(bucket.store.get("dataset/v1/index.json")?.bytes),
+    ) as DatasetIndex;
+    expect(index.days).toEqual([
+      { day: "2026-12-01", rows: 2 },
+      { day: "2026-12-02", rows: 1 },
+      { day: "2026-12-03", rows: 1 },
+    ]);
+
+    const env = testEnv({ DATA: r2 });
+    const page = await (await handler(req("/dataset"), env)).text();
+    expect(page).toContain("2026-12-01");
+    const file = await handler(req(`/data/v1/daily/2026-12-01/traces-0001.ndjson.gz`), env);
+    expect(file.status).toBe(200);
+    expect(file.headers.get("content-type")).toBe("application/gzip");
+    expect(await gunzipText(new Uint8Array(await file.arrayBuffer()))).toBe(text);
+    expect((await handler(req("/data/v1/daily/2026-12-09/manifest.json"), env)).status).toBe(404);
+    expect((await handler(req("/data/v1/nope"), env)).status).toBe(404);
+  });
+
+  test("waits for a day to settle, and repairs the index from an existing manifest", async () => {
+    const day1 = Date.UTC(2026, 11, 1, 12);
+    await seedTrace(
+      testDb(),
+      {
+        id: "s1",
+        ts: day1,
+        ua: "A/1",
+        ip: "203.0.113.1",
+        ipSource: "peer",
+        method: "GET",
+        headers: {},
+      },
+      { id: "s1", ts: day1, ua: "A/1", ip: "203.0.113.1", assetCount: 0, jsRan: false, kinds: [] },
+    );
+    const bucket = fakeBucket();
+    const r2 = bucket as unknown as R2Bucket;
+    // Just after midnight the day is still settling.
+    expect(
+      (await runDatasetExport(testDb(), r2, { now: Date.UTC(2026, 11, 2, 0, 30) })).exported,
+    ).toEqual([]);
+    const at = Date.UTC(2026, 11, 2, 7);
+    expect((await runDatasetExport(testDb(), r2, { now: at })).exported).toEqual(["2026-12-01"]);
+    const partKey = "dataset/v1/daily/2026-12-01/traces-0001.ndjson.gz";
+    const before = bucket.store.get(partKey)?.bytes;
+
+    // Lose the index (as if its write failed); the next run rebuilds it from the manifest
+    // without rewriting the published part.
+    bucket.store.delete("dataset/v1/index.json");
+    await seedTrace(
+      testDb(),
+      {
+        id: "s2",
+        ts: day1 + 1,
+        ua: "B/1",
+        ip: "203.0.113.2",
+        ipSource: "peer",
+        method: "GET",
+        headers: {},
+      },
+      {
+        id: "s2",
+        ts: day1 + 1,
+        ua: "B/1",
+        ip: "203.0.113.2",
+        assetCount: 0,
+        jsRan: false,
+        kinds: [],
+      },
+    );
+    expect((await runDatasetExport(testDb(), r2, { now: at + 3_600_000 })).exported).toEqual([
+      "2026-12-01",
+    ]);
+    expect(bucket.store.get(partKey)?.bytes).toBe(before);
+    const index = JSON.parse(
+      new TextDecoder().decode(bucket.store.get("dataset/v1/index.json")?.bytes),
+    ) as DatasetIndex;
+    expect(index.days).toEqual([{ day: "2026-12-01", rows: 1 }]);
+  });
+
+  test("without a DATA binding the export is a no-op and the page still renders", async () => {
+    expect((await runDatasetExport(testDb(), undefined)).exported).toEqual([]);
+    const res = await handler(req("/dataset"), testEnv());
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain("has not run yet");
   });
 });

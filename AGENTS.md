@@ -15,7 +15,7 @@ Live at uatracer.com, **Cloudflare Workers + Cloudflare D1** (`wrangler.jsonc`).
 The **entrypoint is `server.ts`** (exported `handler` + Cloudflare Worker `default` export with
 `fetch` and `scheduled`). All runtime Worker modules (`server.ts`, `storage.ts`,
 `bot-verification.ts`, `signals.ts`, `probes.ts`, `security-probes.ts`, `reports.ts`, `snapshots.ts`, `robots-scorecard.ts`, `capabilities.ts`, `views.ts`,
-`crons.ts`, `changes.ts`, `spoof-alerts.ts`, `test-links.ts`, `rdns.ts`, `backfill.ts`, `backfill-verified.ts`) are free of `node:*` imports so they bundle
+`crons.ts`, `changes.ts`, `spoof-alerts.ts`, `test-links.ts`, `rdns.ts`, `dataset.ts`, `backfill.ts`, `backfill-verified.ts`) are free of `node:*` imports so they bundle
 cleanly for Cloudflare Workers. Node-only SQLite/REST adapters live in `d1-client.ts` and CLI
 scripts live under `tools/` and `deploy-check.ts`. Every tracked top-level `.ts` module must appear
 in `map_one()` in `tools/fast-gate.sh` and in the table below (`tests/gate_mapping_test.ts`
@@ -40,6 +40,7 @@ enforces both):
 | `changes.ts`                          | Verified-bot capability change detector, Atom XML feed builder (`/changes.xml`), double-opt-in email (`send_email`) & SSRF-safe HMAC webhook subscriptions. Pure Worker code. |
 | `spoof-alerts.ts`                     | Hourly bot spoofing detector (claimed bot + ASN outside published ranges), `/spoofing`, `/spoofing.xml`, `/api/spoofing-alerts`, and delivery to subscribers on the `spoofing` topic. |
 | `test-links.ts`                       | Private labelled test links: `/links` form, `POST /api/test-links`, `/?l={linkId}` visits tied to the link, private results at `/links/{viewToken}` and `/api/links/{viewToken}`. |
+| `dataset.ts`                          | Daily open dataset on R2 (`DATA` binding): anonymised gzipped NDJSON per UTC day + manifest + index, `/dataset` and `/data/v1/*`; `isDayArchived` gates D1 retention. |
 | `backfill.ts`                         | Recomputes trace stats & reconciles `ua_aggregates` in D1; imported by `crons.ts` and `tools/run-backfill.ts`.                                  |
 | `backfill-verified.ts`                | Re-tags traces with IPv4/IPv6 CIDR verdicts respecting explicit `ip_source` vs legacy Deno provenance; imported by `tools/run-backfill-verified.ts`.|
 | `deploy-check.ts`                     | Standalone deploy verification (`node deploy-check.ts`): samples `/api/health` for `CF_VERSION_METADATA.id`.                                      |
@@ -90,6 +91,7 @@ verifies all three):
 | `spoof-alerts.ts`                                                                                                                                                 | `changes_test`, `cron_test`, `http_test`                                                                         |
 | `test-links.ts`                                                                                                                                                   | `http_test`                                                                                                      |
 | `rdns.ts`                                                                                                                                                         | `unit_bot_test`, `cron_test`, `http_test`                                                                        |
+| `dataset.ts`                                                                                                                                                      | `cron_test`, `http_test`                                                                                         |
 | `reports.ts`                                                                                                                                                       | `reports_test`, `http_test`, `scale_and_profiles_test`                                                          |
 | `views.ts`                                                                                                                                                         | `unit_views_test`, `unit_format_test`, `reports_test`, `http_test`                                              |
 | `crons.ts`                                                                                                                                                         | `cron_test`, `http_test`, `gate_mapping_test` (`/api/health` and scheduled repair contract)                     |

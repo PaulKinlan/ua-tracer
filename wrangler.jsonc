@@ -24,6 +24,12 @@
       "migrations_dir": "migrations"
     }
   ],
+  "r2_buckets": [
+    {
+      "binding": "DATA",
+      "bucket_name": "ua-tracer-data"
+    }
+  ],
   // Trace minting on "/" (server.ts TRACE_MINT_LIMIT). namespace_id is any integer unique to
   // the Cloudflare account; period must be 10 or 60.
   "ratelimits": [

@@ -566,6 +566,7 @@ function quickLinks(opts: { currentId?: string; origin?: string; build?: BuildIn
     <div class="qn-pills">
       ${pill("/api/health", "health", "Health")}
       ${pill("/api/stats", "chart", "API stats")}
+      ${pill("/dataset", "doc", "Open dataset")}
       ${pill(REPO_URL, "github", "Source")}
       ${commitPill}
     </div>
@@ -651,7 +652,7 @@ ${extraHead}
 </header>
 ${body}
 <footer>
-  <p>ua-tracer &middot; <a href="/reports">reports</a> &middot; <a href="/changes">changes</a> &middot; <a href="/robots-scorecard">robots.txt scorecard</a> &middot; <a href="/spoofing">spoofing alerts</a> &middot; <a href="/capabilities">can bots use it?</a> &middot; <a href="/links">test your agent</a> &middot; <a href="/traces">traces</a> &middot; <a href="/compare">compare</a> &middot; <a href="/security">security</a> &middot; <a href="/about">about</a> &middot; <a href="/api/health">health</a> &middot; <a href="https://paul.kinlan.me">paul.kinlan.me</a> &middot; <a href="https://aifoc.us">aifoc.us</a> &middot; <a href="${REPO_URL}">source on GitHub</a></p>
+  <p>ua-tracer &middot; <a href="/reports">reports</a> &middot; <a href="/changes">changes</a> &middot; <a href="/robots-scorecard">robots.txt scorecard</a> &middot; <a href="/spoofing">spoofing alerts</a> &middot; <a href="/capabilities">can bots use it?</a> &middot; <a href="/links">test your agent</a> &middot; <a href="/dataset">open dataset</a> &middot; <a href="/traces">traces</a> &middot; <a href="/compare">compare</a> &middot; <a href="/security">security</a> &middot; <a href="/about">about</a> &middot; <a href="/api/health">health</a> &middot; <a href="https://paul.kinlan.me">paul.kinlan.me</a> &middot; <a href="https://aifoc.us">aifoc.us</a> &middot; <a href="${REPO_URL}">source on GitHub</a></p>
   <p class="observatory-spine">Web Platform Observatory: <a href="https://chromestatuslite.com">ChromeStatusLite</a> &middot; <a href="https://timetostable.com">Time to Stable</a> &middot; <a href="https://iwanttouse.com">iwanttouse.com</a> &middot; <a href="https://gendn.dev">gendn</a> &middot; <a href="https://chrome-platform-showcase.com">Chrome Platform Showcase</a></p>${buildMetaLine}
 </footer>
 </main>

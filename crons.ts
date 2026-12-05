@@ -10,6 +10,7 @@ import {
   type EmailSenderBinding,
   scanHistoricalChangesIfNeeded,
 } from "./changes.ts";
+import { runDatasetExport } from "./dataset.ts";
 import { refreshDailyRollups } from "./reports.ts";
 import { runRdnsVerification } from "./rdns.ts";
 import { pruneExpiredSecurityProbes } from "./security-probes.ts";
@@ -105,6 +106,7 @@ export interface RepairStatus {
   spoofDeliveries?: number;
   rdnsChecked?: number;
   rdnsRetagged?: number;
+  datasetDaysExported?: number;
   /** Bot range feeds refreshed this run, and the ones whose fetch failed. */
   rangesRefreshed?: number;
   rangesFailed?: string[];
@@ -134,6 +136,7 @@ export async function runRepairPass(
     log?: (line: string) => void;
     email?: EmailSenderBinding;
     fetchImpl?: typeof fetch;
+    dataBucket?: R2Bucket;
     /** Fetch for bot IP-range feeds; defaults to the global fetch. */
     rangeFetch?: typeof fetch;
   } = {},
@@ -186,6 +189,7 @@ export async function runRepairPass(
       fetchImpl: opts.fetchImpl,
       log,
     });
+    const dataset = await runDatasetExport(db, opts.dataBucket, { now: tsNow, log });
     const mark = { at: runStart, hitRowid };
     await setIncrementalState(db, {
       marks: [...(state?.marks ?? []), mark].slice(-2),
@@ -212,6 +216,7 @@ export async function runRepairPass(
       spoofDeliveries: spoof.delivered,
       rdnsChecked: rdns.checked,
       rdnsRetagged: rdns.retagged,
+      datasetDaysExported: dataset.exported.length,
       rangesRefreshed: ranges.refreshed,
       rangesFailed: ranges.failed,
     };
@@ -290,7 +295,7 @@ export interface CronRunOutcome {
  * Gated on `UA_TRACER_CRON === "1"` so non-production workers skip scheduled runs.
  */
 export async function handleScheduledRepair(
-  env: { DB: D1Database; UA_TRACER_CRON?: string; EMAIL?: EmailSenderBinding },
+  env: { DB: D1Database; UA_TRACER_CRON?: string; EMAIL?: EmailSenderBinding; DATA?: R2Bucket },
   opts: {
     backfill?: (db: D1Database) => Promise<BackfillResult>;
     now?: () => number;
@@ -308,6 +313,7 @@ export async function handleScheduledRepair(
   const status = await runRepairPass(env.DB, {
     ...opts,
     email: opts.email ?? env.EMAIL,
+    dataBucket: env.DATA,
   });
   if (status.error || status.unsettled > 0) {
     throw new Error(

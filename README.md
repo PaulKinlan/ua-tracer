@@ -108,6 +108,10 @@ later visits from the same IP use the cached verdict for 7 days.
   (`POST /api/test-links`), point the agent at `/?l={linkId}`, and read only its traces at a private
   `/links/{viewToken}` (JSON at `/api/links/{viewToken}`). Links expire after 30 days; the traces are
   still ordinary public traces.
+- **`/dataset`** — the open dataset: every trace, one file set per UTC day, exported by the hourly
+  cron to R2 the day after (gzipped NDJSON parts + `manifest.json` with SHA-256s, index at
+  `/data/v1/index.json`). IPs are cut to /24 or /48 and headers are left out. Needs the optional
+  `DATA` R2 binding (bucket `ua-tracer-data`); without it the page says the export has not run.
 - **`/trace/{id}`** — trace detail page with server-side SVG request waterfall, edge telemetry strip,
   cookie/hint badges, redacted headers, client-side resource waterfall, and auto-refresh via
   `/static/trace-live.js`.

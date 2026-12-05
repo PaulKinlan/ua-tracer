@@ -24,6 +24,15 @@
       "migrations_dir": "migrations"
     }
   ],
+  // Trace minting on "/" (server.ts TRACE_MINT_LIMIT). namespace_id is any integer unique to
+  // the Cloudflare account; period must be 10 or 60.
+  "ratelimits": [
+    {
+      "name": "TRACE_RATE_LIMITER",
+      "namespace_id": "7301",
+      "simple": { "limit": 30, "period": 60 }
+    }
+  ],
   "send_email": [
     {
       "name": "EMAIL"

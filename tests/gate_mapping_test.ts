@@ -6,6 +6,7 @@ import { cp, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promi
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "vitest";
+import { TRACE_MINT_LIMIT } from "../server.ts";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -832,22 +833,33 @@ describe("gate_mapping", () => {
     const clean = await auditCitations(base, readSource);
     expect(clean.failures).toEqual([]);
 
+    // Anchor the mutations on the citations as they stand, so a line shift in server.ts only
+    // needs THREAT_MODEL.md re-derived, not this test.
+    const peerLine = Number(base.match(/\(`trustedPeerIp`, server\.ts:(\d+)\)/)?.[1]);
+    const [, rhStart, rhEnd] = base.match(/\(`repairHealth`, server\.ts:(\d+)-(\d+)\)/) ?? [];
+    expect(peerLine).toBeGreaterThan(0);
+    expect(Number(rhEnd) - Number(rhStart)).toBeGreaterThan(5);
+    const peerRef = `(\`trustedPeerIp\`, server.ts:${peerLine})`;
+    const repairRef = `(\`repairHealth\`, server.ts:${rhStart}-${rhEnd})`;
+    const farLine = peerLine + 100;
+    const narrowed = `${Number(rhStart) + 5}-${rhEnd}`;
+
     const cases: { name: string; from: string; to: string; expect: RegExp }[] = [
       {
         name: "wrong line far from the named symbol",
-        from: "(`trustedPeerIp`, server.ts:153)",
-        to: "(`trustedPeerIp`, server.ts:275)",
-        expect: /cites server\.ts:275 for `trustedPeerIp`/,
+        from: peerRef,
+        to: `(\`trustedPeerIp\`, server.ts:${farLine})`,
+        expect: new RegExp(`cites server\\.ts:${farLine} for \`trustedPeerIp\``),
       },
       {
         name: "wrong file that does not exist",
-        from: "(`trustedPeerIp`, server.ts:153)",
+        from: peerRef,
         to: "(`trustedPeerIp`, servre.ts:152)",
         expect: /cites servre\.ts:152, but servre\.ts does not exist/,
       },
       {
         name: "wrong existing file where named symbol is absent",
-        from: "(`trustedPeerIp`, server.ts:153)",
+        from: peerRef,
         to: "(`trustedPeerIp`, bot-verification.ts:152)",
         expect: /cites bot-verification\.ts:152, but nothing it names is on that line/,
       },
@@ -859,15 +871,15 @@ describe("gate_mapping", () => {
       },
       {
         name: "range narrowed to single line leaving symbol outside slack",
-        from: "(`repairHealth`, server.ts:2247-2262)",
-        to: "(`repairHealth`, server.ts:2262)",
-        expect: /cites server\.ts:2262 for `repairHealth`/,
+        from: repairRef,
+        to: `(\`repairHealth\`, server.ts:${rhEnd})`,
+        expect: new RegExp(`cites server\\.ts:${rhEnd} for \`repairHealth\``),
       },
       {
         name: "range narrowed so symbol sits outside explicit range",
-        from: "(`repairHealth`, server.ts:2247-2262)",
-        to: "(`repairHealth`, server.ts:2252-2262)",
-        expect: /cites server\.ts:2252-2262 for `repairHealth`/,
+        from: repairRef,
+        to: `(\`repairHealth\`, server.ts:${narrowed})`,
+        expect: new RegExp(`cites server\\.ts:${narrowed} for \`repairHealth\``),
       },
     ];
 
@@ -880,6 +892,18 @@ describe("gate_mapping", () => {
       expect(audit.failures.length, c.name).toBeGreaterThan(0);
       expect(audit.failures.join("\n"), c.name).toMatch(c.expect);
     }
+  });
+
+  // Here rather than in http_test.ts: the fast gate maps a wrangler.jsonc-only change to this
+  // suite alone, so a drifted binding name or allowance must fail here.
+  test("wrangler.jsonc's trace rate limit matches TRACE_MINT_LIMIT", async () => {
+    const text = await readFile(join(repoRoot, "wrangler.jsonc"), "utf8");
+    const json = JSON.parse(text.replace(/^\s*\/\/.*$/gm, ""));
+    const rl = json.ratelimits?.find((r: { name: string }) => r.name === "TRACE_RATE_LIMITER");
+    expect(rl?.simple).toEqual({
+      limit: TRACE_MINT_LIMIT.limit,
+      period: TRACE_MINT_LIMIT.periodSec,
+    });
   });
 
   test("symbolsIn reads dotted identifiers as code, prose abbreviations as prose", () => {

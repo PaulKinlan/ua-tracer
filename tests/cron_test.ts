@@ -432,6 +432,10 @@ describe("daily open dataset", () => {
     expect(ipPrefix("::ffff:203.0.113.77")).toBe("203.0.113.0/24");
     expect(ipPrefix("2001:db8:abcd:12::1")).toBe("2001:db8:abcd::/48");
     expect(ipPrefix("2001:db8::1")).toBe("2001:db8:0::/48");
+    // Compression after the first group must be expanded before taking three groups.
+    expect(ipPrefix("2001::abcd:12:34:56:78:9")).toBe("2001:0:abcd::/48");
+    expect(ipPrefix("::1")).toBe("0:0:0::/48");
+    expect(ipPrefix("1:2:3:4:5:6:7")).toBeNull();
     expect(ipPrefix("unknown")).toBeNull();
     expect(dataPathToKey("/data/v1/index.json")).toBe("dataset/v1/index.json");
     expect(dataPathToKey("/data/v1/daily/2026-12-01/traces-0001.ndjson.gz")).toBe(
@@ -443,7 +447,7 @@ describe("daily open dataset", () => {
 
   test("exports one completed day per run, anonymised, manifest last, and serves it", async () => {
     const DAY = 24 * 60 * 60 * 1000;
-    const now = Date.UTC(2026, 11, 3, 5);
+    const now = Date.UTC(2026, 11, 3, 7);
     const seed = async (id: string, ts: number, ip: string) => {
       await seedTrace(
         testDb(),
@@ -499,7 +503,12 @@ describe("daily open dataset", () => {
       .trim()
       .split("\n")
       .map((l) => JSON.parse(l));
-    expect(records.map((r) => r.id)).toEqual(["d1-a", "d1-b"]);
+    expect(records.map((r) => r.ts)).toEqual([
+      "2026-12-01T01:00:00.000Z",
+      "2026-12-01T23:00:00.000Z",
+    ]);
+    // No trace ids: they would map rows back to the full public trace.
+    expect(text).not.toContain("d1-a");
     expect(records[0]).toMatchObject({
       ip_prefix: "203.0.113.0/24",
       asn: 64500,
@@ -529,6 +538,66 @@ describe("daily open dataset", () => {
     expect(await gunzipText(new Uint8Array(await file.arrayBuffer()))).toBe(text);
     expect((await handler(req("/data/v1/daily/2026-12-09/manifest.json"), env)).status).toBe(404);
     expect((await handler(req("/data/v1/nope"), env)).status).toBe(404);
+  });
+
+  test("waits for a day to settle, and repairs the index from an existing manifest", async () => {
+    const day1 = Date.UTC(2026, 11, 1, 12);
+    await seedTrace(
+      testDb(),
+      {
+        id: "s1",
+        ts: day1,
+        ua: "A/1",
+        ip: "203.0.113.1",
+        ipSource: "peer",
+        method: "GET",
+        headers: {},
+      },
+      { id: "s1", ts: day1, ua: "A/1", ip: "203.0.113.1", assetCount: 0, jsRan: false, kinds: [] },
+    );
+    const bucket = fakeBucket();
+    const r2 = bucket as unknown as R2Bucket;
+    // Just after midnight the day is still settling.
+    expect(
+      (await runDatasetExport(testDb(), r2, { now: Date.UTC(2026, 11, 2, 0, 30) })).exported,
+    ).toEqual([]);
+    const at = Date.UTC(2026, 11, 2, 7);
+    expect((await runDatasetExport(testDb(), r2, { now: at })).exported).toEqual(["2026-12-01"]);
+    const partKey = "dataset/v1/daily/2026-12-01/traces-0001.ndjson.gz";
+    const before = bucket.store.get(partKey)?.bytes;
+
+    // Lose the index (as if its write failed); the next run rebuilds it from the manifest
+    // without rewriting the published part.
+    bucket.store.delete("dataset/v1/index.json");
+    await seedTrace(
+      testDb(),
+      {
+        id: "s2",
+        ts: day1 + 1,
+        ua: "B/1",
+        ip: "203.0.113.2",
+        ipSource: "peer",
+        method: "GET",
+        headers: {},
+      },
+      {
+        id: "s2",
+        ts: day1 + 1,
+        ua: "B/1",
+        ip: "203.0.113.2",
+        assetCount: 0,
+        jsRan: false,
+        kinds: [],
+      },
+    );
+    expect((await runDatasetExport(testDb(), r2, { now: at + 3_600_000 })).exported).toEqual([
+      "2026-12-01",
+    ]);
+    expect(bucket.store.get(partKey)?.bytes).toBe(before);
+    const index = JSON.parse(
+      new TextDecoder().decode(bucket.store.get("dataset/v1/index.json")?.bytes),
+    ) as DatasetIndex;
+    expect(index.days).toEqual([{ day: "2026-12-01", rows: 1 }]);
   });
 
   test("without a DATA binding the export is a no-op and the page still renders", async () => {

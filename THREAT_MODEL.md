@@ -288,11 +288,12 @@ Actors:
   strict address/filter parsing (`validateEmailAddress`, changes.ts:964; `parseBotFilter`,
   changes.ts:985), and double opt-in confirmation (`confirmSubscription`, changes.ts:1415) without
   revealing or downgrading already-active email subscriptions.
-- **Open dataset publication**: `runDatasetExport` (dataset.ts:244) publishes completed UTC days of
-  traces to the private `DATA` R2 bucket. `toDatasetRecord` (dataset.ts:98) writes only an allow-list
-  of fields: no headers, no per-trace secret, and IPs cut to /24 or /48 by `ipPrefix` (dataset.ts:54).
+- **Open dataset publication**: `runDatasetExport` (dataset.ts:260) publishes completed UTC days of
+  traces to the private `DATA` R2 bucket. `toDatasetRecord` (dataset.ts:112) writes only an allow-list
+  of fields: no trace id (it would link a row to its full public trace), no headers, no per-trace
+  secret, and IPs cut to /24 or /48 by `ipPrefix` (dataset.ts:73).
   The bucket is never public; `/data/v1/*` reads it through the Worker, and `dataPathToKey`
-  (dataset.ts:292) only admits `index.json`, a day's `manifest.json` or its numbered parts, so no
+  (dataset.ts:312) only admits `index.json`, a day's `manifest.json` or its numbered parts, so no
   other object key can be read.
 - **Webhook SSRF & circuit breaking**: `validateWebhookUrl` (changes.ts:974) builds on
   `isSafePublicHttpsUrl` (signals.ts:306) and also refuses `uatracer.com` and `*.workers.dev` to block

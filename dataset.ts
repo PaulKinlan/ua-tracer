@@ -15,6 +15,11 @@ export const DATASET_SCHEMA_VERSION = 1;
 export const DATASET_PART_ROWS = 20_000;
 const PAGE_ROWS = 5_000;
 const DAY_MS = 24 * 60 * 60 * 1000;
+/**
+ * A day is exported only this long after it ends, so probes from its last visits have arrived.
+ * Hits that arrive later still update D1 but are not in that day's published files.
+ */
+export const DATASET_SETTLE_MS = 6 * 60 * 60 * 1000;
 
 export interface DatasetPart {
   key: string;
@@ -50,18 +55,27 @@ export function manifestKey(day: string): string {
   return `${DATASET_PREFIX}/daily/${day}/manifest.json`;
 }
 
+/** Expand an IPv6 address to its eight groups, or null when it is not one. */
+function ipv6Groups(ip: string): string[] | null {
+  const halves = ip.toLowerCase().split("::");
+  if (halves.length > 2) return null;
+  const head = halves[0] ? halves[0].split(":") : [];
+  const tail = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  if (halves.length === 1 && head.length !== 8) return null;
+  const fill = 8 - head.length - tail.length;
+  if (fill < 0 || (halves.length === 2 && fill < 1)) return null;
+  const groups = [...head, ...Array(halves.length === 2 ? fill : 0).fill("0"), ...tail];
+  if (groups.length !== 8 || !groups.every((g) => /^[0-9a-f]{1,4}$/.test(g))) return null;
+  return groups.map((g) => g.replace(/^0+(?=.)/, ""));
+}
+
 /** Truncate an address to its /24 (IPv4) or /48 (IPv6) network. */
 export function ipPrefix(ip: string | null | undefined): string | null {
   const clean = (ip ?? "").replace(/^::ffff:(?=\d+\.)/i, "").trim();
   const v4 = clean.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.\d{1,3}$/);
   if (v4) return `${v4[1]}.${v4[2]}.${v4[3]}.0/24`;
-  if (clean.includes(":") && /^[0-9a-f:]+$/i.test(clean)) {
-    const [head] = clean.toLowerCase().split("::");
-    const groups = head ? head.split(":") : [];
-    const first3 = [...groups, "0", "0", "0"].slice(0, 3).map((g) => g || "0");
-    return `${first3.join(":")}::/48`;
-  }
-  return null;
+  const groups = clean.includes(":") ? ipv6Groups(clean) : null;
+  return groups ? `${groups.slice(0, 3).join(":")}::/48` : null;
 }
 
 interface DatasetTraceRow {
@@ -102,7 +116,8 @@ export function toDatasetRecord(r: DatasetTraceRow): Record<string, unknown> {
     agent?: string | null;
   } | null>(r.web_bot_auth_json, null);
   return {
-    id: r.id,
+    // No trace id: individual traces are public pages, and an id would map each anonymised row
+    // back to its full address and headers there.
     ts: new Date(Number(r.ts)).toISOString(),
     ua: r.ua,
     ip_prefix: ipPrefix(r.ip),
@@ -201,7 +216,8 @@ export async function exportDatasetDay(
              FROM traces WHERE ts >= ? AND ts < ? AND (ts > ? OR (ts = ? AND id > ?))
              ORDER BY ts ASC, id ASC LIMIT ${PAGE_ROWS}`,
           )
-          .bind(start, end, cursor.ts, cursor.ts, cursor.id)
+          // The cursor is the lower bound, so each page starts where the last ended.
+          .bind(cursor.ts, end, cursor.ts, cursor.ts, cursor.id)
       : db
           .prepare(
             `SELECT id, ts, ua, ip, ip_source, bot_name, verified_status, asset_count, js_ran, kinds_json,
@@ -258,16 +274,20 @@ export async function runDatasetExport(
       index.firstDay = dayString(Number(row.t));
     }
     const done = new Set(index.days.map((d) => d.day));
-    const yesterday = dayString(now - DAY_MS);
+    const lastDay = dayString(now - DAY_MS - DATASET_SETTLE_MS);
     const maxDays = opts.maxDays ?? 1;
     for (
       let t = dayStart(index.firstDay);
-      dayString(t) <= yesterday && exported.length < maxDays;
+      dayString(t) <= lastDay && exported.length < maxDays;
       t += DAY_MS
     ) {
       const day = dayString(t);
       if (done.has(day)) continue;
-      const manifest = await exportDatasetDay(db, bucket, day, now);
+      // A day whose manifest exists is already published (an earlier index write failed):
+      // repair the index from it rather than rewrite files a cached manifest vouches for.
+      const manifest =
+        (await readJson<DatasetManifest>(bucket, manifestKey(day))) ??
+        (await exportDatasetDay(db, bucket, day, now));
       index.days.push({ day, rows: manifest.rows });
       exported.push(day);
     }
@@ -324,7 +344,6 @@ export async function serveDatasetFile(
 }
 
 const FIELDS: Array<[string, string]> = [
-  ["id", "Trace id; the trace is at /trace/{id}"],
   ["ts", "When the page request arrived (ISO 8601, UTC)"],
   ["ua", "User-Agent header as sent"],
   ["ip_prefix", "Client network: the IPv4 /24 or IPv6 /48, never the full address"],

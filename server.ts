@@ -12,6 +12,7 @@ import {
 } from "./changes.ts";
 import { securityProbeSummarySnapshot, tracesTotal, uaLeaderboard } from "./snapshots.ts";
 import { robotsScorecard, robotsScorecardHtml } from "./robots-scorecard.ts";
+import { dataPathToKey, datasetPageHtml, readDatasetIndex, serveDatasetFile } from "./dataset.ts";
 import { handleScheduledRepair, repairHealth } from "./crons.ts";
 import {
   assetBase,
@@ -136,6 +137,8 @@ export interface Env {
     timestamp?: string;
   };
   UA_TRACER_CRON?: string;
+  /** R2 bucket for the daily open dataset (`dataset.ts`); optional. */
+  DATA?: R2Bucket;
   GIT_COMMIT?: string;
   WORKERS_CI_COMMIT_SHA?: string;
 }
@@ -2083,6 +2086,7 @@ function allowedMethodsFor(path: string): string[] | null {
     path === "/api/drift" ||
     path === "/robots-scorecard" ||
     path === "/api/robots-scorecard" ||
+    path === "/dataset" ||
     path === "/api/changes" ||
     path === "/api/security-probes"
   ) {
@@ -2110,6 +2114,7 @@ function allowedMethodsFor(path: string): string[] | null {
     return PROBE_METHODS;
   }
   if (path === "/sitemap.xml" || path === "/sitemap_index.xml") return READ_METHODS;
+  if (path.startsWith("/data/v1/")) return READ_METHODS;
   if (wellKnownResponse(path, "") !== null) return READ_METHODS;
   return null;
 }
@@ -2152,6 +2157,7 @@ async function buildSitemap(db: D1Database, origin: string): Promise<string> {
   urls.push({ loc: `${origin}/changes.xml`, priority: "0.6", lastmod: now });
   urls.push({ loc: `${origin}/drift.xml`, priority: "0.6", lastmod: now });
   urls.push({ loc: `${origin}/robots-scorecard`, priority: "0.7", lastmod: now });
+  urls.push({ loc: `${origin}/dataset`, priority: "0.6", lastmod: now });
   urls.push({ loc: `${origin}/compare`, priority: "0.7", lastmod: now });
   urls.push({ loc: `${origin}/security`, priority: "0.7", lastmod: now });
   urls.push({ loc: `${origin}/about`, priority: "0.7", lastmod: now });
@@ -2394,6 +2400,9 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
   if (path === "/robots-scorecard" || path === "/api/robots-scorecard") {
     return await handleRobotsScorecard(req, env.DB, build, cacheVersion);
   }
+  if (path === "/dataset" || path.startsWith("/data/v1/")) {
+    return await handleDataset(req, env.DATA, build, cacheVersion);
+  }
   if (path === "/api/changes") {
     return await handleApiChanges(req, env.DB, cacheVersion);
   }
@@ -2540,6 +2549,33 @@ async function handleRobotsScorecard(
   );
 }
 
+async function handleDataset(
+  req: Request,
+  bucket: R2Bucket | undefined,
+  build?: BuildInfo,
+  cacheVersion?: string,
+): Promise<Response> {
+  const path = new URL(req.url).pathname;
+  if (path === "/dataset") {
+    return edgeCached(
+      req,
+      600,
+      async () => {
+        const index = bucket ? await readDatasetIndex(bucket) : null;
+        return new Response(datasetPageHtml(index, build), {
+          headers: { "content-type": "text/html; charset=utf-8" },
+        });
+      },
+      cacheVersion,
+    );
+  }
+  const key = dataPathToKey(path);
+  if (!key) return new Response("Not found", { status: 404 });
+  return edgeCached(req, key.endsWith("index.json") ? 3600 : 86400, () =>
+    serveDatasetFile(bucket, key),
+  );
+}
+
 function llmsTxtBody(origin: string): string {
   return [
     "# ua-tracer",
@@ -2554,6 +2590,8 @@ function llmsTxtBody(origin: string): string {
     `- Bot Drift Watchlist (Atom 1.0): ${origin}/drift.xml`,
     `- robots.txt compliance scorecard: ${origin}/robots-scorecard`,
     `- robots.txt compliance scorecard (JSON): ${origin}/api/robots-scorecard`,
+    `- Open dataset (daily NDJSON, anonymised): ${origin}/dataset`,
+    `- Open dataset index (JSON): ${origin}/data/v1/index.json`,
     `- Verified Bot Capability Changes: ${origin}/changes`,
     `- Verified Bot Capability Changes (Atom 1.0): ${origin}/changes.xml`,
     `- Capability Changes JSON API: ${origin}/api/changes`,

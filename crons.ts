@@ -9,6 +9,7 @@ import {
   type EmailSenderBinding,
   scanHistoricalChangesIfNeeded,
 } from "./changes.ts";
+import { runDatasetExport } from "./dataset.ts";
 import { refreshDailyRollups } from "./reports.ts";
 import { pruneExpiredSecurityProbes } from "./security-probes.ts";
 import { getRepairStatus, pruneExpiredProbes, setRepairStatus } from "./storage.ts";
@@ -35,6 +36,7 @@ export interface RepairStatus {
   historicalChanges?: number;
   detectedChanges?: number;
   notifiedDeliveries?: number;
+  datasetDaysExported?: number;
   error?: string;
 }
 
@@ -61,6 +63,7 @@ export async function runRepairPass(
     log?: (line: string) => void;
     email?: EmailSenderBinding;
     fetchImpl?: typeof fetch;
+    dataBucket?: R2Bucket;
   } = {},
 ): Promise<RepairStatus> {
   const now = opts.now ?? (() => Date.now());
@@ -85,6 +88,7 @@ export async function runRepairPass(
       email: opts.email,
       fetchImpl: opts.fetchImpl,
     });
+    const dataset = await runDatasetExport(db, opts.dataBucket, { now: tsNow, log });
     status = {
       ts: tsNow,
       durationMs: Math.round(performance.now() - started),
@@ -101,6 +105,7 @@ export async function runRepairPass(
       historicalChanges: historical.inserted,
       detectedChanges: detected.inserted,
       notifiedDeliveries: dispatched.emailsSent + dispatched.webhooksSent,
+      datasetDaysExported: dataset.exported.length,
     };
   } catch (err) {
     status = {
@@ -174,7 +179,7 @@ export interface CronRunOutcome {
  * Gated on `UA_TRACER_CRON === "1"` so non-production workers skip scheduled runs.
  */
 export async function handleScheduledRepair(
-  env: { DB: D1Database; UA_TRACER_CRON?: string; EMAIL?: EmailSenderBinding },
+  env: { DB: D1Database; UA_TRACER_CRON?: string; EMAIL?: EmailSenderBinding; DATA?: R2Bucket },
   opts: {
     backfill?: (db: D1Database) => Promise<BackfillResult>;
     now?: () => number;
@@ -192,6 +197,7 @@ export async function handleScheduledRepair(
   const status = await runRepairPass(env.DB, {
     ...opts,
     email: opts.email ?? env.EMAIL,
+    dataBucket: env.DATA,
   });
   if (status.error || status.unsettled > 0) {
     throw new Error(

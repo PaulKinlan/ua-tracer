@@ -90,6 +90,10 @@ Claude-SearchBot, Applebot, PerplexityBot, and Perplexity-User**.
 - **`/robots-scorecard`** — robots.txt compliance scorecard: for each named bot over 30 days, how
   many traces fetched the robots.txt-disallowed `/r-disallowed/` trap, how many robots.txt requests
   named it (7 days), and spoofed-UA trap fetches kept apart from the real bot's verdict.
+- **`/dataset`** — the open dataset: every trace, one file set per UTC day, exported by the hourly
+  cron to R2 the day after (gzipped NDJSON parts + `manifest.json` with SHA-256s, index at
+  `/data/v1/index.json`). IPs are cut to /24 or /48 and headers are left out. Needs the optional
+  `DATA` R2 binding (bucket `ua-tracer-data`); without it the page says the export has not run.
 - **`/trace/{id}`** — trace detail page with server-side SVG request waterfall, edge telemetry strip,
   cookie/hint badges, redacted headers, client-side resource waterfall, and auto-refresh via
   `/static/trace-live.js`.

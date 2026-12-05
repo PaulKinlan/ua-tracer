@@ -1808,6 +1808,22 @@ describe("reports", () => {
       expect(card.rows[0].familySlug).toBe("ccbot");
     });
 
+    test("reverse-DNS bots count only once the check has verified them", async () => {
+      const yUa = "Mozilla/5.0 (compatible; YandexBot/3.0; +http://yandex.com/bots)";
+      for (let i = 0; i < 3; i++) await seedBot(`y-${i}`, yUa, "YandexBot", "verified", ["css"]);
+      await seedBot("y-pending", yUa, "YandexBot", "unverifiable", ["robots-disallowed"]);
+      await seedBot("y-spoof", yUa, "YandexBot", "unverified", ["robots-disallowed"]);
+      const card = await computeRobotsScorecard(testDb(), { now });
+      expect(card.rows).toHaveLength(1);
+      expect(card.rows[0]).toMatchObject({
+        label: "YandexBot",
+        traces: 3,
+        uncheckedTraces: 1,
+        spoofedTrapTraces: 1,
+        grade: "respects",
+      });
+    });
+
     test("the snapshot serves a stored scorecard until it is an hour old", async () => {
       await seedBot("cc-1", "CCBot/2.0", "CCBot", "unverifiable", ["robots-disallowed"]);
       const first = await robotsScorecard(testDb(), { now });

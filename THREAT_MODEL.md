@@ -30,8 +30,8 @@ JS?". It runs on Cloudflare Workers + Cloudflare D1 (live at uatracer.com):
   schema at storage.ts:218, `TraceStats` at storage.ts:234), committing hits atomically via
   `commitHit` (storage.ts:827).
 - `bot-verification.ts` classifies claimed bots against operator-published IPv4 (`cidrContains4`,
-  bot-verification.ts:119) and IPv6 (`cidrContains6`, bot-verification.ts:179) CIDR ranges across 13
-  feeds (`BOT_RANGE_SOURCES`, bot-verification.ts:11-80).
+  bot-verification.ts:120) and IPv6 (`cidrContains6`, bot-verification.ts:180) CIDR ranges across 13
+  feeds (`BOT_RANGE_SOURCES`, bot-verification.ts:12-81).
 - `signals.ts` parses & cryptographically verifies RFC 9421 Web Bot Auth signatures (`parseWebBotAuth`,
   signals.ts:273; `isSafePublicHttpsUrl`, signals.ts:306) and computes datacenter/header anomalies.
 - `security-probes.ts` classifies (`classifySecurityProbe`, security-probes.ts:202), aggregates into
@@ -53,7 +53,7 @@ JS?". It runs on Cloudflare Workers + Cloudflare D1 (live at uatracer.com):
   views.ts:3776; `agentOgSvg`, views.ts:3874); `probes.ts` generates probe assets and the external
   live-poller script `TRACE_LIVE_JS` (probes.ts:639).
 - `crons.ts` runs the hourly D1 snapshot-repair, rollup, change-detection, and notification pass via
-  `handleScheduledRepair` (crons.ts:176) when `UA_TRACER_CRON` is enabled (wrangler.jsonc:14).
+  `handleScheduledRepair` (crons.ts:183) when `UA_TRACER_CRON` is enabled (wrangler.jsonc:14).
   `backfill.ts` / `backfill-verified.ts` are operator-run maintenance CLIs wired through `d1-client.ts`
   (`createRemoteD1`, d1-client.ts:289); `tools/export-deno-kv.ts`, `tools/deno-kv-to-d1.ts`,
   `tools/import-d1.ts`, and `tools/verify-migration.ts` migrate historical Deno KV state into D1;
@@ -74,7 +74,7 @@ Cloudflare Edge (`CF-Connecting-IP` / `request.cf`)
         ▼
 Worker `routeHandler` / `handler` (server.ts:2237) ──► Cloudflare D1 (`traces`, `hits`, rollups, `capability_changes`, `change_subscriptions`)
         │                                                    ▲
-        ├──► `getBotRanges` feeds (HTTPS GET, bot-verification.ts:216)
+        ├──► `getBotRanges` feeds (HTTPS GET, bot-verification.ts:217)
         ├──► `verifyWebBotAuth` JWKS (`isSafePublicHttpsUrl`, signals.ts:306)
         ├──► Cloudflare Email Sending `send_email` (double opt-in alerts, wrangler.jsonc:27)
         ├──► Public HTTPS webhooks (`validateWebhookUrl`, changes.ts:974 + `signWebhookPayload`, changes.ts:1029)
@@ -90,7 +90,7 @@ Actors:
 | ----------------------------------------------------------------------------------- | ---------------------------- | ----------------------------------------------------------------------------------------------------------- |
 | Anonymous client                                                                    | **Untrusted**                | Chooses UA, headers, `Signature-Agent` claims, cookies, URL path, query filters, POST bodies, subscription targets. |
 | Crawling UA's browser                                                               | **Untrusted**                | Executes first-party probe JS and Worker script we serve; beacons/timings are client-authored data.         |
-| Bot-range feed operators (Google, OpenAI, Bing, Anthropic, Apple, Perplexity, etc.) | Trusted for verdict _inputs_ | Pinned HTTPS URLs (`BOT_RANGE_SOURCES`, bot-verification.ts:11-80); their feeds decide `verified`.          |
+| Bot-range feed operators (Google, OpenAI, Bing, Anthropic, Apple, Perplexity, etc.) | Trusted for verdict _inputs_ | Pinned HTTPS URLs (`BOT_RANGE_SOURCES`, bot-verification.ts:12-81); their feeds decide `verified`.          |
 | Web Bot Auth operators (`Signature-Agent` directories)                              | Cryptographically checked    | Directory URL gated by `isSafePublicHttpsUrl` (signals.ts:306) & checked by `verifyWebBotAuth` (signals.ts:522). |
 | Webhook endpoints                                                                   | **Untrusted outbound target**| Validated by `validateWebhookUrl` (changes.ts:974), pinged live with `redirect: "error"`, signed via HMAC. |
 | Cloudflare Edge runtime                                                             | Trusted infrastructure       | Supplies `CF-Connecting-IP` (`trustedPeerIp`, server.ts:153) and `request.cf` (`extractCfMeta`, server.ts:169). |
@@ -161,9 +161,9 @@ Actors:
 - CSV downloads (`tracesToCsv`, reports.ts:736; `securityProbesToCsv`, security-probes.ts:645) pass
   every cell through formula neutralization (`csvCell`, reports.ts:726) prefixing `=`, `+`, `-`, `@`,
   `\t`, `\r` with `'`.
-- Claimed UAs drive bot classification via `BOT_RANGE_SOURCES` (bot-verification.ts:11-80) and
-  `UNVERIFIABLE_BOTS` (bot-verification.ts:82), so spoofing yields `unverified` or `unverifiable`
-  via `classifyBot` (bot-verification.ts:267).
+- Claimed UAs drive bot classification via `BOT_RANGE_SOURCES` (bot-verification.ts:12-81) and
+  `UNVERIFIABLE_BOTS` (bot-verification.ts:83), so spoofing yields `unverified` or `unverifiable`
+  via `classifyBot` (bot-verification.ts:268).
 
 ### 4.2 Claimed addresses: `x-forwarded-for`, `x-real-ip`
 
@@ -171,10 +171,10 @@ Actors:
   - `trustedPeerIp` (server.ts:153) accepts only `CF-Connecting-IP` (normalized). `clientIp`
     (server.ts:159) falls back to forwarding headers solely for display context, while `ipSource`
     (server.ts:1008-1012) records `"peer"`, `"claimed"`, or `"unknown"` on the trace.
-  - Verdicts pass `trustedPeerIp` directly to `classifyBot` (bot-verification.ts:267); missing
+  - Verdicts pass `trustedPeerIp` directly to `classifyBot` (bot-verification.ts:268); missing
     peer IPs yield `unverifiable`, never `unverified`.
-  - Both IPv4 (`ipv4ToInt`, bot-verification.ts:100; `cidrContains4`, bot-verification.ts:119) and
-    IPv6 (`ipv6ToBigInt`, bot-verification.ts:152; `cidrContains6`, bot-verification.ts:179) peers are
+  - Both IPv4 (`ipv4ToInt`, bot-verification.ts:101; `cidrContains4`, bot-verification.ts:120) and
+    IPv6 (`ipv6ToBigInt`, bot-verification.ts:153; `cidrContains6`, bot-verification.ts:180) peers are
     normalized identically (including IPv4-mapped `::ffff:` addresses).
   - `runBackfillVerified` (backfill-verified.ts:55) inspects `storedIpSource`
     (backfill-verified.ts:32) and `sameAddress` (backfill-verified.ts:22), refusing to republish
@@ -245,7 +245,7 @@ Actors:
   security-probes.ts:23) and queries (`MAX_SEC_PROBE_QUERY_CHARS`, security-probes.ts:24), redacts headers,
   and deduplicates per `UNIQUE (hour_bucket` (migrations/0001_initial.sql:94).
 - Recon rows expire after `SECURITY_PROBE_TTL_MS` (security-probes.ts:22) via
-  `pruneExpiredSecurityProbes` (security-probes.ts:458) inside `runRepairPass` (crons.ts:56), alongside
+  `pruneExpiredSecurityProbes` (security-probes.ts:458) inside `runRepairPass` (crons.ts:59), alongside
   hourly rollup maintenance (`refreshDailyRollups`, reports.ts:1223).
 
 ### 4.8 Stored corpus rendered publicly (XSS & SVG card surface)
@@ -263,9 +263,9 @@ Actors:
 
 ### 4.9 External bot-range feeds & write durability
 
-- Bot CIDRs fetch solely from pinned URLs in `BOT_RANGE_SOURCES` (bot-verification.ts:11-80) with
-  `BOT_RANGE_FETCH_TIMEOUT_MS` (bot-verification.ts:98), cached for `BOT_RANGES_TTL_MS`
-  (bot-verification.ts:97) via `getBotRanges` (bot-verification.ts:216). Failures fail closed.
+- Bot CIDRs fetch solely from pinned URLs in `BOT_RANGE_SOURCES` (bot-verification.ts:12-81) with
+  `BOT_RANGE_FETCH_TIMEOUT_MS` (bot-verification.ts:99), cached for `BOT_RANGES_TTL_MS`
+  (bot-verification.ts:98) via `getBotRanges` (bot-verification.ts:217). Failures fail closed.
 - Hit counts update atomically in D1 `db.batch` via `commitHit` (storage.ts:827); listing and rollup
   queries are strictly bounded (`recentTraces`, storage.ts:1185; `searchTracesByUa`, storage.ts:1198;
   `crawlerCapabilityMatrix`, reports.ts:499; `botSpoofingReport`, reports.ts:529; `dailyActivitySeries`,
@@ -288,6 +288,11 @@ Actors:
   strict address/filter parsing (`validateEmailAddress`, changes.ts:964; `parseBotFilter`,
   changes.ts:985), and double opt-in confirmation (`confirmSubscription`, changes.ts:1415) without
   revealing or downgrading already-active email subscriptions.
+- **Reverse-DNS verification** (`rdns.ts`): only the hourly cron does DNS, over DNS-over-HTTPS to a
+  fixed resolver (`cloudflare-dns.com`) with a 3 s timeout and at most 50 IPs a run, so a request can
+  never trigger an outbound lookup. A bot is verified only when the PTR name ends in the operator's
+  documented domain (suffix match on a label boundary, so `yandex.com.attacker.example` fails) AND
+  that name resolves back to the same IP. DNS errors leave a trace unverifiable rather than unverified.
 - **Webhook SSRF & circuit breaking**: `validateWebhookUrl` (changes.ts:974) builds on
   `isSafePublicHttpsUrl` (signals.ts:306) and also refuses `uatracer.com` and `*.workers.dev` to block
   self-recursion. Both verification pings and alert deliveries disable redirects (`redirect: "error"`),
@@ -307,18 +312,18 @@ does the same shape recur at the next ingress?"**
 | Shape | Past bug shape | Guard today |
 | --- | --- | --- |
 | Verdict from forwarding header | Spoofed `x-forwarded-for` marked `verified` | Peer-only `trustedPeerIp` (`server.ts`, server.ts:153); `ip_source` (`ipSource`, server.ts:1008-1012); `storedIpSource` (backfill-verified.ts:32) |
-| Verdict falsehood on missing/IPv6 peers | IPv6 or unknown peer mislabelled spoofed | IPv4 + IPv6 normalization & fail-closed `unverifiable` (`classifyBot`, bot-verification.ts:267) |
+| Verdict falsehood on missing/IPv6 peers | IPv6 or unknown peer mislabelled spoofed | IPv4 + IPv6 normalization & fail-closed `unverifiable` (`classifyBot`, bot-verification.ts:268) |
 | Web Bot Auth SSRF / forged agent | Unvalidated `Signature-Agent` URL fetching internal hosts | `isSafePublicHttpsUrl` (signals.ts:306) + fail-closed Ed25519 `verifyWebBotAuth` (signals.ts:522) |
 | Webhook SSRF / alert spam | Unchecked webhook URLs or spoofed UAs triggering subscriber blasts | `validateWebhookUrl` (changes.ts:974) + live 2xx ping + HMAC `signWebhookPayload` (changes.ts:1029) + verified-only `detectCapabilityChanges` (changes.ts:618) |
 | Reserved evidence spoofed from wire | Client sending reserved `x-*` headers | `SYNTHETIC_HEADER_PREFIXES` (storage.ts:31) stripped in `clientHeaders` (storage.ts:62) and `withEvidence` (storage.ts:961) |
 | Stored XSS / SVG / CSV / XML injection | Unescaped strings in HTML/SVG/CSV/Atom | `escapeHtml` (views.ts:86); `CANONICAL_ORIGIN` (views.ts:130); `csvCell` (reports.ts:726); `changesAtomXml` (changes.ts:895) |
 | Credential disclosure in headers/APIs | `Cookie` / `Authorization` / `secret` exposed | `redactHeaders` (storage.ts:9) on write + read; `handleApiTrace` strips secret (server.ts:1314) |
-| Concurrent hit count loss | Async read-modify-write drops | Atomic `commitHit` (storage.ts:828) + hourly `runRepairPass` (crons.ts:56) |
+| Concurrent hit count loss | Async read-modify-write drops | Atomic `commitHit` (storage.ts:828) + hourly `runRepairPass` (crons.ts:59) |
 | Security headers missing on throws/404s | Bare 500s or edge-cached responses missing CSP | `securityHeaders` (server.ts:192-207) in `handler` (skipped only on immutable `101` WS upgrade, server.ts:2455) and `edgeCached` (server.ts:356) |
 
 ## 6. Security invariants for auditors
 
-- **I1 — Peer-only verdicts.** `classifyBot` (bot-verification.ts:267) uses only `trustedPeerIp`
+- **I1 — Peer-only verdicts.** `classifyBot` (bot-verification.ts:268) uses only `trustedPeerIp`
   (server.ts:153), never `clientIp` forwarding headers. `runBackfillVerified` (backfill-verified.ts:55)
   never promotes claimed provenance (`storedIpSource`, backfill-verified.ts:32).
 - **I2 — Reserved evidence namespace.** `x-report-*`, `x-timing-*`, and `x-payload-*` cannot enter
@@ -336,13 +341,13 @@ does the same shape recur at the next ingress?"**
   `logSecurityProbe`, security-probes.ts:235), and recon writes collapse via `UNIQUE (hour_bucket`
   (migrations/0001_initial.sql:94).
 - **I6 — Fail-closed verdicts & Web Bot Auth.** Missing peer IPs, network errors, and invalid
-  signatures never yield verified status (`getBotRanges`, bot-verification.ts:216; `verifyWebBotAuth`,
+  signatures never yield verified status (`getBotRanges`, bot-verification.ts:217; `verifyWebBotAuth`,
   signals.ts:522).
 - **I7 — Credential redaction everywhere.** Sensitive headers are redacted on ingest (`clientHeaders`,
   storage.ts:62), recon capture (`logSecurityProbe`, security-probes.ts:235), and output
   (`redactHeaders`, storage.ts:9); `cookieSent` (server.ts:647) never records cookie values.
 - **I8 — Probe durability & rollups.** `commitHit` (storage.ts:828) updates hit rows and counters
-  atomically, and `runRepairPass` (crons.ts:56) reconciles counts, refreshes `daily_trace_rollups`
+  atomically, and `runRepairPass` (crons.ts:59) reconciles counts, refreshes `daily_trace_rollups`
   (migrations/0002_rollups_and_signals.sql:4) and `daily_security_rollups`
   (migrations/0002_rollups_and_signals.sql:16), and expires old probes.
 - **I9 — Defensive headers & safe edge cache.** `securityHeaders` (server.ts:192-207) wraps every
@@ -360,7 +365,7 @@ does the same shape recur at the next ingress?"**
   with bounded record sizes, hourly dedup in `security_probes`, edge caching on read-heavy views, and
   per-IP hourly caps (`MAX_SUBS_PER_IP_HOUR`, changes.ts:30) on single-purpose change subscriptions.
 - **UA spoofing without published ranges or signatures is probabilistic.** Range-less bots remain
-  `unverifiable` (`UNVERIFIABLE_BOTS`, bot-verification.ts:82); anomaly badges (`ANOMALY_LABELS`,
+  `unverifiable` (`UNVERIFIABLE_BOTS`, bot-verification.ts:83); anomaly badges (`ANOMALY_LABELS`,
   signals.ts:12) are informational heuristics.
 - **Inline `<style>` (`INLINE_STYLE`, views.ts:195) and `'wasm-unsafe-eval'` (`securityHeaders`,
   server.ts:192-207)** are intentional probe requirements (`jsBody`, probes.ts:294).

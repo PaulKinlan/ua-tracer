@@ -10,6 +10,7 @@ import {
   scanHistoricalChangesIfNeeded,
 } from "./changes.ts";
 import { refreshDailyRollups } from "./reports.ts";
+import { runRdnsVerification } from "./rdns.ts";
 import { pruneExpiredSecurityProbes } from "./security-probes.ts";
 import { getRepairStatus, pruneExpiredProbes, setRepairStatus } from "./storage.ts";
 
@@ -35,6 +36,8 @@ export interface RepairStatus {
   historicalChanges?: number;
   detectedChanges?: number;
   notifiedDeliveries?: number;
+  rdnsChecked?: number;
+  rdnsRetagged?: number;
   error?: string;
 }
 
@@ -70,6 +73,8 @@ export async function runRepairPass(
   try {
     const result = await (opts.backfill ?? ((d: D1Database) => runBackfill(d)))(db);
     const tsNow = now();
+    // Before rollups and snapshots, so reverse-DNS verdicts land in this run's aggregates.
+    const rdns = await runRdnsVerification(db, { now: tsNow, fetchImpl: opts.fetchImpl, log });
     const rollups = await refreshDailyRollups(db, tsNow);
     try {
       await refreshStatsSnapshots(db, tsNow);
@@ -101,6 +106,8 @@ export async function runRepairPass(
       historicalChanges: historical.inserted,
       detectedChanges: detected.inserted,
       notifiedDeliveries: dispatched.emailsSent + dispatched.webhooksSent,
+      rdnsChecked: rdns.checked,
+      rdnsRetagged: rdns.retagged,
     };
   } catch (err) {
     status = {

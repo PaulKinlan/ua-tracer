@@ -6,6 +6,7 @@
 // per `ROBOTS_SCORECARD_MAX_AGE_MS`, so a page view costs one row read.
 
 import { botPublishesRanges } from "./bot-verification.ts";
+import { RDNS_BOTS } from "./rdns.ts";
 import { readThroughSnapshot } from "./snapshots.ts";
 import { type AgentCategory, classifyAgentFamily } from "./storage.ts";
 import { escapeHtml, fmtTs, pageShell, type BuildInfo } from "./views.ts";
@@ -39,6 +40,8 @@ export const SCORECARD_BOT_NAMES: readonly string[] = [
   "Slackbot",
   "CCBot",
   "Bytespider",
+  // Verified by forward-confirmed reverse DNS (rdns.ts).
+  ...RDNS_BOTS.map((b) => b.name),
 ];
 
 export type RobotsGrade = "respects" | "violates" | "insufficient-data";
@@ -94,6 +97,7 @@ async function ensureProbesPathIndex(db: D1Database): Promise<void> {
 /** UA substrings that identify each scorecard bot in a robots.txt request (as bot-verification.ts matches them). */
 const BOT_UA_TOKENS: Record<string, readonly string[]> = {
   ClaudeBot: ["claudebot", "claude-user", "claude-searchbot"],
+  ...Object.fromEntries(RDNS_BOTS.map((b) => [b.name, b.uaMatches.map((m) => m.toLowerCase())])),
 };
 
 /** The scorecard bot a User-Agent names, or null. Longer names win (Perplexity-User vs PerplexityBot). */
@@ -119,6 +123,8 @@ export function scorecardBotForUa(ua: string): string | null {
  */
 function isGradeable(botName: string, status: string | null): boolean {
   if (status === "verified") return true;
+  // Reverse-DNS bots are "unverifiable" only until the hourly check runs, so wait for it.
+  if (RDNS_BOTS.some((b) => b.name === botName)) return false;
   return status === "unverifiable" && !botPublishesRanges(botName);
 }
 
@@ -178,11 +184,20 @@ export async function computeRobotsScorecard(
   const rows = new Map<string, RobotsScorecardRow>();
   const rowFor = (botName: string): RobotsScorecardRow => {
     const family = classifyAgentFamily("", botName);
-    let row = rows.get(family.slug);
+    // Bots without their own family (e.g. reverse-DNS bots) fall into a
+    // generic bucket: give each its own row keyed by name instead.
+    const generic = family.slug === "other" || family.slug === "other-bots";
+    const slug = generic
+      ? botName
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "-")
+          .replace(/^-|-$/g, "")
+      : family.slug;
+    let row = rows.get(slug);
     if (!row) {
       row = {
-        familySlug: family.slug,
-        label: family.slug === "other-bots" ? botName : family.label,
+        familySlug: slug,
+        label: generic ? botName : family.label,
         category: family.category,
         traces: 0,
         verifiedTraces: 0,
@@ -197,7 +212,7 @@ export async function computeRobotsScorecard(
         lastTrapAt: null,
         sampleTrapTraceIds: [],
       };
-      rows.set(family.slug, row);
+      rows.set(slug, row);
     }
     return row;
   };

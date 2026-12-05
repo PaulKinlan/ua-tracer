@@ -69,6 +69,7 @@ const TABLES = [
   "change_deliveries",
   "change_subscriptions",
   "capability_changes",
+  "rdns_results",
 ] as const;
 
 export type KnownTable = (typeof TABLES)[number];

@@ -21,6 +21,7 @@ import {
   tracesToCsv,
 } from "../reports.ts";
 import { classifySecurityProbe, logSecurityProbe } from "../security-probes.ts";
+import { computeRobotsScorecard, robotsScorecard } from "../robots-scorecard.ts";
 import { handler } from "../server.ts";
 import {
   readThroughSnapshot,
@@ -1671,5 +1672,170 @@ describe("reports", () => {
     expect(xml).not.toContain("Bingbot");
     expect(xml).not.toContain("<Alpha");
     expect(xml).toContain("Bot &lt;Alpha &amp; &quot;Beta&quot;&gt;");
+  });
+
+  describe("robots.txt compliance scorecard", () => {
+    const DAY = 24 * 60 * 60 * 1000;
+    const now = Date.UTC(2026, 11, 1, 12, 0, 0);
+
+    async function seedBot(
+      id: string,
+      ua: string,
+      bot: string,
+      status: "verified" | "unverified" | "unverifiable",
+      kinds: string[],
+      ts = now - DAY,
+    ) {
+      const verified = { bot, status, note: "test" } as const;
+      await seedTrace(
+        testDb(),
+        { id, ts, ua, ip: "66.249.66.1", ipSource: "peer", method: "GET", headers: {}, verified },
+        {
+          id,
+          ts,
+          ua,
+          ip: "66.249.66.1",
+          assetCount: kinds.length,
+          jsRan: false,
+          kinds: kinds as never,
+          verified,
+        },
+      );
+    }
+
+    test("grades bots on honest traces and keeps spoofed trap fetches apart", async () => {
+      const gUa = "Mozilla/5.0 (compatible; Googlebot/2.1)";
+      for (let i = 0; i < 3; i++) await seedBot(`g-${i}`, gUa, "Googlebot", "verified", ["css"]);
+      // A spoofer claiming Googlebot fetched the trap: must not count against Googlebot.
+      await seedBot("g-spoof", gUa, "Googlebot", "unverified", ["css", "robots-disallowed"]);
+      const ccUa = "CCBot/2.0 (https://commoncrawl.org/faq/)";
+      await seedBot("cc-1", ccUa, "CCBot", "unverifiable", ["css", "robots-disallowed"]);
+      await seedBot("cc-2", ccUa, "CCBot", "unverifiable", ["css"]);
+      // Out of the 30-day window.
+      await seedBot("cc-old", ccUa, "CCBot", "unverifiable", ["robots-disallowed"], now - 40 * DAY);
+      // Only HTML: not enough to grade.
+      await seedBot("gpt-1", "GPTBot/1.1", "GPTBot", "verified", []);
+      // Browsers are never in the scorecard.
+      await seedTrace(
+        testDb(),
+        {
+          id: "b-1",
+          ts: now - DAY,
+          ua: "Mozilla/5.0 Chrome/140",
+          ip: "1.2.3.4",
+          method: "GET",
+          headers: {},
+        },
+        {
+          id: "b-1",
+          ts: now - DAY,
+          ua: "Mozilla/5.0 Chrome/140",
+          ip: "1.2.3.4",
+          assetCount: 1,
+          jsRan: false,
+          kinds: ["robots-disallowed"] as never,
+        },
+      );
+      await logProbe(
+        testDb(),
+        "/robots.txt",
+        req("/robots.txt", { headers: { "user-agent": gUa } }),
+        "66.249.66.1",
+        undefined,
+        now - DAY,
+      );
+      await logProbe(
+        testDb(),
+        "/robots.txt",
+        req("/robots.txt", { headers: { "user-agent": gUa } }),
+        "66.249.66.2",
+        undefined,
+        now - DAY,
+      );
+      await logProbe(
+        testDb(),
+        "/robots.txt",
+        req("/robots.txt", { headers: { "user-agent": gUa } }),
+        "66.249.66.3",
+        undefined,
+        now - 9 * DAY,
+      );
+
+      // A Googlebot claim whose IP could not be checked (Googlebot publishes ranges) is not graded.
+      await seedBot("g-unchecked", gUa, "Googlebot", "unverifiable", ["css", "robots-disallowed"]);
+      // The trap itself was requested two hours after cc-1 began.
+      await logHit(testDb(), {
+        id: "cc-1",
+        kind: "robots-disallowed",
+        ts: now - DAY + 2 * 3_600_000,
+        ua: ccUa,
+        ip: "66.249.66.1",
+        method: "GET",
+        headers: {},
+      });
+      // Twitterbot shares Slackbot's family but is not a scorecard bot: its robots.txt request is ignored.
+      await logProbe(
+        testDb(),
+        "/robots.txt",
+        req("/robots.txt", { headers: { "user-agent": "Twitterbot/1.0" } }),
+        "1.2.3.4",
+        undefined,
+        now - DAY,
+      );
+      const card = await computeRobotsScorecard(testDb(), { now });
+      const by = new Map(card.rows.map((r) => [r.familySlug, r]));
+      expect([...by.keys()].sort()).toEqual(["ccbot", "googlebot", "gptbot"]);
+
+      const g = by.get("googlebot");
+      expect(g).toMatchObject({
+        traces: 3,
+        verifiedTraces: 3,
+        eligibleTraces: 3,
+        trapTraces: 0,
+        spoofedTraces: 1,
+        spoofedTrapTraces: 1,
+        uncheckedTraces: 1,
+        robotsTxtFetches: 2,
+        grade: "respects",
+      });
+      expect(g?.sampleTrapTraceIds).toEqual([]);
+      const cc = by.get("ccbot");
+      expect(cc).toMatchObject({ traces: 2, trapTraces: 1, trapRatePct: 50, grade: "violates" });
+      expect(cc?.sampleTrapTraceIds).toEqual(["cc-1"]);
+      expect(cc?.lastTrapAt).toBe(now - DAY + 2 * 3_600_000);
+      expect(by.get("gptbot")).toMatchObject({ eligibleTraces: 0, grade: "insufficient-data" });
+      // Violators sort first.
+      expect(card.rows[0].familySlug).toBe("ccbot");
+    });
+
+    test("the snapshot serves a stored scorecard until it is an hour old", async () => {
+      await seedBot("cc-1", "CCBot/2.0", "CCBot", "unverifiable", ["robots-disallowed"]);
+      const first = await robotsScorecard(testDb(), { now });
+      expect(first.rows).toHaveLength(1);
+      await seedBot("cc-2", "CCBot/2.0", "CCBot", "unverifiable", ["robots-disallowed"]);
+      const cached = await robotsScorecard(testDb(), { now: now + 30 * 60 * 1000 });
+      expect(cached.rows[0].trapTraces).toBe(1);
+      const fresh = await robotsScorecard(testDb(), { now: now + 61 * 60 * 1000 });
+      expect(fresh.rows[0].trapTraces).toBe(2);
+    });
+
+    test("GET /robots-scorecard and /api/robots-scorecard render the scorecard", async () => {
+      await seedBot(
+        "cc-1",
+        "CCBot/2.0",
+        "CCBot",
+        "unverifiable",
+        ["robots-disallowed"],
+        Date.now() - DAY,
+      );
+      const html = await (await handler(req("/robots-scorecard"), testEnv())).text();
+      expect(html).toContain("robots.txt compliance scorecard");
+      expect(html).toContain("Fetched the trap");
+      expect(html).toContain('href="/trace/cc-1"');
+      const json = (await (await handler(req("/api/robots-scorecard"), testEnv())).json()) as {
+        rows: Array<Record<string, unknown>>;
+      };
+      expect(json.rows[0]).toMatchObject({ familySlug: "ccbot", grade: "violates" });
+    });
   });
 });

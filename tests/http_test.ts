@@ -502,6 +502,8 @@ describe("http", () => {
       ["/changes.xml", "POST", read],
       ["/drift.xml", "POST", read],
       ["/api/drift", "DELETE", read],
+      ["/robots-scorecard", "POST", read],
+      ["/api/robots-scorecard", "DELETE", read],
       ["/api/changes", "DELETE", read],
       ["/api/subscriptions", "GET", "POST, OPTIONS"],
       ["/changes/confirm/token1234567890123", "POST", read],

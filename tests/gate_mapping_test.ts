@@ -835,19 +835,19 @@ describe("gate_mapping", () => {
     const cases: { name: string; from: string; to: string; expect: RegExp }[] = [
       {
         name: "wrong line far from the named symbol",
-        from: "(`trustedPeerIp`, server.ts:173)",
-        to: "(`trustedPeerIp`, server.ts:274)",
-        expect: /cites server\.ts:274 for `trustedPeerIp`/,
+        from: "(`trustedPeerIp`, server.ts:174)",
+        to: "(`trustedPeerIp`, server.ts:275)",
+        expect: /cites server\.ts:275 for `trustedPeerIp`/,
       },
       {
         name: "wrong file that does not exist",
-        from: "(`trustedPeerIp`, server.ts:173)",
+        from: "(`trustedPeerIp`, server.ts:174)",
         to: "(`trustedPeerIp`, servre.ts:152)",
         expect: /cites servre\.ts:152, but servre\.ts does not exist/,
       },
       {
         name: "wrong existing file where named symbol is absent",
-        from: "(`trustedPeerIp`, server.ts:173)",
+        from: "(`trustedPeerIp`, server.ts:174)",
         to: "(`trustedPeerIp`, bot-verification.ts:152)",
         expect: /cites bot-verification\.ts:152, but nothing it names is on that line/,
       },
@@ -859,15 +859,15 @@ describe("gate_mapping", () => {
       },
       {
         name: "range narrowed to single line leaving symbol outside slack",
-        from: "(`repairHealth`, server.ts:2270-2285)",
-        to: "(`repairHealth`, server.ts:2285)",
-        expect: /cites server\.ts:2285 for `repairHealth`/,
+        from: "(`repairHealth`, server.ts:2274-2289)",
+        to: "(`repairHealth`, server.ts:2289)",
+        expect: /cites server\.ts:2289 for `repairHealth`/,
       },
       {
         name: "range narrowed so symbol sits outside explicit range",
-        from: "(`repairHealth`, server.ts:2270-2285)",
-        to: "(`repairHealth`, server.ts:2275-2285)",
-        expect: /cites server\.ts:2275-2285 for `repairHealth`/,
+        from: "(`repairHealth`, server.ts:2274-2289)",
+        to: "(`repairHealth`, server.ts:2279-2289)",
+        expect: /cites server\.ts:2279-2289 for `repairHealth`/,
       },
     ];
 

@@ -63,9 +63,9 @@ using the trusted edge connection IP (`CF-Connecting-IP` in Workers, **never** c
 
 - **verified** — UA claims bot X and the trusted IP falls inside X's published IPv4 or IPv6 CIDR.
 - **unverified** — UA claims bot X, ranges exist for that IP family, and the IP is outside them.
-- **unverifiable** — operator publishes no ranges (`facebookexternalhit`, `Slackbot`, `CCBot`,
-  `Bytespider`), ranges for that address family are not published/unavailable, or no trusted peer
-  address was recorded.
+- **unverifiable** — ua-tracer checks no range feed for that bot (`facebookexternalhit`,
+  `Slackbot`, `CCBot`, `Bytespider`), ranges for that address family are not published/unavailable,
+  or no trusted peer address was recorded.
 
 Verified operators (13 published range feeds): **Googlebot, GPTBot, OAI-SearchBot, ChatGPT-User,
 Bingbot, ClaudeBot / Claude-User / Claude-SearchBot, Applebot, PerplexityBot, Perplexity-User,

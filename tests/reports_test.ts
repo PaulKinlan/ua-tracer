@@ -2,12 +2,20 @@
 
 import { beforeEach, describe, expect, test } from "vitest";
 import {
+  CAPABILITY_FEATURES,
+  capabilityMatrix,
+  capabilityMatrixHtml,
+  computeCapabilityMatrix,
+  supportLevel,
+} from "../capabilities.ts";
+import {
   agentProfileReport,
   asnSpoofingBreakdown,
   botSpoofingReport,
   cohortDailySeries,
   compareAgentsReport,
   computeBotDriftWatchlist,
+  computeFamilyBaselines,
   crawlerCapabilityMatrix,
   dailyActivitySeries,
   driftAtomXml,
@@ -17,24 +25,19 @@ import {
   protocolAndNetworkBreakdown,
   queryTraces,
   refreshDailyRollups,
+  TRACE_OFFSET_CAP,
   traceBaselineComparison,
   tracesToCsv,
 } from "../reports.ts";
-import { classifySecurityProbe, logSecurityProbe } from "../security-probes.ts";
 import {
   computeRobotsScorecard,
   robotsScorecard,
   robotsScorecardHtml,
 } from "../robots-scorecard.ts";
-import {
-  CAPABILITY_FEATURES,
-  capabilityMatrix,
-  capabilityMatrixHtml,
-  computeCapabilityMatrix,
-  supportLevel,
-} from "../capabilities.ts";
+import { classifySecurityProbe, logSecurityProbe } from "../security-probes.ts";
 import { handler } from "../server.ts";
 import {
+  familyBaselinesSnapshot,
   readThroughSnapshot,
   refreshStatsSnapshots,
   SNAPSHOT_MAX_AGE_MS,
@@ -221,20 +224,57 @@ describe("reports", () => {
     );
   }
 
-  test("queryTraces caps filtered counts, refuses deep offsets, and takes the unfiltered total from a cheap source", async () => {
+  test("queryTraces pages with keyset cursors, never counts filtered matches, and takes the unfiltered total from a cheap source", async () => {
     const db = testDb();
     await seedCorpus();
-    const all = await queryTraces(db, {});
-    expect(all.total).toBeGreaterThan(2);
-    expect(all.totalCapped).toBeUndefined();
+    const everything = await queryTraces(db, { limit: 200 });
+    const n = everything.traces.length;
+    expect(n).toBeGreaterThan(2);
+    expect(everything.hasMore).toBe(false);
+    expect(everything.total).toBeUndefined();
 
-    const capped = await queryTraces(db, { limit: 1 }, { countCap: 2 });
-    expect(capped.total).toBe(2);
-    expect(capped.totalCapped).toBe(true);
-    expect(capped.traces).toHaveLength(1);
+    // Walk the whole list one row at a time through nextBefore: same rows, same order, no repeats.
+    const walked: string[] = [];
+    let before: string | undefined;
+    for (let i = 0; i < n + 2; i++) {
+      const page = await queryTraces(db, { limit: 1, before });
+      walked.push(...page.traces.map((t) => t.id));
+      if (!page.hasMore) break;
+      expect(page.nextBefore).toBeTruthy();
+      before = page.nextBefore;
+    }
+    expect(walked).toEqual(everything.traces.map((t) => t.id));
 
-    const deep = await queryTraces(db, { limit: 1, offset: 2 }, { countCap: 2 });
-    expect(deep.traces).toEqual([]);
+    // Cursors survive a tie on ts (ordered by id within the same millisecond).
+    const tieTs = Date.now() - 1000;
+    for (const id of ["tie-b", "tie-a", "tie-c"]) {
+      await seedTrace(
+        db,
+        { id, ts: tieTs, ua: "TieBot/1.0", ip: "198.51.100.1", method: "GET", headers: {} },
+        {
+          id,
+          ts: tieTs,
+          ua: "TieBot/1.0",
+          ip: "198.51.100.1",
+          assetCount: 0,
+          jsRan: false,
+          kinds: [],
+        },
+      );
+    }
+    const tieIds: string[] = [];
+    before = undefined;
+    for (let i = 0; i < 5; i++) {
+      const page = await queryTraces(db, { ua: "TieBot/1.0", limit: 1, before });
+      tieIds.push(...page.traces.map((t) => t.id));
+      if (!page.hasMore) break;
+      before = page.nextBefore;
+    }
+    expect(tieIds).toEqual(["tie-a", "tie-b", "tie-c"]);
+
+    // Malformed cursors fall back to the first page; legacy offsets past the cap return nothing.
+    expect((await queryTraces(db, { limit: 1, before: "nope" })).traces).toHaveLength(1);
+    expect((await queryTraces(db, { limit: 1, offset: TRACE_OFFSET_CAP })).traces).toEqual([]);
 
     let calls = 0;
     const hinted = await queryTraces(
@@ -249,12 +289,63 @@ describe("reports", () => {
     );
     expect(calls).toBe(1);
     expect(hinted.total).toBe(7);
-    // A snapshot that still says 0 is rechecked with a bounded live count.
-    const zero = await queryTraces(db, {}, { unfilteredTotal: async () => 0 });
-    expect(zero.total).toBe(all.total);
-    // A filtered query never uses the unfiltered source.
-    await queryTraces(db, { jsOnly: true }, { unfilteredTotal: async () => ++calls });
+    // A filtered query never uses the unfiltered source and reports no total.
+    const filtered = await queryTraces(
+      db,
+      { jsOnly: true },
+      { unfilteredTotal: async () => ++calls },
+    );
     expect(calls).toBe(1);
+    expect(filtered.total).toBeUndefined();
+
+    // Country filters match regardless of the case the caller typed.
+    const de = await queryTraces(db, { country: "de" });
+    const DE = await queryTraces(db, { country: "DE" });
+    expect(de.traces.map((t) => t.id)).toEqual(DE.traces.map((t) => t.id));
+  });
+
+  test("filtered trace queries use an index instead of scanning traces", async () => {
+    const db = testDb();
+    const plan = async (sql: string) =>
+      (await db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all<{ detail: string }>()).results
+        .map((r) => r.detail)
+        .join(" | ");
+    const order = "ORDER BY ts DESC, id ASC LIMIT 51";
+    for (const where of ["http_protocol = 'HTTP/2'", "js_ran = 1", "country = 'DE'"]) {
+      const detail = await plan(`SELECT id FROM traces WHERE ${where} ${order}`);
+      expect(detail, where).toMatch(/USING (COVERING )?INDEX/);
+      expect(detail, where).not.toMatch(/USE TEMP B-TREE/);
+    }
+  });
+
+  test("family baselines are totalled once and reused for named-family trace pages", async () => {
+    const db = testDb();
+    await seedCorpus();
+    const live = await traceBaselineComparison(db, {
+      ua: "Mozilla/5.0 (compatible; Googlebot/2.1)",
+      botName: "Googlebot",
+      assetCount: 3,
+      jsRan: true,
+    });
+    let loads = 0;
+    const cached = await traceBaselineComparison(
+      db,
+      {
+        ua: "Mozilla/5.0 (compatible; Googlebot/2.1)",
+        botName: "Googlebot",
+        assetCount: 3,
+        jsRan: true,
+      },
+      {
+        familyBaselines: async () => {
+          loads++;
+          return computeFamilyBaselines(db);
+        },
+      },
+    );
+    expect(loads).toBe(1);
+    expect(cached).toEqual(live);
+    expect(await familyBaselinesSnapshot(db)).toEqual(await computeFamilyBaselines(db));
   });
 
   test("stats snapshots create their own table when the migration was never applied", async () => {
@@ -321,11 +412,12 @@ describe("reports", () => {
 
     await seedCorpus();
     const written = await refreshStatsSnapshots(db);
-    expect(written).toBeGreaterThanOrEqual(6);
+    expect(written).toBeGreaterThanOrEqual(7);
     const rows = await db
       .prepare("SELECT key FROM stats_snapshots ORDER BY key")
       .all<{ key: string }>();
     expect(rows.results.map((r) => r.key)).toEqual([
+      "family-baselines",
       "security-summary:24h",
       "security-summary:30d",
       "security-summary:7d",
@@ -358,10 +450,20 @@ describe("reports", () => {
     const byProto = await queryTraces(db, { proto: "HTTP/3" });
     expect(byProto.traces.map((t) => t.id)).toEqual(["t-formula"]);
 
-    const paged = await queryTraces(db, { limit: 1, offset: 1 });
+    const paged = await queryTraces(
+      db,
+      { limit: 1, offset: 1 },
+      { unfilteredTotal: async () => 3 },
+    );
     expect(paged.total).toBe(3);
+    expect(paged.hasMore).toBe(true);
     expect(paged.traces.length).toBe(1);
     expect(paged.traces[0].id).toBe("t-spoof");
+
+    // A filtered list never counts: it only says whether another page exists.
+    const filtered = await queryTraces(db, { proto: "HTTP/3" }, { unfilteredTotal: async () => 3 });
+    expect(filtered.total).toBeUndefined();
+    expect(filtered.hasMore).toBe(false);
   });
 
   test("analytics aggregations summarize matrix, spoofing, daily series, and network telemetry", async () => {
@@ -436,10 +538,13 @@ describe("reports", () => {
     const apiTracesJson = await handler(req("/api/traces?verified=verified"), testEnv());
     expect(apiTracesJson.status).toBe(200);
     const tracesData = (await apiTracesJson.json()) as {
-      total: number;
+      total?: number;
+      hasMore: boolean;
       traces: Array<{ id: string; secret?: string }>;
     };
-    expect(tracesData.total).toBe(1);
+    // Filtered lists are not counted (that COUNT was the main D1 read cost).
+    expect(tracesData.total).toBeUndefined();
+    expect(tracesData.hasMore).toBe(false);
     expect(tracesData.traces[0].id).toBe("t-gbot");
     expect("secret" in tracesData.traces[0]).toBe(false);
 

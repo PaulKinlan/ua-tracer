@@ -1,4 +1,5 @@
 import { classifyBot } from "./bot-verification.ts";
+import { capabilityMatrix, capabilityMatrixHtml } from "./capabilities.ts";
 import {
   type ChangeSeverity,
   type ChangeType,
@@ -10,40 +11,22 @@ import {
   TRACKED_CHANGE_KINDS,
   unsubscribeByToken,
 } from "./changes.ts";
-import { securityProbeSummarySnapshot, tracesTotal, uaLeaderboard } from "./snapshots.ts";
-import { robotsScorecard, robotsScorecardHtml } from "./robots-scorecard.ts";
-import { capabilityMatrix, capabilityMatrixHtml } from "./capabilities.ts";
-import {
-  listSpoofAlerts,
-  SPOOF_TOPIC,
-  spoofAlertsAtomXml,
-  spoofAlertsPageHtml,
-} from "./spoof-alerts.ts";
-import {
-  createTestLink,
-  recordTestLinkVisit,
-  testLinkCreatedHtml,
-  testLinkResults,
-  testLinkResultsHtml,
-  testLinksFormHtml,
-  testLinkUrls,
-} from "./test-links.ts";
-import { dataPathToKey, datasetPageHtml, readDatasetIndex, serveDatasetFile } from "./dataset.ts";
 import { handleScheduledRepair, repairHealth } from "./crons.ts";
+import { dataPathToKey, datasetPageHtml, readDatasetIndex, serveDatasetFile } from "./dataset.ts";
 import {
+  AVIF_64x64,
   assetBase,
   assetKind,
-  AVIF_64x64,
   cssBody,
   cssSafeSegment,
   GIF_1x1,
   ICO_FAVICON,
   jsBody,
+  MP4_TINY,
   makePng,
   manifestBody,
   markdownAltBody,
   moduleBody,
-  MP4_TINY,
   printCssBody,
   speculationRulesBody,
   TRACE_LIVE_JS,
@@ -72,6 +55,7 @@ import {
   tracesToCsv,
   windowToSinceMs,
 } from "./reports.ts";
+import { robotsScorecard, robotsScorecardHtml } from "./robots-scorecard.ts";
 import {
   classifySecurityProbe,
   logSecurityProbe,
@@ -82,6 +66,18 @@ import {
   securityProbesToCsv,
 } from "./security-probes.ts";
 import { detectTraceAnomalies, parseWebBotAuth, verifyWebBotAuth } from "./signals.ts";
+import {
+  familyBaselinesSnapshot,
+  securityProbeSummarySnapshot,
+  tracesTotal,
+  uaLeaderboard,
+} from "./snapshots.ts";
+import {
+  listSpoofAlerts,
+  SPOOF_TOPIC,
+  spoofAlertsAtomXml,
+  spoofAlertsPageHtml,
+} from "./spoof-alerts.ts";
 import {
   appendTraceAnomalyFlag,
   type CfEdgeMeta,
@@ -94,16 +90,25 @@ import {
   listHits,
   logHit,
   logProbe,
+  type ResourceTiming,
   recentProbes,
   recentTraces,
   redactHeaders,
-  type ResourceTiming,
   resolveAgentFamilyBySlug,
   seedTrace,
   shortId,
   type TraceRecord,
   type TraceStats,
 } from "./storage.ts";
+import {
+  createTestLink,
+  recordTestLinkVisit,
+  testLinkCreatedHtml,
+  testLinkResults,
+  testLinkResultsHtml,
+  testLinksFormHtml,
+  testLinkUrls,
+} from "./test-links.ts";
 import {
   aboutPageHtml,
   agentOgSvg,
@@ -125,7 +130,7 @@ import {
   tracesPageHtml,
 } from "./views.ts";
 
-export { escapeHtml, fmtDelta, fmtTs, uaHeadline } from "./views.ts";
+export type { BotVerification } from "./bot-verification.ts";
 export {
   cidrContains4,
   cidrContains6,
@@ -133,8 +138,6 @@ export {
   ipv4ToInt,
   ipv6ToBigInt,
 } from "./bot-verification.ts";
-export type { BotVerification } from "./bot-verification.ts";
-export { hitIdFor, normUa } from "./storage.ts";
 export type {
   CfEdgeMeta,
   HitRecord,
@@ -143,6 +146,8 @@ export type {
   TraceStats,
   UaAggregate,
 } from "./storage.ts";
+export { hitIdFor, normUa } from "./storage.ts";
+export { escapeHtml, fmtDelta, fmtTs, uaHeadline } from "./views.ts";
 
 export interface Env {
   DB: D1Database;
@@ -1243,6 +1248,7 @@ const HANDLETRACES_KEY_PARAMS = [
   "sec_cat",
   "uap",
   "p",
+  "before",
 ] as const;
 
 /** `/traces` runs ~6 D1 reads (COUNT, OFFSET page, aggregates, probe scans); serve it from the edge cache. */
@@ -1278,6 +1284,7 @@ async function renderTraces(req: Request, db: D1Database, build?: BuildInfo): Pr
   const secCat = url.searchParams.get("sec_cat")?.trim() ?? "";
   const uaPage = Math.max(0, parseInt(url.searchParams.get("uap") ?? "0", 10) || 0);
   const reqPage = Math.max(0, parseInt(url.searchParams.get("p") ?? "0", 10) || 0);
+  const before = url.searchParams.get("before")?.trim() || undefined;
 
   const [allTraces, aggResult, queried, allProbes, secProbes, secSummary] = await Promise.all([
     recentTraces(db, 200),
@@ -1296,6 +1303,7 @@ async function renderTraces(req: Request, db: D1Database, build?: BuildInfo): Pr
         sinceMs,
         limit: 50,
         offset: reqPage * 50,
+        before,
       },
       { unfilteredTotal: () => tracesTotal(db) },
     ),
@@ -1329,13 +1337,15 @@ async function renderTraces(req: Request, db: D1Database, build?: BuildInfo): Pr
     .sort((a, b) => b[1].count - a[1].count);
 
   console.log(
-    `[traces] list: ${allTraces.length} recent, ${queried.total} matched, ${uaEntries.length} UAs, ${allProbes.length} probes (${probes.length} shown), uaFilter="${uaFilter}" pathFilter="${pathFilter}" uap=${uaPage} p=${reqPage}`,
+    `[traces] list: ${allTraces.length} recent, ${queried.traces.length}${queried.hasMore ? "+" : ""} matched, ${uaEntries.length} UAs, ${allProbes.length} probes (${probes.length} shown), uaFilter="${uaFilter}" pathFilter="${pathFilter}" uap=${uaPage} p=${reqPage}`,
   );
   return new Response(
     tracesPageHtml({
       traces: queried.traces,
       totalFiltered: queried.total,
-      totalFilteredCapped: queried.totalCapped,
+      hasMoreTraces: queried.hasMore,
+      nextBefore: queried.nextBefore,
+      currentBefore: before,
       distinctUas: uaFilter ? undefined : aggResult.distinct,
       allTraces,
       uaEntries,
@@ -1385,12 +1395,16 @@ async function handleTrace(db: D1Database, id: string, build?: BuildInfo): Promi
   const trace = await getTrace(db, id);
   if (!trace) return traceNotFoundHtml(id, build);
   const hits = await listHits(db, id);
-  const baseline = await traceBaselineComparison(db, {
-    ua: trace.ua,
-    botName: trace.verified?.bot ?? null,
-    assetCount: hits.filter((h) => h.kind !== "homepage").length,
-    jsRan: hits.some((h) => h.kind === "js-ran"),
-  });
+  const baseline = await traceBaselineComparison(
+    db,
+    {
+      ua: trace.ua,
+      botName: trace.verified?.bot ?? null,
+      assetCount: hits.filter((h) => h.kind !== "homepage").length,
+      jsRan: hits.some((h) => h.kind === "js-ran"),
+    },
+    { familyBaselines: () => familyBaselinesSnapshot(db) },
+  );
   return new Response(traceDetailHtml(trace, hits, { baseline, build }), {
     headers: noStore({ "content-type": "text/html; charset=utf-8" }),
   });
@@ -1438,6 +1452,7 @@ const HANDLEAPITRACES_KEY_PARAMS = [
   "window",
   "limit",
   "offset",
+  "before",
   "format",
 ] as const;
 
@@ -1474,6 +1489,7 @@ async function renderApiTraces(req: Request, db: D1Database): Promise<Response> 
     200,
   );
   const offset = Math.max(0, parseInt(url.searchParams.get("offset") ?? "0", 10) || 0);
+  const before = url.searchParams.get("before")?.trim() || undefined;
   const format = url.searchParams.get("format");
 
   const result = await queryTraces(
@@ -1490,6 +1506,7 @@ async function renderApiTraces(req: Request, db: D1Database): Promise<Response> 
       sinceMs,
       limit,
       offset,
+      before,
     },
     { unfilteredTotal: () => tracesTotal(db) },
   );
@@ -1505,10 +1522,11 @@ async function renderApiTraces(req: Request, db: D1Database): Promise<Response> 
 
   return new Response(
     JSON.stringify({
-      total: result.total,
-      ...(result.totalCapped ? { totalCapped: true } : {}),
+      ...(result.total !== undefined ? { total: result.total } : {}),
       limit,
-      offset,
+      ...(before ? { before } : { offset }),
+      hasMore: result.hasMore,
+      ...(result.nextBefore ? { nextBefore: result.nextBefore } : {}),
       traces: result.traces,
     }),
     { headers: noStore({ "content-type": "application/json" }) },

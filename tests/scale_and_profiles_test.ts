@@ -1,14 +1,5 @@
 // Multi-profile crawler tier verification and 5,000-row SQLite D1 scale / EXPLAIN QUERY PLAN checks.
-import {
-  clearDb,
-  connInfo,
-  req,
-  seedBotRanges,
-  testDb,
-  testEnv,
-  traceBaseFromHtml,
-  traceIdFromSetCookie,
-} from "./testenv.ts";
+
 import { beforeEach, describe, expect, test } from "vitest";
 import {
   agentProfileReport,
@@ -22,6 +13,16 @@ import {
 import { securityProbeCampaigns } from "../security-probes.ts";
 import { handler } from "../server.ts";
 import { getTrace, listHits } from "../storage.ts";
+import {
+  clearDb,
+  connInfo,
+  req,
+  seedBotRanges,
+  testDb,
+  testEnv,
+  traceBaseFromHtml,
+  traceIdFromSetCookie,
+} from "./testenv.ts";
 
 describe("scale_and_profiles", () => {
   beforeEach(async () => {
@@ -242,7 +243,7 @@ describe("scale_and_profiles", () => {
     ]);
     const elapsedMs = performance.now() - t0;
 
-    expect(paged.total).toBe(5000);
+    expect(paged.hasMore).toBe(true);
     expect(paged.traces.length).toBe(50);
     expect(matrix.length).toBeGreaterThanOrEqual(2);
     expect(cohorts.reduce((s, c) => s + c.total, 0)).toBe(5000);

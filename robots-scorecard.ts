@@ -8,8 +8,8 @@
 import { botPublishesRanges } from "./bot-verification.ts";
 import { RDNS_BOTS } from "./rdns.ts";
 import { readThroughSnapshot } from "./snapshots.ts";
-import { type AgentCategory, classifyAgentFamily } from "./storage.ts";
-import { escapeHtml, fmtTs, pageShell, type BuildInfo } from "./views.ts";
+import { type AgentCategory, classifyAgentFamily, KNOWN_AGENT_FAMILIES } from "./storage.ts";
+import { type BuildInfo, escapeHtml, fmtTs, pageShell } from "./views.ts";
 
 export const ROBOTS_WINDOW_DAYS = 30;
 /** robots.txt probe rows expire after 7 days, so that count covers 7 days. */
@@ -324,7 +324,11 @@ export function robotsScorecardHtml(card: RobotsScorecard, build?: BuildInfo): s
         )
         .join(" ");
       return `<tr>
-  <td><a href="/agent/${encodeURIComponent(r.familySlug)}">${escapeHtml(r.label)}</a></td>
+  <td>${
+    KNOWN_AGENT_FAMILIES.some((f) => f.slug === r.familySlug)
+      ? `<a href="/agent/${encodeURIComponent(r.familySlug)}">${escapeHtml(r.label)}</a>`
+      : escapeHtml(r.label)
+  }</td>
   <td>${gradeBadge(r.grade)}</td>
   <td class="num">${r.trapTraces} / ${r.eligibleTraces}${r.eligibleTraces > 0 ? ` <span class="muted">(${r.trapRatePct}%)</span>` : ""}</td>
   <td class="num">${r.traces} <span class="muted">(${r.verifiedTraces} IP-verified)</span></td>

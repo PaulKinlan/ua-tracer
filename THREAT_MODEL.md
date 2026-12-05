@@ -176,8 +176,8 @@ Actors:
   - Both IPv4 (`ipv4ToInt`, bot-verification.ts:101; `cidrContains4`, bot-verification.ts:120) and
     IPv6 (`ipv6ToBigInt`, bot-verification.ts:153; `cidrContains6`, bot-verification.ts:180) peers are
     normalized identically (including IPv4-mapped `::ffff:` addresses).
-  - `runBackfillVerified` (backfill-verified.ts:55) inspects `storedIpSource`
-    (backfill-verified.ts:32) and `sameAddress` (backfill-verified.ts:22), refusing to republish
+  - `runBackfillVerified` (backfill-verified.ts:56) inspects `storedIpSource`
+    (backfill-verified.ts:33) and `sameAddress` (backfill-verified.ts:23), refusing to republish
     `verified` when the address came from a forwarding header or cannot be proven peer-sourced.
 - Accepted residual: claimed forwarding addresses may be stored up to `MAX_TRACE_IP_CHARS`
   (storage.ts:584) and shown with provenance, never trusted as verdict inputs.
@@ -292,7 +292,9 @@ Actors:
   fixed resolver (`cloudflare-dns.com`) with a 3 s timeout and at most 50 IPs a run, so a request can
   never trigger an outbound lookup. A bot is verified only when the PTR name ends in the operator's
   documented domain (suffix match on a label boundary, so `yandex.com.attacker.example` fails) AND
-  that name resolves back to the same IP. DNS errors leave a trace unverifiable rather than unverified.
+  that name resolves back to the same IP. DNS errors leave a trace unverifiable rather than unverified,
+  and that pair backs off for 6 hours. Verdicts are applied only to traces whose address came from
+  the edge peer (`ip_source = 'peer'`), and backfill never applies them to claimed addresses.
 - **Webhook SSRF & circuit breaking**: `validateWebhookUrl` (changes.ts:974) builds on
   `isSafePublicHttpsUrl` (signals.ts:306) and also refuses `uatracer.com` and `*.workers.dev` to block
   self-recursion. Both verification pings and alert deliveries disable redirects (`redirect: "error"`),
@@ -311,7 +313,7 @@ does the same shape recur at the next ingress?"**
 
 | Shape | Past bug shape | Guard today |
 | --- | --- | --- |
-| Verdict from forwarding header | Spoofed `x-forwarded-for` marked `verified` | Peer-only `trustedPeerIp` (`server.ts`, server.ts:153); `ip_source` (`ipSource`, server.ts:1008-1012); `storedIpSource` (backfill-verified.ts:32) |
+| Verdict from forwarding header | Spoofed `x-forwarded-for` marked `verified` | Peer-only `trustedPeerIp` (`server.ts`, server.ts:153); `ip_source` (`ipSource`, server.ts:1008-1012); `storedIpSource` (backfill-verified.ts:33) |
 | Verdict falsehood on missing/IPv6 peers | IPv6 or unknown peer mislabelled spoofed | IPv4 + IPv6 normalization & fail-closed `unverifiable` (`classifyBot`, bot-verification.ts:268) |
 | Web Bot Auth SSRF / forged agent | Unvalidated `Signature-Agent` URL fetching internal hosts | `isSafePublicHttpsUrl` (signals.ts:306) + fail-closed Ed25519 `verifyWebBotAuth` (signals.ts:522) |
 | Webhook SSRF / alert spam | Unchecked webhook URLs or spoofed UAs triggering subscriber blasts | `validateWebhookUrl` (changes.ts:974) + live 2xx ping + HMAC `signWebhookPayload` (changes.ts:1029) + verified-only `detectCapabilityChanges` (changes.ts:618) |
@@ -324,8 +326,8 @@ does the same shape recur at the next ingress?"**
 ## 6. Security invariants for auditors
 
 - **I1 — Peer-only verdicts.** `classifyBot` (bot-verification.ts:268) uses only `trustedPeerIp`
-  (server.ts:153), never `clientIp` forwarding headers. `runBackfillVerified` (backfill-verified.ts:55)
-  never promotes claimed provenance (`storedIpSource`, backfill-verified.ts:32).
+  (server.ts:153), never `clientIp` forwarding headers. `runBackfillVerified` (backfill-verified.ts:56)
+  never promotes claimed provenance (`storedIpSource`, backfill-verified.ts:33).
 - **I2 — Reserved evidence namespace.** `x-report-*`, `x-timing-*`, and `x-payload-*` cannot enter
   from wire headers (`clientHeaders`, storage.ts:62; `withEvidence`, storage.ts:961); annotations come
   only from `EVIDENCE_KEYS` (storage.ts:42).
@@ -371,5 +373,5 @@ does the same shape recur at the next ingress?"**
   server.ts:192-207)** are intentional probe requirements (`jsBody`, probes.ts:294).
 - **`/api/health`, `/health`, and `/healthz` (`repairHealth`, server.ts:2247-2262) disclose non-secret build/commit/cron status.**
 - **Historical Deno KV traces migrated without `ip_source`** keep `ip_source = NULL` for provenance
-  checks (`runBackfillVerified`, backfill-verified.ts:55), and D1 CLI operators (`createSqliteD1`,
+  checks (`runBackfillVerified`, backfill-verified.ts:56), and D1 CLI operators (`createSqliteD1`,
   d1-client.ts:109; `createRemoteD1`, d1-client.ts:289) are trusted.

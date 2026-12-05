@@ -21,7 +21,11 @@ import {
   tracesToCsv,
 } from "../reports.ts";
 import { classifySecurityProbe, logSecurityProbe } from "../security-probes.ts";
-import { computeRobotsScorecard, robotsScorecard } from "../robots-scorecard.ts";
+import {
+  computeRobotsScorecard,
+  robotsScorecard,
+  robotsScorecardHtml,
+} from "../robots-scorecard.ts";
 import { handler } from "../server.ts";
 import {
   readThroughSnapshot,
@@ -1822,6 +1826,10 @@ describe("reports", () => {
         spoofedTrapTraces: 1,
         grade: "respects",
       });
+      // No agent profile exists for this bot, so the row is not a dead /agent/ link.
+      const html = robotsScorecardHtml(card);
+      expect(html).toContain("YandexBot");
+      expect(html).not.toContain("/agent/yandexbot");
     });
 
     test("the snapshot serves a stored scorecard until it is an hour old", async () => {

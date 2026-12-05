@@ -2,11 +2,13 @@
 // unverified / unverifiable (IPv4 + IPv6 CIDR matching).
 
 import { beforeEach, describe, expect, test } from "vitest";
+import { runBackfillVerified } from "../backfill-verified.ts";
 import { botPublishesRanges, classifyBot } from "../bot-verification.ts";
 import {
   expandIpv6,
   forwardConfirmedRdns,
   RDNS_BOTS,
+  RDNS_ERROR_BACKOFF_MS,
   resetRdnsSchemaFlag,
   reverseName,
   runRdnsVerification,
@@ -502,5 +504,66 @@ describe("forward-confirmed reverse DNS", () => {
       },
     });
     expect(run).toMatchObject({ checked: 0, errors: 1, retagged: 0 });
+
+    // The failed pair backs off so it can't hold the batch, then is retried.
+    const dns = fakeDoh(
+      { "1.253.255.5.in-addr.arpa": ["5-255-253-1.spider.yandex.com."] },
+      { "A 5-255-253-1.spider.yandex.com": ["5.255.253.1"] },
+      [],
+    );
+    const soon = await runRdnsVerification(testDb(), { now: now + 60_000, fetchImpl: dns });
+    expect(soon.checked).toBe(0);
+    const later = await runRdnsVerification(testDb(), {
+      now: now + RDNS_ERROR_BACKOFF_MS + 1,
+      fetchImpl: dns,
+    });
+    expect(later).toMatchObject({ checked: 1, verified: 1, retagged: 1 });
+  });
+
+  test("only peer-sourced traces take a reverse-DNS verdict, in the cron and in backfill", async () => {
+    resetRdnsSchemaFlag();
+    const now = Date.now();
+    const pending = { bot: "YandexBot", status: "unverifiable" as const, note: "pending" };
+    const seed = (id: string, ipSource: "peer" | "claimed") =>
+      seedTrace(
+        testDb(),
+        {
+          id,
+          ts: now - 1000,
+          ua: YANDEX_UA,
+          ip: "5.255.253.1",
+          ipSource,
+          method: "GET",
+          headers: {},
+          verified: pending,
+        },
+        {
+          id,
+          ts: now - 1000,
+          ua: YANDEX_UA,
+          ip: "5.255.253.1",
+          assetCount: 0,
+          jsRan: false,
+          kinds: [],
+          verified: pending,
+        },
+      );
+    await seed("peer", "peer");
+    await seed("claimed", "claimed");
+    const dns = fakeDoh(
+      { "1.253.255.5.in-addr.arpa": ["5-255-253-1.spider.yandex.com."] },
+      { "A 5-255-253-1.spider.yandex.com": ["5.255.253.1"] },
+      [],
+    );
+    expect((await runRdnsVerification(testDb(), { now, fetchImpl: dns })).retagged).toBe(1);
+    // The cached verdict is positive now; backfill must still not trust the claimed address.
+    await runBackfillVerified(testDb(), { log: () => {}, warn: () => {} });
+    const rows = await testDb()
+      .prepare("SELECT id, verified_status FROM traces ORDER BY id")
+      .all<{ id: string; verified_status: string }>();
+    expect(rows.results).toEqual([
+      { id: "claimed", verified_status: "unverifiable" },
+      { id: "peer", verified_status: "verified" },
+    ]);
   });
 });

@@ -27,6 +27,8 @@ export const RDNS_BOTS: readonly RdnsBot[] = [
 export const RDNS_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 export const RDNS_MAX_LOOKUPS_PER_RUN = 50;
 const RDNS_RETAG_WINDOW_MS = 2 * 24 * 60 * 60 * 1000;
+/** After a DNS failure an (ip, bot) pair waits this long before it is tried again. */
+export const RDNS_ERROR_BACKOFF_MS = 6 * 60 * 60 * 1000;
 const DOH_ENDPOINT = "https://cloudflare-dns.com/dns-query";
 const DOH_TIMEOUT_MS = 3000;
 
@@ -37,6 +39,11 @@ export function rdnsBotForUa(ua: string): RdnsBot | null {
 
 function rdnsBotByName(name: string): RdnsBot | null {
   return RDNS_BOTS.find((b) => b.name === name) ?? null;
+}
+
+/** True for bots verified by reverse DNS rather than published ranges. */
+export function isRdnsBotName(name: string): boolean {
+  return rdnsBotByName(name) !== null;
 }
 
 /** Expand an IPv6 address to 32 lowercase hex digits, or null if it is not one. */
@@ -193,8 +200,15 @@ export async function cachedRdnsVerdict(
         "SELECT status, hostname, note, checked_at FROM rdns_results WHERE ip = ? AND bot = ?",
       )
       .bind(ip, botName)
-      .first<{ status: RdnsStatus; hostname: string | null; note: string; checked_at: number }>();
-    if (!row || now - Number(row.checked_at) > RDNS_CACHE_TTL_MS) return null;
+      .first<{
+        status: RdnsStatus | "error";
+        hostname: string | null;
+        note: string;
+        checked_at: number;
+      }>();
+    if (!row || row.status === "error" || now - Number(row.checked_at) > RDNS_CACHE_TTL_MS) {
+      return null;
+    }
     return { status: row.status, hostname: row.hostname, note: row.note };
   } catch {
     return null;
@@ -263,9 +277,14 @@ export async function runRdnsVerification(
         `SELECT DISTINCT ip, bot_name FROM traces
          WHERE verified_status = 'unverifiable' AND ts >= ? AND ip_source = 'peer'
            AND bot_name IN (${names.map(() => "?").join(", ")})
+           AND NOT EXISTS (
+             SELECT 1 FROM rdns_results r
+             WHERE r.ip = traces.ip AND r.bot = traces.bot_name AND r.status = 'error'
+               AND r.checked_at > ?
+           )
          LIMIT ${RDNS_MAX_LOOKUPS_PER_RUN}`,
       )
-      .bind(since, ...names)
+      .bind(since, ...names, now - RDNS_ERROR_BACKOFF_MS)
       .all<{ ip: string; bot_name: string }>();
     for (const row of pending.results ?? []) {
       const bot = rdnsBotByName(row.bot_name);
@@ -276,8 +295,20 @@ export async function runRdnsVerification(
           verdict = await forwardConfirmedRdns(row.ip, bot, fetchImpl);
           result.checked += 1;
         } catch {
+          // A DNS failure is not evidence either way. Note it so this pair backs off and
+          // cannot hold the batch while other pending IPs age out of the window.
           result.errors += 1;
-          continue; // DNS failure is not evidence either way; retry next run.
+          await db
+            .prepare(
+              `INSERT INTO rdns_results (ip, bot, status, hostname, note, checked_at)
+               VALUES (?, ?, 'error', NULL, 'DNS lookup failed', ?)
+               ON CONFLICT(ip, bot) DO UPDATE SET status = 'error', hostname = NULL,
+                 note = excluded.note, checked_at = excluded.checked_at
+               WHERE rdns_results.status = 'error'`,
+            )
+            .bind(row.ip, bot.name, now)
+            .run();
+          continue;
         }
         await db
           .prepare(
@@ -293,7 +324,8 @@ export async function runRdnsVerification(
       const res = await db
         .prepare(
           `UPDATE traces SET verified_status = ?, verified_json = ?
-           WHERE verified_status = 'unverifiable' AND ts >= ? AND ip = ? AND bot_name = ?`,
+           WHERE verified_status = 'unverifiable' AND ip_source = 'peer' AND ts >= ? AND ip = ?
+             AND bot_name = ?`,
         )
         .bind(
           verdict.status,

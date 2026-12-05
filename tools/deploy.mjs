@@ -70,6 +70,22 @@ const binName = process.platform === "win32" ? "wrangler.cmd" : "wrangler";
 const localWrangler = join(repoRoot, "node_modules", ".bin", binName);
 const wranglerBin = existsSync(localWrangler) ? localWrangler : binName;
 
+// Opt-in D1 migrations before a deploy. Workers Builds' default token has no D1 permission,
+// so this only runs when the build sets UA_TRACER_MIGRATE=1 (and the token has D1 Edit).
+// A failed migration stops the deploy: new code must not go live ahead of its schema.
+if (mode === "deploy" && process.env.UA_TRACER_MIGRATE === "1") {
+  console.error("[deploy] Applying D1 migrations (UA_TRACER_MIGRATE=1)");
+  const migrate = spawnSync(
+    wranglerBin,
+    ["d1", "migrations", "apply", "ua-tracer-db", "--remote"],
+    { cwd: repoRoot, stdio: "inherit", env: { ...process.env, CI: "1" } },
+  );
+  if (migrate.status !== 0) {
+    console.error("[deploy] D1 migrations failed; not deploying.");
+    process.exit(migrate.status ?? 1);
+  }
+}
+
 const res = spawnSync(wranglerBin, [mode, ...args], {
   cwd: repoRoot,
   stdio: "inherit",

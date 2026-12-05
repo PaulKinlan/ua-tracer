@@ -5,6 +5,7 @@
 // (through `idx_probes_path_ts`), and is stored as one `stats_snapshots` row refreshed at most once
 // per `ROBOTS_SCORECARD_MAX_AGE_MS`, so a page view costs one row read.
 
+import { botPublishesRanges } from "./bot-verification.ts";
 import { readThroughSnapshot } from "./snapshots.ts";
 import { type AgentCategory, classifyAgentFamily } from "./storage.ts";
 import { escapeHtml, fmtTs, pageShell, type BuildInfo } from "./views.ts";
@@ -15,7 +16,8 @@ export const ROBOTS_TXT_WINDOW_DAYS = 7;
 /** A grade needs at least this many traces where the bot followed something past the HTML. */
 export const ROBOTS_MIN_ELIGIBLE = 3;
 export const ROBOTS_SCORECARD_MAX_AGE_MS = 60 * 60 * 1000;
-const ROBOTS_ROW_LIMIT = 50_000;
+/** Recent trap traces fetched for sample links (at most 5 kept per bot). */
+const SAMPLE_TRAP_LIMIT = 200;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** Every `bot_name` the verifier assigns (bot-verification.ts), so the query can use the index. */
@@ -45,7 +47,7 @@ export interface RobotsScorecardRow {
   familySlug: string;
   label: string;
   category: AgentCategory;
-  /** Traces whose IP matched the operator's ranges, or that cannot be checked (no ranges). */
+  /** Traces whose IP matched the operator's ranges, or of a bot that publishes no ranges. */
   traces: number;
   verifiedTraces: number;
   /** Of `traces`, those that fetched anything past the HTML, so could have reached the trap. */
@@ -53,12 +55,15 @@ export interface RobotsScorecardRow {
   trapTraces: number;
   /** eligible traces that fetched the trap, as a percentage. */
   trapRatePct: number;
+  /** Traces of a bot that publishes ranges whose IP could not be checked. Not graded. */
+  uncheckedTraces: number;
   /** Traces whose IP did NOT match the claimed bot's ranges (spoofed UA). Not graded. */
   spoofedTraces: number;
   spoofedTrapTraces: number;
   /** robots.txt requests whose User-Agent names this bot, last `ROBOTS_TXT_WINDOW_DAYS` days. */
   robotsTxtFetches: number;
   grade: RobotsGrade;
+  /** When the trap was last requested, from the hits of the sampled trap traces. */
   lastTrapAt: number | null;
   sampleTrapTraceIds: string[];
 }
@@ -69,34 +74,6 @@ export interface RobotsScorecard {
   robotsTxtWindowDays: number;
   minEligible: number;
   rows: RobotsScorecardRow[];
-}
-
-interface ScorecardTraceRow {
-  id: string;
-  ts: number;
-  ua: string;
-  bot_name: string | null;
-  verified_status: string | null;
-  asset_count: number;
-  kinds_json: string;
-  anomaly_flags_json: string | null;
-}
-
-function parseList(raw: string | null | undefined): string[] {
-  if (!raw) return [];
-  try {
-    const v = JSON.parse(raw);
-    return Array.isArray(v) ? v.map(String) : [];
-  } catch {
-    return [];
-  }
-}
-
-function fetchedTrap(row: ScorecardTraceRow): boolean {
-  return (
-    parseList(row.kinds_json).includes("robots-disallowed") ||
-    parseList(row.anomaly_flags_json).includes("robots-disallowed-fetched")
-  );
 }
 
 const PROBES_PATH_INDEX_SQL =
@@ -110,8 +87,49 @@ async function ensureProbesPathIndex(db: D1Database): Promise<void> {
     await db.prepare(PROBES_PATH_INDEX_SQL).run();
     probesIndexEnsured = true;
   } catch {
-    // Best-effort: the query below still works without the index, only slower.
+    // Best-effort: the query still works without the index, only slower.
   }
+}
+
+/** UA substrings that identify each scorecard bot in a robots.txt request (as bot-verification.ts matches them). */
+const BOT_UA_TOKENS: Record<string, readonly string[]> = {
+  ClaudeBot: ["claudebot", "claude-user", "claude-searchbot"],
+};
+
+/** The scorecard bot a User-Agent names, or null. Longer names win (Perplexity-User vs PerplexityBot). */
+export function scorecardBotForUa(ua: string): string | null {
+  const lower = (ua || "").toLowerCase();
+  let best: string | null = null;
+  let bestLen = 0;
+  for (const name of SCORECARD_BOT_NAMES) {
+    for (const tok of BOT_UA_TOKENS[name] ?? [name.toLowerCase()]) {
+      if (tok.length > bestLen && lower.includes(tok)) {
+        best = name;
+        bestLen = tok.length;
+      }
+    }
+  }
+  return best;
+}
+
+/**
+ * Whether a trace's verdict can count toward the bot's grade: its IP matched the published ranges,
+ * or the bot publishes no ranges at all. "unverifiable" for a bot that DOES publish ranges means the
+ * check could not run (no trusted IP, feed down, IPv6 not covered), so it is left out.
+ */
+function isGradeable(botName: string, status: string | null): boolean {
+  if (status === "verified") return true;
+  return status === "unverifiable" && !botPublishesRanges(botName);
+}
+
+const TRAP_SQL = `(kinds_json LIKE '%"robots-disallowed"%' OR anomaly_flags_json LIKE '%"robots-disallowed-fetched"%')`;
+
+interface AggregateRow {
+  bot_name: string;
+  verified_status: string | null;
+  traces: number;
+  eligible: number;
+  trap: number;
 }
 
 export async function computeRobotsScorecard(
@@ -124,17 +142,29 @@ export async function computeRobotsScorecard(
   const placeholders = SCORECARD_BOT_NAMES.map(() => "?").join(", ");
 
   await ensureProbesPathIndex(db);
-  const [traceRes, robotsRes] = await Promise.all([
+  // Counts are aggregated over the whole window in SQL, so no trace is dropped from a verdict.
+  // Only the sample trap traces are limited.
+  const [aggRes, trapRes, robotsRes] = await Promise.all([
     db
       .prepare(
-        `SELECT id, ts, ua, bot_name, verified_status, asset_count, kinds_json, anomaly_flags_json
+        `SELECT bot_name, verified_status, COUNT(*) AS traces,
+           SUM(CASE WHEN asset_count > 0 OR ${TRAP_SQL} THEN 1 ELSE 0 END) AS eligible,
+           SUM(CASE WHEN ${TRAP_SQL} THEN 1 ELSE 0 END) AS trap
          FROM traces
          WHERE bot_name IN (${placeholders}) AND ts >= ? AND ts <= ?
-         ORDER BY ts DESC
-         LIMIT ${ROBOTS_ROW_LIMIT}`,
+         GROUP BY bot_name, verified_status`,
       )
       .bind(...SCORECARD_BOT_NAMES, since, now)
-      .all<ScorecardTraceRow>(),
+      .all<AggregateRow>(),
+    db
+      .prepare(
+        `SELECT id, bot_name, verified_status FROM traces
+         WHERE bot_name IN (${placeholders}) AND ts >= ? AND ts <= ? AND ${TRAP_SQL}
+         ORDER BY ts DESC
+         LIMIT ${SAMPLE_TRAP_LIMIT}`,
+      )
+      .bind(...SCORECARD_BOT_NAMES, since, now)
+      .all<{ id: string; bot_name: string; verified_status: string | null }>(),
     db
       .prepare(
         `SELECT ua, COUNT(*) AS c FROM probes
@@ -146,20 +176,20 @@ export async function computeRobotsScorecard(
   ]);
 
   const rows = new Map<string, RobotsScorecardRow>();
-  const rowFor = (ua: string, botName: string | null): RobotsScorecardRow | null => {
-    const family = classifyAgentFamily(ua, botName);
-    if (family.category === "browser" || family.slug === "other") return null;
+  const rowFor = (botName: string): RobotsScorecardRow => {
+    const family = classifyAgentFamily("", botName);
     let row = rows.get(family.slug);
     if (!row) {
       row = {
         familySlug: family.slug,
-        label: family.slug === "other-bots" && botName ? botName : family.label,
+        label: family.slug === "other-bots" ? botName : family.label,
         category: family.category,
         traces: 0,
         verifiedTraces: 0,
         eligibleTraces: 0,
         trapTraces: 0,
         trapRatePct: 0,
+        uncheckedTraces: 0,
         spoofedTraces: 0,
         spoofedTrapTraces: 0,
         robotsTxtFetches: 0,
@@ -172,30 +202,51 @@ export async function computeRobotsScorecard(
     return row;
   };
 
-  for (const t of traceRes.results ?? []) {
-    const row = rowFor(t.ua, t.bot_name);
-    if (!row) continue;
-    const trap = fetchedTrap(t);
-    if (t.verified_status === "unverified") {
-      row.spoofedTraces += 1;
-      if (trap) row.spoofedTrapTraces += 1;
-      continue;
+  for (const a of aggRes.results ?? []) {
+    const row = rowFor(a.bot_name);
+    const traces = Number(a.traces);
+    if (a.verified_status === "unverified") {
+      row.spoofedTraces += traces;
+      row.spoofedTrapTraces += Number(a.trap);
+    } else if (isGradeable(a.bot_name, a.verified_status)) {
+      row.traces += traces;
+      if (a.verified_status === "verified") row.verifiedTraces += traces;
+      row.eligibleTraces += Number(a.eligible);
+      row.trapTraces += Number(a.trap);
+    } else {
+      row.uncheckedTraces += traces;
     }
-    row.traces += 1;
-    if (t.verified_status === "verified") row.verifiedTraces += 1;
-    if (Number(t.asset_count) > 0 || trap) row.eligibleTraces += 1;
-    if (trap) {
-      row.trapTraces += 1;
-      const ts = Number(t.ts);
-      if (row.lastTrapAt === null || ts > row.lastTrapAt) row.lastTrapAt = ts;
-      if (row.sampleTrapTraceIds.length < 5) row.sampleTrapTraceIds.push(t.id);
+  }
+
+  const sampleOwner = new Map<string, RobotsScorecardRow>();
+  for (const t of trapRes.results ?? []) {
+    if (!isGradeable(t.bot_name, t.verified_status)) continue;
+    const row = rowFor(t.bot_name);
+    if (row.sampleTrapTraceIds.length >= 5) continue;
+    row.sampleTrapTraceIds.push(t.id);
+    sampleOwner.set(t.id, row);
+  }
+  // "Last trap fetch" is when the trap itself was requested, which can be well after the trace began.
+  if (sampleOwner.size > 0) {
+    const ids = [...sampleOwner.keys()];
+    const hitRes = await db
+      .prepare(
+        `SELECT trace_id, MAX(ts) AS ts FROM hits
+         WHERE trace_id IN (${ids.map(() => "?").join(", ")}) AND kind = 'robots-disallowed'
+         GROUP BY trace_id`,
+      )
+      .bind(...ids)
+      .all<{ trace_id: string; ts: number }>();
+    for (const h of hitRes.results ?? []) {
+      const row = sampleOwner.get(h.trace_id);
+      const ts = Number(h.ts);
+      if (row && (row.lastTrapAt === null || ts > row.lastTrapAt)) row.lastTrapAt = ts;
     }
   }
 
   for (const p of robotsRes.results ?? []) {
-    const family = classifyAgentFamily(p.ua ?? "", null);
-    const row = rows.get(family.slug);
-    if (row) row.robotsTxtFetches += Number(p.c);
+    const bot = scorecardBotForUa(p.ua ?? "");
+    if (bot) rowFor(bot).robotsTxtFetches += Number(p.c);
   }
 
   for (const row of rows.values()) {
@@ -263,15 +314,19 @@ export function robotsScorecardHtml(card: RobotsScorecard, build?: BuildInfo): s
   <td class="num">${r.trapTraces} / ${r.eligibleTraces}${r.eligibleTraces > 0 ? ` <span class="muted">(${r.trapRatePct}%)</span>` : ""}</td>
   <td class="num">${r.traces} <span class="muted">(${r.verifiedTraces} IP-verified)</span></td>
   <td class="num">${r.robotsTxtFetches}</td>
-  <td class="num">${r.spoofedTrapTraces} / ${r.spoofedTraces}</td>
-  <td>${r.lastTrapAt ? `${fmtTs(r.lastTrapAt)}<br>${samples}` : '<span class="muted">never</span>'}</td>
+  <td class="num">${r.spoofedTrapTraces} / ${r.spoofedTraces}${r.uncheckedTraces > 0 ? `<br><span class="muted">${r.uncheckedTraces} unchecked</span>` : ""}</td>
+  <td>${
+    r.sampleTrapTraceIds.length > 0
+      ? `${r.lastTrapAt ? `${fmtTs(r.lastTrapAt)}<br>` : ""}${samples}`
+      : '<span class="muted">never</span>'
+  }</td>
 </tr>`;
     })
     .join("\n");
   const table =
     card.rows.length > 0
       ? `<div class="table-wrap"><table>
-<thead><tr><th>Bot</th><th>Verdict</th><th>Trap fetches / eligible traces</th><th>Traces</th><th>robots.txt requests (${card.robotsTxtWindowDays}d)</th><th>Spoofed UA: trap / traces</th><th>Last trap fetch</th></tr></thead>
+<thead><tr><th>Bot</th><th>Verdict</th><th>Trap fetches / eligible traces</th><th>Traces</th><th>robots.txt requests (${card.robotsTxtWindowDays}d)</th><th>Spoofed UA: trap / traces</th><th>Last trap request</th></tr></thead>
 <tbody>
 ${rowsHtml}
 </tbody></table></div>`
@@ -283,7 +338,7 @@ ${rowsHtml}
   <a href="/robots.txt"><code>/robots.txt</code></a> disallows for every user agent. A bot that fetches it
   ignored robots.txt. This table covers the last ${card.windowDays} days.</p>
   <p style="margin-bottom:0">Only traces whose IP matched the operator's published ranges, or bots that publish none, count
-  toward the verdict. Traces from IPs that claim a bot's name but don't match its ranges are listed as spoofed and don't count against the real bot.
+  toward the verdict. Traces whose IP couldn't be checked against a bot's published ranges are shown as unchecked and also left out. Traces from IPs that claim a bot's name but don't match its ranges are listed as spoofed and don't count against the real bot.
   A bot needs ${card.minEligible} traces that fetched something past the HTML before it gets a "respects" verdict.
   Also available as <a href="/api/robots-scorecard">JSON</a>.</p>
 </section>

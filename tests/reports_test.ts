@@ -1761,6 +1761,27 @@ describe("reports", () => {
         now - 9 * DAY,
       );
 
+      // A Googlebot claim whose IP could not be checked (Googlebot publishes ranges) is not graded.
+      await seedBot("g-unchecked", gUa, "Googlebot", "unverifiable", ["css", "robots-disallowed"]);
+      // The trap itself was requested two hours after cc-1 began.
+      await logHit(testDb(), {
+        id: "cc-1",
+        kind: "robots-disallowed",
+        ts: now - DAY + 2 * 3_600_000,
+        ua: ccUa,
+        ip: "66.249.66.1",
+        method: "GET",
+        headers: {},
+      });
+      // Twitterbot shares Slackbot's family but is not a scorecard bot: its robots.txt request is ignored.
+      await logProbe(
+        testDb(),
+        "/robots.txt",
+        req("/robots.txt", { headers: { "user-agent": "Twitterbot/1.0" } }),
+        "1.2.3.4",
+        undefined,
+        now - DAY,
+      );
       const card = await computeRobotsScorecard(testDb(), { now });
       const by = new Map(card.rows.map((r) => [r.familySlug, r]));
       expect([...by.keys()].sort()).toEqual(["ccbot", "googlebot", "gptbot"]);
@@ -1773,12 +1794,15 @@ describe("reports", () => {
         trapTraces: 0,
         spoofedTraces: 1,
         spoofedTrapTraces: 1,
+        uncheckedTraces: 1,
         robotsTxtFetches: 2,
         grade: "respects",
       });
+      expect(g?.sampleTrapTraceIds).toEqual([]);
       const cc = by.get("ccbot");
       expect(cc).toMatchObject({ traces: 2, trapTraces: 1, trapRatePct: 50, grade: "violates" });
       expect(cc?.sampleTrapTraceIds).toEqual(["cc-1"]);
+      expect(cc?.lastTrapAt).toBe(now - DAY + 2 * 3_600_000);
       expect(by.get("gptbot")).toMatchObject({ eligibleTraces: 0, grade: "insufficient-data" });
       // Violators sort first.
       expect(card.rows[0].familySlug).toBe("ccbot");

@@ -27,8 +27,8 @@ JS?". It runs on Cloudflare Workers + Cloudflare D1 (live at uatracer.com):
   `/changes/confirm/{token}`, and `/changes/unsubscribe/{token}`, and caches only public read-only
   analytics/OG/about/change-feed endpoints via `edgeCached` (server.ts:365).
 - `storage.ts` persists traces, hits, aggregates and probe logs in Cloudflare D1 (`TraceRecord`
-  schema at storage.ts:218, `TraceStats` at storage.ts:234), committing hits atomically via
-  `commitHit` (storage.ts:827).
+  schema at storage.ts:227, `TraceStats` at storage.ts:243), committing hits atomically via
+  `commitHit` (storage.ts:836).
 - `bot-verification.ts` classifies claimed bots against operator-published IPv4 (`cidrContains4`,
   bot-verification.ts:119) and IPv6 (`cidrContains6`, bot-verification.ts:179) CIDR ranges across 13
   feeds (`BOT_RANGE_SOURCES`, bot-verification.ts:11-80).
@@ -105,9 +105,9 @@ Actors:
 - **Cloudflare `request.cf` edge telemetry** (`extractCfMeta`, server.ts:178): runtime-supplied
   `asn`, `asOrg`, `country`, `colo`, `httpProtocol`, `tlsVersion`, `tlsCipher`, and `rttMs`. Bounded
   to fixed column sizes before storage.
-- **Server-minted identifiers**: `shortId()` (storage.ts:556, `crypto.getRandomValues`, 12 bytes
+- **Server-minted identifiers**: `shortId()` (storage.ts:565, `crypto.getRandomValues`, 12 bytes
   mapped onto a 62-char alphabet) and the per-trace secret minted beside it (`shortId`,
-  storage.ts:556). Interpolating these into HTML or probe bodies is safe by construction.
+  storage.ts:565). Interpolating these into HTML or probe bodies is safe by construction.
 - **Server-owned constants in templates**: `KIND_LABEL` (views.ts:1558), badge classes,
   `INLINE_STYLE` (views.ts:195), fixed route templates, build commit SHAs validated via
   `parseGitCommit` (views.ts:143), and static `/static/trace-live.js`
@@ -143,17 +143,17 @@ Actors:
   non-secret deploy-verification signals.
 - **Probe assets served for unknown traces** (`handleAsset`, server.ts:638): returning fixed
   recognized probe bodies for an unstored trace id allows zero-state bot probing while writing zero
-  rows (`logHit`, storage.ts:975).
+  rows (`logHit`, storage.ts:984).
 
 ## 4. Untrusted attack surfaces
 
 ### 4.1 Claimed User-Agent, family slugs, and query/filter parameters
 
 - Recorded on traces, hits, probes, and security probes; indexed/truncated via `normUa`
-  (storage.ts:570) and `MAX_TRACE_UA_CHARS` (storage.ts:583) inside `boundSeedRecord` (storage.ts:635).
+  (storage.ts:579) and `MAX_TRACE_UA_CHARS` (storage.ts:592) inside `boundSeedRecord` (storage.ts:644).
 - Rendered on every public HTML page and SVG card exclusively via `escapeHtml` (views.ts:86).
 - `/agent/{slug}` and `/og/agent/{slug}.svg` reject anything outside the curated `KNOWN_AGENT_FAMILIES`
-  allowlist (`resolveAgentFamilyBySlug`, storage.ts:182) with 404 before querying D1.
+  allowlist (`resolveAgentFamilyBySlug`, storage.ts:191) with 404 before querying D1.
 - Report/list endpoints (`/traces`, `/reports`, `/changes`, `/security`, `/compare`, `/api/*`) validate
   enums, coerce positive integer limits, and use parameterized SQL bindings (`queryTraces`, reports.ts:86;
   `listCapabilityChanges`, changes.ts:821; `recentSecurityProbes`, security-probes.ts:338) — never string
@@ -180,7 +180,7 @@ Actors:
     (backfill-verified.ts:32) and `sameAddress` (backfill-verified.ts:22), refusing to republish
     `verified` when the address came from a forwarding header or cannot be proven peer-sourced.
 - Accepted residual: claimed forwarding addresses may be stored up to `MAX_TRACE_IP_CHARS`
-  (storage.ts:584) and shown with provenance, never trusted as verdict inputs.
+  (storage.ts:593) and shown with provenance, never trusted as verdict inputs.
 
 ### 4.3 Probe URL segments: `/r/{id}[/{secret}]/{asset}` & `/r-disallowed/` trap
 
@@ -194,7 +194,7 @@ Actors:
   `clip.mp4` (`rangeMediaResponse`, server.ts:224), and `/r-disallowed/` trap requests, returning
   byte-identical 404s for wrong secrets or secretless URLs on secret-bearing traces.
 - Valid `robots-disallowed` and `css-never` hits append `"robots-disallowed-fetched"` /
-  `"css-media-trap-fetched"` (server.ts:767) via `appendTraceAnomalyFlag` (storage.ts:1129) only after
+  `"css-media-trap-fetched"` (server.ts:767) via `appendTraceAnomalyFlag` (storage.ts:1138) only after
   secret verification passes.
 - Generated assets (`assetBase`, probes.ts:8; `cssBody`, probes.ts:177; `printCssBody`, probes.ts:283;
   `jsBody`, probes.ts:294; `workerBody`, probes.ts:581; `disallowedAssetBase`, probes.ts:720;
@@ -218,7 +218,7 @@ Actors:
   server.ts:1012) with a 1-hour TTL solely to test sub-request cookie persistence; incoming
   `ua-tracer-trace` cookies are never reused to attach new visits to old traces.
 - On probe sub-requests, `cookieSent` (server.ts:656) records only a boolean (`cookie` header
-  contains `ua-tracer-trace=<id>`) via `logHit` (storage.ts:976) — raw cookie values are never stored,
+  contains `ua-tracer-trace=<id>`) via `logHit` (storage.ts:985) — raw cookie values are never stored,
   and `Cookie` stays redacted (`SENSITIVE_HEADER_NAME`, storage.ts:6-7).
 
 ### 4.6 POST bodies & arbitrary request headers / reserved evidence namespace
@@ -227,15 +227,15 @@ Actors:
   through `readBoundedBody` (server.ts:415), rejecting >32 KiB payloads with `413` (`payloadTooLarge`,
   server.ts:453) before parsing. `boundTiming` (server.ts:500) projects timing entries and
   `parseAgentFormPayload` (server.ts:583) projects form fields onto bounded schemas.
-- Request headers enter trace/hit records solely through `clientHeaders` (storage.ts:62), redacting
+- Request headers enter trace/hit records solely through `clientHeaders` (storage.ts:71), redacting
   credentials (`SENSITIVE_HEADER_NAME`, storage.ts:6-7) and stripping reserved prefixes `x-report-*`,
-  `x-timing-*`, and `x-payload-*` (`SYNTHETIC_HEADER_PREFIXES`, storage.ts:31; `isSyntheticHeaderName`,
-  storage.ts:33). `withEvidence` (storage.ts:961) re-applies `clientHeaders` at persistence inside
-  `logHit` (storage.ts:976), admitting annotations only via `EVIDENCE_KEYS` (storage.ts:42).
+  `x-timing-*`, and `x-payload-*` (`SYNTHETIC_HEADER_PREFIXES`, storage.ts:40; `isSyntheticHeaderName`,
+  storage.ts:42). `withEvidence` (storage.ts:970) re-applies `clientHeaders` at persistence inside
+  `logHit` (storage.ts:985), admitting annotations only via `EVIDENCE_KEYS` (storage.ts:51).
 - Public JSON APIs (`handleApiTrace`, server.ts:1325; `handleApiTraces`, server.ts:1373) strip internal
-  `secret` values and re-run `redactHeaders` (storage.ts:9). Header values cap at `MAX_HEADER_VALUE_CHARS`
-  (storage.ts:587) and records stay under `MAX_RECORD_BYTES` (storage.ts:583) via `storeRecordAlone`
-  (storage.ts:911).
+  `secret` values and re-run `redactHeaders` (storage.ts:18). Header values cap at `MAX_HEADER_VALUE_CHARS`
+  (storage.ts:596) and records stay under `MAX_RECORD_BYTES` (storage.ts:592) via `storeRecordAlone`
+  (storage.ts:920).
 
 ### 4.7 Unknown-404 security recon sensor (`security_probes`)
 
@@ -266,8 +266,8 @@ Actors:
 - Bot CIDRs fetch solely from pinned URLs in `BOT_RANGE_SOURCES` (bot-verification.ts:11-80) with
   `BOT_RANGE_FETCH_TIMEOUT_MS` (bot-verification.ts:98), cached for `BOT_RANGES_TTL_MS`
   (bot-verification.ts:97) via `getBotRanges` (bot-verification.ts:216). Failures fail closed.
-- Hit counts update atomically in D1 `db.batch` via `commitHit` (storage.ts:827); listing and rollup
-  queries are strictly bounded (`recentTraces`, storage.ts:1185; `searchTracesByUa`, storage.ts:1198;
+- Hit counts update atomically in D1 `db.batch` via `commitHit` (storage.ts:836); listing and rollup
+  queries are strictly bounded (`recentTraces`, storage.ts:1194; `searchTracesByUa`, storage.ts:1207;
   `crawlerCapabilityMatrix`, reports.ts:499; `botSpoofingReport`, reports.ts:529; `dailyActivitySeries`,
   reports.ts:596; `protocolAndNetworkBreakdown`, reports.ts:671; `mediaEnvironmentBreakdown`,
   reports.ts:1532; `recentSecurityProbes`, security-probes.ts:338; `securityProbeSummary`,
@@ -289,9 +289,12 @@ Actors:
   changes.ts:985), and double opt-in confirmation (`confirmSubscription`, changes.ts:1415) without
   revealing or downgrading already-active email subscriptions.
 - **Private test links** (`test-links.ts`): `POST /api/test-links` bounds bodies to 2 KiB, caps creation
-  per hashed peer IP per hour, strips control characters from labels and escapes them on output. Visit
-  ids and view tokens are random (12 and 24 bytes); results pages are `no-store` and `noindex`, and an
-  unknown, malformed or expired token gets a 404. The grouped traces stay ordinary public traces.
+  per hashed peer IP per hour inside the INSERT itself (so concurrent requests cannot overshoot it),
+  strips control characters from labels and escapes them on output. Visit ids and view tokens are
+  random (12 and 24 bytes); results pages are `no-store`, `noindex` and `no-referrer`, and an unknown,
+  malformed or expired token gets a 404. The grouped traces stay ordinary public traces, but
+  `redactHeaders` masks the `?l=` visit id in every stored and served header value (Referer, CSP
+  report document URLs), so a public trace cannot reveal its private grouping.
 - **Webhook SSRF & circuit breaking**: `validateWebhookUrl` (changes.ts:974) builds on
   `isSafePublicHttpsUrl` (signals.ts:306) and also refuses `uatracer.com` and `*.workers.dev` to block
   self-recursion. Both verification pings and alert deliveries disable redirects (`redirect: "error"`),
@@ -314,10 +317,10 @@ does the same shape recur at the next ingress?"**
 | Verdict falsehood on missing/IPv6 peers | IPv6 or unknown peer mislabelled spoofed | IPv4 + IPv6 normalization & fail-closed `unverifiable` (`classifyBot`, bot-verification.ts:267) |
 | Web Bot Auth SSRF / forged agent | Unvalidated `Signature-Agent` URL fetching internal hosts | `isSafePublicHttpsUrl` (signals.ts:306) + fail-closed Ed25519 `verifyWebBotAuth` (signals.ts:522) |
 | Webhook SSRF / alert spam | Unchecked webhook URLs or spoofed UAs triggering subscriber blasts | `validateWebhookUrl` (changes.ts:974) + live 2xx ping + HMAC `signWebhookPayload` (changes.ts:1029) + verified-only `detectCapabilityChanges` (changes.ts:618) |
-| Reserved evidence spoofed from wire | Client sending reserved `x-*` headers | `SYNTHETIC_HEADER_PREFIXES` (storage.ts:31) stripped in `clientHeaders` (storage.ts:62) and `withEvidence` (storage.ts:961) |
+| Reserved evidence spoofed from wire | Client sending reserved `x-*` headers | `SYNTHETIC_HEADER_PREFIXES` (storage.ts:40) stripped in `clientHeaders` (storage.ts:71) and `withEvidence` (storage.ts:970) |
 | Stored XSS / SVG / CSV / XML injection | Unescaped strings in HTML/SVG/CSV/Atom | `escapeHtml` (views.ts:86); `CANONICAL_ORIGIN` (views.ts:130); `csvCell` (reports.ts:726); `changesAtomXml` (changes.ts:895) |
-| Credential disclosure in headers/APIs | `Cookie` / `Authorization` / `secret` exposed | `redactHeaders` (storage.ts:9) on write + read; `handleApiTrace` strips secret (server.ts:1325) |
-| Concurrent hit count loss | Async read-modify-write drops | Atomic `commitHit` (storage.ts:828) + hourly `runRepairPass` (crons.ts:56) |
+| Credential disclosure in headers/APIs | `Cookie` / `Authorization` / `secret` exposed | `redactHeaders` (storage.ts:18) on write + read; `handleApiTrace` strips secret (server.ts:1325) |
+| Concurrent hit count loss | Async read-modify-write drops | Atomic `commitHit` (storage.ts:837) + hourly `runRepairPass` (crons.ts:56) |
 | Security headers missing on throws/404s | Bare 500s or edge-cached responses missing CSP | `securityHeaders` (server.ts:201-216) in `handler` (skipped only on immutable `101` WS upgrade, server.ts:2477) and `edgeCached` (server.ts:365) |
 
 ## 6. Security invariants for auditors
@@ -326,8 +329,8 @@ does the same shape recur at the next ingress?"**
   (server.ts:162), never `clientIp` forwarding headers. `runBackfillVerified` (backfill-verified.ts:55)
   never promotes claimed provenance (`storedIpSource`, backfill-verified.ts:32).
 - **I2 — Reserved evidence namespace.** `x-report-*`, `x-timing-*`, and `x-payload-*` cannot enter
-  from wire headers (`clientHeaders`, storage.ts:62; `withEvidence`, storage.ts:961); annotations come
-  only from `EVIDENCE_KEYS` (storage.ts:42).
+  from wire headers (`clientHeaders`, storage.ts:71; `withEvidence`, storage.ts:970); annotations come
+  only from `EVIDENCE_KEYS` (storage.ts:51).
 - **I3 — Escape HTML/SVG/XML & neutralize CSV.** All untrusted strings go through `escapeHtml`
   (views.ts:86) in HTML/SVG cards (`traceOgSvg`, views.ts:3777; `agentOgSvg`, views.ts:3875;
   `changesPageHtml`, views.ts:4054), `escapeXml` in `changesAtomXml` (changes.ts:895), and CSV
@@ -336,16 +339,16 @@ does the same shape recur at the next ingress?"**
   `/r-disallowed/` return indistinguishable 404s via `storedSecret` (server.ts:661-670);
   `handleApiTrace` (server.ts:1325) strips the secret.
 - **I5 — Bounded writes & deduped recon.** Record sizes, POST bodies, and unknown-404 paths are
-  bounded before D1 insertion (`MAX_RECORD_BYTES`, storage.ts:583; `readBoundedBody`, server.ts:415;
+  bounded before D1 insertion (`MAX_RECORD_BYTES`, storage.ts:592; `readBoundedBody`, server.ts:415;
   `logSecurityProbe`, security-probes.ts:235), and recon writes collapse via `UNIQUE (hour_bucket`
   (migrations/0001_initial.sql:94).
 - **I6 — Fail-closed verdicts & Web Bot Auth.** Missing peer IPs, network errors, and invalid
   signatures never yield verified status (`getBotRanges`, bot-verification.ts:216; `verifyWebBotAuth`,
   signals.ts:522).
 - **I7 — Credential redaction everywhere.** Sensitive headers are redacted on ingest (`clientHeaders`,
-  storage.ts:62), recon capture (`logSecurityProbe`, security-probes.ts:235), and output
-  (`redactHeaders`, storage.ts:9); `cookieSent` (server.ts:656) never records cookie values.
-- **I8 — Probe durability & rollups.** `commitHit` (storage.ts:828) updates hit rows and counters
+  storage.ts:71), recon capture (`logSecurityProbe`, security-probes.ts:235), and output
+  (`redactHeaders`, storage.ts:18); `cookieSent` (server.ts:656) never records cookie values.
+- **I8 — Probe durability & rollups.** `commitHit` (storage.ts:837) updates hit rows and counters
   atomically, and `runRepairPass` (crons.ts:56) reconciles counts, refreshes `daily_trace_rollups`
   (migrations/0002_rollups_and_signals.sql:4) and `daily_security_rollups`
   (migrations/0002_rollups_and_signals.sql:16), and expires old probes.

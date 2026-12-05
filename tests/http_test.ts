@@ -1545,7 +1545,7 @@ describe("http", () => {
       connInfo("198.51.100.21"),
     );
     expect(visit.status).toBe(200);
-    const { id: linkedTrace } = traceBaseFromHtml(await visit.text());
+    const { id: linkedTrace, secret: linkedSecret } = traceBaseFromHtml(await visit.text());
     // A plain homepage visit and a visit with a made-up link id are not grouped.
     await handler(
       req("/", { headers: { "user-agent": "Other/1.0" } }),
@@ -1570,7 +1570,23 @@ describe("http", () => {
     expect(html).toContain("my &lt;agent&gt; v1");
     expect(html).toContain(`href="/trace/${linkedTrace}"`);
     expect(html).toContain("noindex");
+    expect(html).toContain('<meta name="referrer" content="no-referrer">');
 
+    // A probe sub-request whose Referer is the linked homepage keeps the link id out of the trace.
+    const linkId = new URL(link.visitUrl).searchParams.get("l") as string;
+    await handler(
+      req(`/r/${linkedTrace}/${linkedSecret}/style.css`, {
+        headers: { "user-agent": agentUa, referer: `https://uatracer.com/?l=${linkId}` },
+      }),
+      testEnv(),
+      connInfo("198.51.100.21"),
+    );
+    const traceApi = await (await handler(req(`/api/trace/${linkedTrace}`), testEnv())).text();
+    expect(traceApi).toContain("?l=[redacted]");
+    expect(traceApi).not.toContain(linkId);
+
+    expect((await handler(req("/links/%"), testEnv())).status).toBe(404);
+    expect((await handler(req("/api/links/%E0%A4"), testEnv())).status).toBe(404);
     expect((await handler(req("/links/not-a-real-token-123456"), testEnv())).status).toBe(404);
     expect((await handler(req("/api/links/not-a-real-token-123456"), testEnv())).status).toBe(404);
     expect((await handler(req("/links"), testEnv())).status).toBe(200);
@@ -1589,6 +1605,9 @@ describe("http", () => {
       );
     expect((await post("   ")).status).toBe(400);
     for (let i = 0; i < 10; i++) expect((await post(`run ${i}`)).status).toBe(201);
+    // Concurrent requests can't overshoot the cap: the check is part of the INSERT.
+    const burst = await Promise.all([post("race a"), post("race b"), post("race c")]);
+    expect(burst.map((r) => r.status)).toEqual([429, 429, 429]);
     const limited = await post("one too many");
     expect(limited.status).toBe(429);
     expect(await limited.text()).toContain("Too many test links");

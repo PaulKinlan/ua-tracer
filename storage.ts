@@ -6,11 +6,20 @@ import type { BotVerification } from "./bot-verification.ts";
 const SENSITIVE_HEADER_NAME =
   /(?:^|[-_])(?:authorization|auth|cookie2?|set-cookie|api[-_]?key|apikey|token|secret|credential|password|passwd|jwt|session)(?:$|[-_])/i;
 
+// A private test link visit lands on `/?l={linkId}`, so that id shows up in same-origin Referer
+// headers and CSP report document URLs. The id would let a reader of the public trace find the
+// private grouping, so it is masked in every stored or served header value.
+const TEST_LINK_PARAM = /([?&]l=)[A-Za-z0-9_-]{16,64}/g;
+
+export function redactTestLinkParam(value: string): string {
+  return value.replace(TEST_LINK_PARAM, "$1[redacted]");
+}
+
 export function redactHeaders(headers: Record<string, string>): Record<string, string> {
   return Object.fromEntries(
     Object.entries(headers).map(([name, value]) => [
       name,
-      SENSITIVE_HEADER_NAME.test(name) ? "[redacted]" : value,
+      SENSITIVE_HEADER_NAME.test(name) ? "[redacted]" : redactTestLinkParam(String(value)),
     ]),
   );
 }

@@ -2621,8 +2621,13 @@ async function handleTestLinks(
   }
 
   const isApi = path.startsWith("/api/links/");
-  const token = decodeURIComponent(path.slice(isApi ? "/api/links/".length : "/links/".length));
-  const results = await testLinkResults(db, token);
+  let token: string;
+  try {
+    token = decodeURIComponent(path.slice(isApi ? "/api/links/".length : "/links/".length));
+  } catch {
+    token = ""; // malformed escape: same answer as an unknown link
+  }
+  const results = token ? await testLinkResults(db, token) : null;
   if (!results) {
     return isApi
       ? json({ ok: false, message: "Unknown or expired test link." }, 404)

@@ -92,19 +92,6 @@ export async function createTestLink(
   if (!label) return { ok: false, status: 400, message: "Give the link a label." };
   await ensureTestLinkSchema(db);
   const ipHash = await hashPeerIp(input.peerIp);
-  if (ipHash) {
-    const row = await db
-      .prepare("SELECT COUNT(*) AS c FROM test_links WHERE ip_hash = ? AND created_at >= ?")
-      .bind(ipHash, now - 60 * 60 * 1000)
-      .first<{ c: number }>();
-    if (Number(row?.c ?? 0) >= TEST_LINK_MAX_PER_IP_HOUR) {
-      return {
-        ok: false,
-        status: 429,
-        message: "Too many test links from this address. Try again in an hour.",
-      };
-    }
-  }
   // Expired links (and their trace mapping) are removed a few at a time as new ones are created.
   const expired = await db
     .prepare("SELECT id FROM test_links WHERE expires_at < ? LIMIT 20")
@@ -123,12 +110,35 @@ export async function createTestLink(
     createdAt: now,
     expiresAt: now + TEST_LINK_TTL_MS,
   };
-  await db
+  // The per-address cap is checked inside the INSERT, so concurrent requests can't all pass a
+  // separate count and overshoot it.
+  const res = await db
     .prepare(
-      "INSERT INTO test_links (id, view_token, label, created_at, expires_at, ip_hash) VALUES (?, ?, ?, ?, ?, ?)",
+      `INSERT INTO test_links (id, view_token, label, created_at, expires_at, ip_hash)
+       SELECT ?, ?, ?, ?, ?, ?
+       WHERE ? IS NULL
+          OR (SELECT COUNT(*) FROM test_links WHERE ip_hash = ? AND created_at >= ?) < ?`,
     )
-    .bind(link.id, link.viewToken, link.label, link.createdAt, link.expiresAt, ipHash)
+    .bind(
+      link.id,
+      link.viewToken,
+      link.label,
+      link.createdAt,
+      link.expiresAt,
+      ipHash,
+      ipHash,
+      ipHash,
+      now - 60 * 60 * 1000,
+      TEST_LINK_MAX_PER_IP_HOUR,
+    )
     .run();
+  if (!res.meta?.changes) {
+    return {
+      ok: false,
+      status: 429,
+      message: "Too many test links from this address. Try again in an hour.",
+    };
+  }
   return { ok: true, link };
 }
 
@@ -347,7 +357,8 @@ ${table}`;
     `${r.link.label} · test link · ua-tracer`,
     body,
     "/links",
-    '<meta name="robots" content="noindex, nofollow">',
+    // The page URL holds the view token: never send it on as a Referer.
+    '<meta name="robots" content="noindex, nofollow"><meta name="referrer" content="no-referrer">',
     build,
   );
 }

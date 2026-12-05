@@ -16,6 +16,7 @@ import {
 import { beforeEach, describe, expect, test } from "vitest";
 import worker, {
   boundTiming,
+  edgeCacheKeyUrl,
   handler,
   type HitRecord,
   MAX_PROBE_BODY_BYTES,
@@ -1359,6 +1360,103 @@ describe("http", () => {
         testEnv(),
       );
       expect(oversizedSub.status).toBe(413);
+    } finally {
+      if (origCaches === undefined) {
+        delete (globalThis as Record<string, unknown>).caches;
+      } else {
+        (globalThis as Record<string, unknown>).caches = origCaches;
+      }
+    }
+  });
+
+  test("edgeCacheKeyUrl keeps only listed, non-empty params in sorted order plus the build tag", () => {
+    const keys = ["ua", "p", "country"] as const;
+    const a = edgeCacheKeyUrl(
+      "https://uatracer.com/traces?p=2&junk=1&ua=Bot&country=&utm_source=x#frag",
+      "v1",
+      keys,
+    );
+    const b = edgeCacheKeyUrl("https://uatracer.com/traces?ua=Bot&p=2", "v1", keys);
+    expect(a).toBe("https://uatracer.com/traces?p=2&ua=Bot&__v=v1");
+    expect(b).toBe(a);
+    expect(edgeCacheKeyUrl("https://uatracer.com/traces?ua=Other&p=2", "v1", keys)).not.toBe(a);
+    // Without keyParams the full query string still forms the key, as before.
+    expect(edgeCacheKeyUrl("https://uatracer.com/reports?window=7d", "v2")).toBe(
+      "https://uatracer.com/reports?window=7d&__v=v2",
+    );
+  });
+
+  test("/traces, list APIs and homepage stats are served from the edge cache instead of D1", async () => {
+    const origCaches = (globalThis as Record<string, unknown>).caches;
+    const store = new Map<string, Response>();
+    const hits: string[] = [];
+    try {
+      (globalThis as Record<string, unknown>).caches = {
+        default: {
+          async match(key: Request) {
+            const entry = store.get(key.url);
+            if (!entry) return undefined;
+            hits.push(new URL(key.url).pathname);
+            return entry.clone();
+          },
+          async put(key: Request, value: Response) {
+            store.set(key.url, value.clone());
+          },
+        },
+      };
+
+      await mint("FirstBot/1.0");
+      const first = await handler(req("/traces"), testEnv());
+      expect(first.status).toBe(200);
+      expect(first.headers.get("cache-control")).toContain("public, max-age=120");
+      expect(first.headers.get("pragma")).toBeNull();
+      expect(await first.text()).toContain("FirstBot/1.0");
+
+      // A new trace lands in D1, but a cache hit (even with junk params) serves the cached page.
+      await seedTrace(
+        testDb(),
+        {
+          id: "laterTrace01",
+          ts: Date.now(),
+          ua: "LaterBot/2.0",
+          ip: IP,
+          method: "GET",
+          headers: {},
+        },
+        {
+          id: "laterTrace01",
+          ts: Date.now(),
+          ua: "LaterBot/2.0",
+          ip: IP,
+          assetCount: 0,
+          jsRan: false,
+          kinds: [],
+        },
+      );
+      const cached = await handler(req("/traces?utm_source=crawler"), testEnv());
+      expect(cached.status).toBe(200);
+      expect(await cached.text()).not.toContain("LaterBot/2.0");
+      expect(hits).toContain("/traces");
+
+      const api = await handler(req("/api/traces?ua=FirstBot"), testEnv());
+      expect(api.headers.get("cache-control")).toContain("public, max-age=60");
+      await handler(req("/api/traces?ua=FirstBot&junk=1"), testEnv());
+      expect(hits).toContain("/api/traces");
+
+      const sec = await handler(req("/api/security-probes"), testEnv());
+      expect(sec.status).toBe(200);
+      await handler(req("/api/security-probes"), testEnv());
+      expect(hits).toContain("/api/security-probes");
+
+      // The homepage is never cached itself: each visit mints a distinct trace, but the shared
+      // recent list and UA leaderboard come from cached data on the second visit.
+      const home1 = await mint("HomeBot/1.0");
+      const home2 = await mint("HomeBot/1.0");
+      expect(home1.id).not.toBe(home2.id);
+      expect(home2.res.headers.get("cache-control")).toContain("no-store");
+      expect(hits).toContain("/__edge-data/home-recent");
+      expect(hits).toContain("/__edge-data/home-ua-aggregate");
+      expect(await getTrace(testDb(), home2.id)).not.toBeNull();
     } finally {
       if (origCaches === undefined) {
         delete (globalThis as Record<string, unknown>).caches;

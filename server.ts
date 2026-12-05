@@ -12,6 +12,13 @@ import {
 } from "./changes.ts";
 import { securityProbeSummarySnapshot, tracesTotal, uaLeaderboard } from "./snapshots.ts";
 import { robotsScorecard, robotsScorecardHtml } from "./robots-scorecard.ts";
+import {
+  listSpoofAlerts,
+  SPOOF_TOPIC,
+  setSubscriptionTopics,
+  spoofAlertsAtomXml,
+  spoofAlertsPageHtml,
+} from "./spoof-alerts.ts";
 import { handleScheduledRepair, repairHealth } from "./crons.ts";
 import {
   assetBase,
@@ -1939,6 +1946,7 @@ async function handleApiSubscriptions(
   let channel = "";
   let target = "";
   let botFilter: string | string[] | undefined;
+  let spoofTopic = false;
 
   if (ct.includes("application/json")) {
     try {
@@ -1949,6 +1957,8 @@ async function handleApiSubscriptions(
         if (typeof parsed.botFilter === "string" || Array.isArray(parsed.botFilter)) {
           botFilter = parsed.botFilter as string | string[];
         }
+        const topics = parsed.topics;
+        spoofTopic = Array.isArray(topics) && topics.includes(SPOOF_TOPIC);
       }
     } catch {
       return new Response(JSON.stringify({ ok: false, message: "Invalid JSON body." }), {
@@ -1961,6 +1971,7 @@ async function handleApiSubscriptions(
     channel = params.get("channel") ?? "";
     target = params.get("target") ?? "";
     botFilter = params.get("botFilter") ?? undefined;
+    spoofTopic = params.getAll("topics").includes(SPOOF_TOPIC);
   }
 
   const result = await createSubscription(
@@ -1972,6 +1983,9 @@ async function handleApiSubscriptions(
       origin: CANONICAL_ORIGIN,
     },
   );
+  if (result.ok && spoofTopic && result.subscriptionId) {
+    await setSubscriptionTopics(env.DB, result.subscriptionId, ["changes", SPOOF_TOPIC]);
+  }
 
   if (wantsJson) {
     return new Response(JSON.stringify(result), {
@@ -2083,6 +2097,9 @@ function allowedMethodsFor(path: string): string[] | null {
     path === "/api/drift" ||
     path === "/robots-scorecard" ||
     path === "/api/robots-scorecard" ||
+    path === "/spoofing" ||
+    path === "/spoofing.xml" ||
+    path === "/api/spoofing-alerts" ||
     path === "/api/changes" ||
     path === "/api/security-probes"
   ) {
@@ -2152,6 +2169,7 @@ async function buildSitemap(db: D1Database, origin: string): Promise<string> {
   urls.push({ loc: `${origin}/changes.xml`, priority: "0.6", lastmod: now });
   urls.push({ loc: `${origin}/drift.xml`, priority: "0.6", lastmod: now });
   urls.push({ loc: `${origin}/robots-scorecard`, priority: "0.7", lastmod: now });
+  urls.push({ loc: `${origin}/spoofing`, priority: "0.7", lastmod: now });
   urls.push({ loc: `${origin}/compare`, priority: "0.7", lastmod: now });
   urls.push({ loc: `${origin}/security`, priority: "0.7", lastmod: now });
   urls.push({ loc: `${origin}/about`, priority: "0.7", lastmod: now });
@@ -2394,6 +2412,9 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
   if (path === "/robots-scorecard" || path === "/api/robots-scorecard") {
     return await handleRobotsScorecard(req, env.DB, build, cacheVersion);
   }
+  if (path === "/spoofing" || path === "/spoofing.xml" || path === "/api/spoofing-alerts") {
+    return await handleSpoofing(req, env.DB, build, cacheVersion);
+  }
   if (path === "/api/changes") {
     return await handleApiChanges(req, env.DB, cacheVersion);
   }
@@ -2540,6 +2561,36 @@ async function handleRobotsScorecard(
   );
 }
 
+async function handleSpoofing(
+  req: Request,
+  db: D1Database,
+  build?: BuildInfo,
+  cacheVersion?: string,
+): Promise<Response> {
+  return edgeCached(
+    req,
+    300,
+    async () => {
+      const path = new URL(req.url).pathname;
+      const alerts = await listSpoofAlerts(db, { limit: path === "/spoofing" ? 100 : 50 });
+      if (path === "/api/spoofing-alerts") {
+        return new Response(JSON.stringify({ alerts }), {
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (path === "/spoofing.xml") {
+        return new Response(spoofAlertsAtomXml(alerts, CANONICAL_ORIGIN), {
+          headers: { "content-type": "application/atom+xml; charset=utf-8" },
+        });
+      }
+      return new Response(spoofAlertsPageHtml(alerts, build), {
+        headers: { "content-type": "text/html; charset=utf-8" },
+      });
+    },
+    cacheVersion,
+  );
+}
+
 function llmsTxtBody(origin: string): string {
   return [
     "# ua-tracer",
@@ -2554,6 +2605,8 @@ function llmsTxtBody(origin: string): string {
     `- Bot Drift Watchlist (Atom 1.0): ${origin}/drift.xml`,
     `- robots.txt compliance scorecard: ${origin}/robots-scorecard`,
     `- robots.txt compliance scorecard (JSON): ${origin}/api/robots-scorecard`,
+    `- Bot spoofing alerts: ${origin}/spoofing`,
+    `- Bot spoofing alerts (Atom 1.0): ${origin}/spoofing.xml`,
     `- Verified Bot Capability Changes: ${origin}/changes`,
     `- Verified Bot Capability Changes (Atom 1.0): ${origin}/changes.xml`,
     `- Capability Changes JSON API: ${origin}/api/changes`,

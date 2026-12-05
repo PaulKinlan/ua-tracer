@@ -23,6 +23,13 @@ import {
   V2_PROBE_INTRODUCED_AT_MS,
 } from "../changes.ts";
 import { handler } from "../server.ts";
+import {
+  detectSpoofAlerts,
+  dispatchSpoofAlerts,
+  listSpoofAlerts,
+  resetSpoofSchemaFlag,
+  SPOOF_MIN_TRACES,
+} from "../spoof-alerts.ts";
 import { type AssetKind, seedTrace } from "../storage.ts";
 import { clearDb, connInfo, countTable, req, testDb, testEnv, withMockFetch } from "./testenv.ts";
 
@@ -728,5 +735,119 @@ describe("changes", () => {
     // Unsubscribing directly works cleanly too
     const token = created.unsubscribeUrl.split("/").pop()!;
     expect(await unsubscribeByToken(testDb(), token)).toBe(true);
+  });
+
+  describe("spoofing alerts", () => {
+    async function seedSpoof(
+      id: string,
+      ts: number,
+      asn: number,
+      ip: string,
+      kinds: AssetKind[] = [],
+    ) {
+      const verified = { bot: "Googlebot", status: "unverified" as const, note: "no CIDR match" };
+      const ua = "Mozilla/5.0 (compatible; Googlebot/2.1)";
+      const cf = { asn, asOrg: `Net ${asn}`, country: "NL" };
+      await seedTrace(
+        testDb(),
+        { id, ts, ua, ip, ipSource: "peer", method: "GET", headers: {}, verified, cf },
+        { id, ts, ua, ip, assetCount: kinds.length, jsRan: false, kinds, verified, cf },
+      );
+    }
+
+    test("detects a (bot, ASN) burst once per cooldown and delivers only to spoofing subscribers", async () => {
+      for (let i = 0; i < SPOOF_MIN_TRACES; i++) {
+        await seedSpoof(
+          `s-${i}`,
+          NOW - (i + 1) * 60_000,
+          64500,
+          `203.0.113.${i % 2}`,
+          i === 0 ? ["robots-disallowed"] : [],
+        );
+      }
+      // Below threshold on another network, and outside the 24h window.
+      await seedSpoof("o-1", NOW - 60_000, 64501, "198.51.100.1");
+      await seedSpoof("old-1", NOW - 2 * DAY_MS, 64501, "198.51.100.1");
+      // Verified traffic never alerts.
+      await seedVerifiedBotTrace({ id: "v-1", ts: NOW - 60_000, status: "verified" });
+
+      expect((await detectSpoofAlerts(testDb(), { now: NOW })).inserted).toBe(1);
+      expect((await detectSpoofAlerts(testDb(), { now: NOW + 3_600_000 })).inserted).toBe(0);
+      const [alert] = await listSpoofAlerts(testDb());
+      expect(alert).toMatchObject({
+        botName: "Googlebot",
+        familySlug: "googlebot",
+        asn: 64500,
+        traces: SPOOF_MIN_TRACES,
+        distinctIps: 2,
+        trapTraces: 1,
+        topCountry: "NL",
+      });
+      expect(alert.summary).toContain("AS64500 (Net 64500)");
+
+      // Two webhook subscribers; only one opts into spoofing alerts.
+      const ok = () => Promise.resolve(new Response(null, { status: 204 }));
+      const subscribe = (target: string, topics?: string[]) =>
+        withMockFetch(ok, () =>
+          handler(
+            req("/api/subscriptions", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ channel: "webhook", target, ...(topics ? { topics } : {}) }),
+            }),
+            testEnv(),
+            connInfo("198.51.100.7"),
+          ),
+        );
+      const withTopic = (await (
+        await subscribe("https://hooks.slack.com/services/T0/B0/SPOOF", ["spoofing"])
+      ).json()) as { signingSecret: string };
+      expect((await subscribe("https://hooks.slack.com/services/T0/B0/PLAIN")).status).toBe(201);
+
+      const posts: Array<{ url: string; headers: Headers; body: string }> = [];
+      const res = await dispatchSpoofAlerts(testDb(), {
+        now: NOW,
+        fetchImpl: async (input, init) => {
+          posts.push({
+            url: String(input),
+            headers: new Headers(init?.headers),
+            body: String(init?.body),
+          });
+          return new Response(null, { status: 204 });
+        },
+      });
+      expect(res).toMatchObject({ alertsProcessed: 1, webhooksSent: 1, failures: 0 });
+      expect(posts).toHaveLength(1);
+      expect(posts[0].url).toContain("/SPOOF");
+      expect(posts[0].headers.get("x-uatracer-event")).toBe("spoofing.alerts");
+      const ts = Number(posts[0].headers.get("x-uatracer-timestamp"));
+      expect(posts[0].headers.get("x-uatracer-signature")).toBe(
+        await signWebhookPayload(withTopic.signingSecret, ts, posts[0].body),
+      );
+      const payload = JSON.parse(posts[0].body);
+      expect(payload.alerts[0]).toMatchObject({ asn: 64500, bot_name: "Googlebot" });
+
+      // Delivered alerts are not sent again.
+      const again = await dispatchSpoofAlerts(testDb(), { now: NOW + 1, fetchImpl: ok });
+      expect(again.alertsProcessed).toBe(0);
+
+      const xml = await (await handler(req("/spoofing.xml"), testEnv())).text();
+      expect(xml).toContain("<title>Googlebot spoofed from AS64500 Net 64500</title>");
+      const api = (await (await handler(req("/api/spoofing-alerts"), testEnv())).json()) as {
+        alerts: unknown[];
+      };
+      expect(api.alerts).toHaveLength(1);
+      const html = await (await handler(req("/spoofing"), testEnv())).text();
+      expect(html).toContain("Bot spoofing alerts");
+      expect(html).toContain('href="/trace/s-0"');
+    });
+
+    test("pages render before the spoof_alerts table exists", async () => {
+      await testDb().prepare("DROP TABLE IF EXISTS spoof_alerts").run();
+      resetSpoofSchemaFlag();
+      expect(await listSpoofAlerts(testDb())).toEqual([]);
+      expect((await handler(req("/spoofing"), testEnv())).status).toBe(200);
+      expect((await detectSpoofAlerts(testDb(), { now: NOW })).inserted).toBe(0);
+    });
   });
 });

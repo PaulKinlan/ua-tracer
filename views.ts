@@ -523,6 +523,7 @@ function quickLinks(opts: { currentId?: string; origin?: string; build?: BuildIn
       ${pill("/reports", "chart", "Reports & matrix")}
       ${pill("/changes", "health", "Capability changes")}
       ${pill("/robots-scorecard", "bot", "robots.txt scorecard")}
+      ${pill("/spoofing", "shield", "Spoofing alerts")}
       ${pill("/compare", "chart", "Compare agents")}
       ${pill("/security", "shield", "Security dashboard")}
       ${pill("/traces#by-user-agent", "bot", "By user agent")}
@@ -629,6 +630,7 @@ export function pageShell(
 <link rel="canonical" href="${CANONICAL_ORIGIN}${escapeHtml(canonicalPath)}">
 <link rel="alternate" type="application/atom+xml" title="ua-tracer Verified Bot Capability Changes" href="/changes.xml">
 <link rel="alternate" type="application/atom+xml" title="ua-tracer Bot Drift Watchlist" href="/drift.xml">
+<link rel="alternate" type="application/atom+xml" title="ua-tracer Bot Spoofing Alerts" href="/spoofing.xml">
 <style>${INLINE_STYLE}</style>
 ${extraHead}
 </head>
@@ -646,7 +648,7 @@ ${extraHead}
 </header>
 ${body}
 <footer>
-  <p>ua-tracer &middot; <a href="/reports">reports</a> &middot; <a href="/changes">changes</a> &middot; <a href="/robots-scorecard">robots.txt scorecard</a> &middot; <a href="/traces">traces</a> &middot; <a href="/compare">compare</a> &middot; <a href="/security">security</a> &middot; <a href="/about">about</a> &middot; <a href="/api/health">health</a> &middot; <a href="https://paul.kinlan.me">paul.kinlan.me</a> &middot; <a href="https://aifoc.us">aifoc.us</a> &middot; <a href="${REPO_URL}">source on GitHub</a></p>
+  <p>ua-tracer &middot; <a href="/reports">reports</a> &middot; <a href="/changes">changes</a> &middot; <a href="/robots-scorecard">robots.txt scorecard</a> &middot; <a href="/spoofing">spoofing alerts</a> &middot; <a href="/traces">traces</a> &middot; <a href="/compare">compare</a> &middot; <a href="/security">security</a> &middot; <a href="/about">about</a> &middot; <a href="/api/health">health</a> &middot; <a href="https://paul.kinlan.me">paul.kinlan.me</a> &middot; <a href="https://aifoc.us">aifoc.us</a> &middot; <a href="${REPO_URL}">source on GitHub</a></p>
   <p class="observatory-spine">Web Platform Observatory: <a href="https://chromestatuslite.com">ChromeStatusLite</a> &middot; <a href="https://timetostable.com">Time to Stable</a> &middot; <a href="https://iwanttouse.com">iwanttouse.com</a> &middot; <a href="https://gendn.dev">gendn</a> &middot; <a href="https://chrome-platform-showcase.com">Chrome Platform Showcase</a></p>${buildMetaLine}
 </footer>
 </main>
@@ -4232,6 +4234,7 @@ ${warmupHtml}
         <label>Filter to bot family
           <select name="botFilter">${selectOptions}</select>
         </label>
+        <label><input type="checkbox" name="topics" value="spoofing"> Also send <a href="/spoofing">bot spoofing alerts</a></label>
         <button type="submit">Send confirmation email</button>
       </form>
       ${emailNotice}
@@ -4246,6 +4249,7 @@ ${warmupHtml}
         <label>Filter to bot family
           <select name="botFilter">${selectOptions}</select>
         </label>
+        <label><input type="checkbox" name="topics" value="spoofing"> Also send <a href="/spoofing">bot spoofing alerts</a></label>
         <button type="submit">Verify &amp; activate webhook</button>
       </form>
       <p class="sub-note">Verified immediately with a signed <code>subscription.verify</code> POST (must return HTTP 2xx). Subsequent alerts include an HMAC-SHA256 <code>X-UATracer-Signature</code> header.</p>

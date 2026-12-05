@@ -806,7 +806,13 @@ function traceRows(traces: TraceStats[]): string {
 const REQ_TABLE_HEAD =
   "<thead><tr><th scope='col'>Timestamp</th><th scope='col'>User Agent</th><th scope='col'>Assets</th></tr></thead>";
 
-function pager(page: number, total: number, size: number, href: (p: number) => string): string {
+function pager(
+  page: number,
+  total: number,
+  size: number,
+  href: (p: number) => string,
+  totalIsLowerBound = false,
+): string {
   const pages = Math.max(1, Math.ceil(total / size));
   if (pages <= 1) return "";
   const prev =
@@ -817,7 +823,7 @@ function pager(page: number, total: number, size: number, href: (p: number) => s
       : `<span class="muted">next →</span>`;
   const start = total === 0 ? 0 : page * size + 1;
   const end = Math.min(total, (page + 1) * size);
-  return `<div class="pager">${prev}<span class="muted">${start}–${end} of ${total}</span>${next}</div>`;
+  return `<div class="pager">${prev}<span class="muted">${start}–${end} of ${total}${totalIsLowerBound ? "+" : ""}</span>${next}</div>`;
 }
 
 const UA_PAGE_SIZE = 25;
@@ -833,11 +839,16 @@ interface HomepageOpts {
   uaGroups: Map<string, { count: number; jsRan: number }>;
   uaFilter: string;
   totalTraces: number;
+  /** Distinct user agents overall, when `uaGroups` holds only the busiest ones. */
+  distinctUas?: number;
+  /** Traces that ran JS overall, when `uaGroups` holds only the busiest user agents. */
+  totalJsRan?: number;
   build?: BuildInfo;
 }
 
 export function homepageHtml(opts: HomepageOpts): string {
   const { id, origin, secret, traces, uaGroups, uaFilter, totalTraces, build } = opts;
+  const distinctUas = opts.distinctUas ?? uaGroups.size;
   const base = assetBase(id, secret);
   const disallowedBase = base.replace(/^\/r\//, "/r-disallowed/");
   const probeHead = `
@@ -915,13 +926,14 @@ ${REQ_TABLE_HEAD}
 <tbody>${uaRows}</tbody>
 </table></div>${
         uaEntries.length > shownUas.length
-          ? `<p class="see-all"><a href="/traces#by-user-agent">View all ${uaEntries.length} user agents →</a></p>`
+          ? `<p class="see-all"><a href="/traces#by-user-agent">View all ${distinctUas} user agents →</a></p>`
           : ""
       }`
     : `<p class="empty">No user agents seen yet.</p>`;
 
   let totalJsRan = 0;
   for (const g of uaGroups.values()) totalJsRan += g.jsRan;
+  if (opts.totalJsRan !== undefined) totalJsRan = opts.totalJsRan;
   const jsPct = totalTraces > 0 ? Math.round((totalJsRan / totalTraces) * 100) : 0;
   const recentVerified = traces.filter((t) => t.verified?.status === "verified").length;
   const fourthKpi =
@@ -994,7 +1006,7 @@ ${REQ_TABLE_HEAD}
   </div>
   <div class="kpi-card">
     <span class="kpi-label">Distinct user agents</span>
-    <span class="kpi-val">${uaGroups.size.toLocaleString()}</span>
+    <span class="kpi-val">${distinctUas.toLocaleString()}</span>
     <span class="muted" style="font-size:0.8em"><a href="/traces#by-user-agent">Full directory →</a></span>
   </div>
   <div class="kpi-card">
@@ -1058,7 +1070,7 @@ ${table}
 
 <div class="section-head">
   <h2>Top user agents</h2>
-  <a class="see-all" href="/traces#by-user-agent">View all ${uaEntries.length.toLocaleString()} user agents →</a>
+  <a class="see-all" href="/traces#by-user-agent">View all ${distinctUas.toLocaleString()} user agents →</a>
 </div>
 <p>Highest-volume user agents across all ${totalTraces.toLocaleString()} homepage requests. Click any agent to filter its traces.</p>
 ${uaSummary}
@@ -1222,6 +1234,10 @@ interface TracesOpts {
   probes: ProbeRecord[];
   pathEntries: readonly (readonly [string, { count: number; uas: number }])[];
   totalFiltered?: number;
+  /** `totalFiltered` stopped at the count cap; more traces match. */
+  totalFilteredCapped?: boolean;
+  /** Distinct user agents overall, when `uaEntries` holds only the busiest ones. */
+  distinctUas?: number;
   filters?: TracesFilterState;
   securityProbes?: SecurityProbeRecord[];
   securitySummary?: SecurityProbeSummary;
@@ -1242,6 +1258,7 @@ export function tracesPageHtml(opts: TracesOpts): string {
     probes,
     pathEntries,
     totalFiltered,
+    totalFilteredCapped = false,
     filters = {},
     securityProbes = [],
     securitySummary,
@@ -1280,8 +1297,12 @@ export function tracesPageHtml(opts: TracesOpts): string {
 ${REQ_TABLE_HEAD}
 <tbody>${rows}</tbody>
 </table></div>
-${pager(reqPage, totalCount, REQ_PAGE_SIZE, (p) =>
-  tracesUrl(uaFilter, jsOnly, uaPage, p, filters, pathFilter),
+${pager(
+  reqPage,
+  totalCount,
+  REQ_PAGE_SIZE,
+  (p) => tracesUrl(uaFilter, jsOnly, uaPage, p, filters, pathFilter),
+  totalFilteredCapped,
 )}`
       : `<p class="empty">${
           hasTraceFilters
@@ -1503,7 +1524,7 @@ ${filterBar}
 ${table}
 
 <h2 id="by-user-agent">By user agent</h2>
-<p>Running counts across all ${totalTraces} homepage requests (${uaEntries.length} distinct
+<p>Running counts across all ${totalTraces} homepage requests (${opts.distinctUas ?? uaEntries.length} distinct
 agents). Click one to set the filter above.</p>
 ${uaSummary}
 

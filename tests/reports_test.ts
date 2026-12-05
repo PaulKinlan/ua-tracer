@@ -22,6 +22,15 @@ import {
 } from "../reports.ts";
 import { classifySecurityProbe, logSecurityProbe } from "../security-probes.ts";
 import { handler } from "../server.ts";
+import {
+  readThroughSnapshot,
+  refreshStatsSnapshots,
+  SNAPSHOT_MAX_AGE_MS,
+  securityProbeSummarySnapshot,
+  tracesTotal,
+  UA_LEADERBOARD_LIMIT,
+  uaLeaderboard,
+} from "../snapshots.ts";
 import { logHit, logProbe, seedTrace } from "../storage.ts";
 import {
   clearDb,
@@ -199,6 +208,91 @@ describe("reports", () => {
       baseTs + 3000,
     );
   }
+
+  test("queryTraces caps filtered counts, refuses deep offsets, and takes the unfiltered total from a cheap source", async () => {
+    const db = testDb();
+    await seedCorpus();
+    const all = await queryTraces(db, {});
+    expect(all.total).toBeGreaterThan(2);
+    expect(all.totalCapped).toBeUndefined();
+
+    const capped = await queryTraces(db, { limit: 1 }, { countCap: 2 });
+    expect(capped.total).toBe(2);
+    expect(capped.totalCapped).toBe(true);
+    expect(capped.traces).toHaveLength(1);
+
+    const deep = await queryTraces(db, { limit: 1, offset: 2 }, { countCap: 2 });
+    expect(deep.traces).toEqual([]);
+
+    let calls = 0;
+    const hinted = await queryTraces(
+      db,
+      {},
+      {
+        unfilteredTotal: async () => {
+          calls++;
+          return 7;
+        },
+      },
+    );
+    expect(calls).toBe(1);
+    expect(hinted.total).toBe(7);
+    // A filtered query never uses the unfiltered source.
+    await queryTraces(db, { jsOnly: true }, { unfilteredTotal: async () => ++calls });
+    expect(calls).toBe(1);
+  });
+
+  test("stats snapshots are read as one row until stale, then recomputed", async () => {
+    const db = testDb();
+    let computed = 0;
+    const compute = async () => ({ n: ++computed });
+    const t0 = 1_700_000_000_000;
+    expect(await readThroughSnapshot(db, "k", compute, { now: t0 })).toEqual({ n: 1 });
+    expect(await readThroughSnapshot(db, "k", compute, { now: t0 + 1000 })).toEqual({ n: 1 });
+    expect(
+      await readThroughSnapshot(db, "k", compute, { now: t0 + SNAPSHOT_MAX_AGE_MS + 1 }),
+    ).toEqual({ n: 2 });
+    expect(computed).toBe(2);
+  });
+
+  test("uaLeaderboard keeps only the busiest UAs but exact totals; cron refresh warms every snapshot", async () => {
+    const db = testDb();
+    const n = UA_LEADERBOARD_LIMIT + 5;
+    const stmts = [];
+    for (let i = 0; i < n; i++) {
+      stmts.push(
+        db
+          .prepare("INSERT INTO ua_aggregates (norm_ua, ua, count, js_ran) VALUES (?, ?, ?, ?)")
+          .bind(`ua-${i}`, `Agent-${i}`, i + 1, i % 2),
+      );
+    }
+    await db.batch(stmts);
+    const board = await uaLeaderboard(db);
+    expect(board.entries).toHaveLength(UA_LEADERBOARD_LIMIT);
+    expect(board.entries[0][0]).toBe(`Agent-${n - 1}`);
+    expect(board.distinct).toBe(n);
+    expect(board.total).toBe((n * (n + 1)) / 2);
+    expect(board.jsRanTotal).toBe(Math.floor(n / 2));
+
+    await seedCorpus();
+    const written = await refreshStatsSnapshots(db);
+    expect(written).toBeGreaterThanOrEqual(6);
+    const rows = await db
+      .prepare("SELECT key FROM stats_snapshots ORDER BY key")
+      .all<{ key: string }>();
+    expect(rows.results.map((r) => r.key)).toEqual([
+      "security-summary:24h",
+      "security-summary:30d",
+      "security-summary:7d",
+      "security-summary:all",
+      "traces-total",
+      "ua-leaderboard",
+    ]);
+    const live = await db.prepare("SELECT COUNT(*) AS c FROM traces").first<{ c: number }>();
+    expect(await tracesTotal(db)).toBe(Number(live?.c));
+    const summary = await securityProbeSummarySnapshot(db, "all");
+    expect(summary).toHaveProperty("totalHits");
+  });
 
   test("queryTraces supports multi-dimensional SQL filters and pagination", async () => {
     await seedCorpus();

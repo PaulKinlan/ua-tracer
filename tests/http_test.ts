@@ -1460,7 +1460,7 @@ describe("http", () => {
       expect(home1.id).not.toBe(home2.id);
       expect(home2.res.headers.get("cache-control")).toContain("no-store");
       expect(hits).toContain("/__edge-data/home-recent");
-      expect(hits).toContain("/__edge-data/home-ua-aggregate");
+      expect(hits).toContain("/__edge-data/home-ua-leaderboard");
       expect(await getTrace(testDb(), home2.id)).not.toBeNull();
     } finally {
       if (origCaches === undefined) {

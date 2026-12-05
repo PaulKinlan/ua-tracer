@@ -136,6 +136,12 @@ map_one() {
         tests/http_test.ts \
         tests/storage_behaviour_test.ts
       ;;
+    snapshots.ts)
+      printf '%s\n' \
+        tests/reports_test.ts \
+        tests/cron_test.ts \
+        tests/http_test.ts
+      ;;
     security-probes.ts)
       printf '%s\n' \
         tests/security_probes_test.ts \

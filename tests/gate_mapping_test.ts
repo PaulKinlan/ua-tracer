@@ -832,22 +832,33 @@ describe("gate_mapping", () => {
     const clean = await auditCitations(base, readSource);
     expect(clean.failures).toEqual([]);
 
+    // Anchor the mutations on the citations as they stand, so a line shift in server.ts only
+    // needs THREAT_MODEL.md re-derived, not this test.
+    const peerLine = Number(base.match(/\(`trustedPeerIp`, server\.ts:(\d+)\)/)?.[1]);
+    const [, rhStart, rhEnd] = base.match(/\(`repairHealth`, server\.ts:(\d+)-(\d+)\)/) ?? [];
+    expect(peerLine).toBeGreaterThan(0);
+    expect(Number(rhEnd) - Number(rhStart)).toBeGreaterThan(5);
+    const peerRef = `(\`trustedPeerIp\`, server.ts:${peerLine})`;
+    const repairRef = `(\`repairHealth\`, server.ts:${rhStart}-${rhEnd})`;
+    const farLine = peerLine + 100;
+    const narrowed = `${Number(rhStart) + 5}-${rhEnd}`;
+
     const cases: { name: string; from: string; to: string; expect: RegExp }[] = [
       {
         name: "wrong line far from the named symbol",
-        from: "(`trustedPeerIp`, server.ts:152)",
-        to: "(`trustedPeerIp`, server.ts:274)",
-        expect: /cites server\.ts:274 for `trustedPeerIp`/,
+        from: peerRef,
+        to: `(\`trustedPeerIp\`, server.ts:${farLine})`,
+        expect: new RegExp(`cites server\\.ts:${farLine} for \`trustedPeerIp\``),
       },
       {
         name: "wrong file that does not exist",
-        from: "(`trustedPeerIp`, server.ts:152)",
+        from: peerRef,
         to: "(`trustedPeerIp`, servre.ts:152)",
         expect: /cites servre\.ts:152, but servre\.ts does not exist/,
       },
       {
         name: "wrong existing file where named symbol is absent",
-        from: "(`trustedPeerIp`, server.ts:152)",
+        from: peerRef,
         to: "(`trustedPeerIp`, bot-verification.ts:152)",
         expect: /cites bot-verification\.ts:152, but nothing it names is on that line/,
       },
@@ -859,15 +870,15 @@ describe("gate_mapping", () => {
       },
       {
         name: "range narrowed to single line leaving symbol outside slack",
-        from: "(`repairHealth`, server.ts:2243-2258)",
-        to: "(`repairHealth`, server.ts:2258)",
-        expect: /cites server\.ts:2258 for `repairHealth`/,
+        from: repairRef,
+        to: `(\`repairHealth\`, server.ts:${rhEnd})`,
+        expect: new RegExp(`cites server\\.ts:${rhEnd} for \`repairHealth\``),
       },
       {
         name: "range narrowed so symbol sits outside explicit range",
-        from: "(`repairHealth`, server.ts:2243-2258)",
-        to: "(`repairHealth`, server.ts:2248-2258)",
-        expect: /cites server\.ts:2248-2258 for `repairHealth`/,
+        from: repairRef,
+        to: `(\`repairHealth\`, server.ts:${narrowed})`,
+        expect: new RegExp(`cites server\\.ts:${narrowed} for \`repairHealth\``),
       },
     ];
 

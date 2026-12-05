@@ -69,10 +69,31 @@ export interface TraceQueryFilters {
   offset?: number;
 }
 
+/**
+ * Filtered trace counts stop at this many rows, so a broad filter reads at most this many index
+ * entries instead of the whole table. Paging past it is refused for the same reason.
+ */
+export const TRACE_COUNT_CAP = 10_000;
+
+export interface TraceQueryResult {
+  traces: TraceStats[];
+  /** Matching traces, or `TRACE_COUNT_CAP` when `totalCapped` is set. */
+  total: number;
+  /** True when more than `TRACE_COUNT_CAP` traces match and `total` is a lower bound. */
+  totalCapped?: boolean;
+}
+
 export async function queryTraces(
   db: D1Database,
   filters: TraceQueryFilters,
-): Promise<{ traces: TraceStats[]; total: number }> {
+  opts: {
+    /** Cheap source for the unfiltered total (e.g. a snapshot), instead of `COUNT(*)`. */
+    unfilteredTotal?: () => Promise<number>;
+    /** Override `TRACE_COUNT_CAP` (tests). */
+    countCap?: number;
+  } = {},
+): Promise<TraceQueryResult> {
+  const countCap = Math.max(1, opts.countCap ?? TRACE_COUNT_CAP);
   const limit = Math.min(Math.max(1, filters.limit ?? 50), 200);
   const offset = Math.max(0, filters.offset ?? 0);
   const where: string[] = [];
@@ -133,12 +154,31 @@ export async function queryTraces(
   }
 
   const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
-  const countRow = await db
-    .prepare(`SELECT COUNT(*) AS total FROM traces ${whereSql}`)
-    .bind(...params)
-    .first<{ total: number }>();
-  const total = Number(countRow?.total ?? 0);
+  let total: number;
+  let totalCapped = false;
+  // A snapshot total of 0 may predate the first traces, so it falls through to a bounded count.
+  const hinted = where.length === 0 && opts.unfilteredTotal ? await opts.unfilteredTotal() : 0;
+  if (hinted > 0) {
+    total = hinted;
+    if (total > countCap) {
+      total = countCap;
+      totalCapped = true;
+    }
+  } else {
+    const countRow = await db
+      .prepare(
+        `SELECT COUNT(*) AS total FROM (SELECT 1 FROM traces ${whereSql} LIMIT ${countCap + 1})`,
+      )
+      .bind(...params)
+      .first<{ total: number }>();
+    total = Number(countRow?.total ?? 0);
+    if (total > countCap) {
+      total = countCap;
+      totalCapped = true;
+    }
+  }
   if (total === 0) return { traces: [], total: 0 };
+  if (offset >= countCap) return { traces: [], total, ...(totalCapped ? { totalCapped } : {}) };
 
   const rows = await db
     .prepare(
@@ -154,6 +194,7 @@ export async function queryTraces(
   return {
     traces: rows.results.map(traceStatsFromRow),
     total,
+    ...(totalCapped ? { totalCapped } : {}),
   };
 }
 

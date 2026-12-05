@@ -65,6 +65,7 @@ const TABLES = [
   "repair_status",
   "daily_trace_rollups",
   "daily_security_rollups",
+  "stats_snapshots",
   "change_deliveries",
   "change_subscriptions",
   "capability_changes",

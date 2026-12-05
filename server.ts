@@ -10,6 +10,7 @@ import {
   TRACKED_CHANGE_KINDS,
   unsubscribeByToken,
 } from "./changes.ts";
+import { securityProbeSummarySnapshot, tracesTotal, uaLeaderboard } from "./snapshots.ts";
 import { handleScheduledRepair, repairHealth } from "./crons.ts";
 import {
   assetBase,
@@ -60,7 +61,6 @@ import {
   type SecurityProbeCategory,
   securityProbeCampaigns,
   securityProbeHourlySeries,
-  securityProbeSummary,
   securityProbesToCsv,
 } from "./security-probes.ts";
 import { detectTraceAnomalies, parseWebBotAuth, verifyWebBotAuth } from "./signals.ts";
@@ -85,7 +85,6 @@ import {
   shortId,
   type TraceRecord,
   type TraceStats,
-  uaAggregate,
 } from "./storage.ts";
 import {
   aboutPageHtml,
@@ -1072,9 +1071,9 @@ async function handleHomepage(
     ),
     edgeCachedData(
       dataOrigin,
-      "home-ua-aggregate",
+      "home-ua-leaderboard",
       HOME_DATA_TTL_SEC,
-      () => uaAggregate(db),
+      () => uaLeaderboard(db),
       cacheVersion,
     ),
     uaFilter
@@ -1137,6 +1136,8 @@ async function handleHomepage(
       uaGroups,
       uaFilter,
       totalTraces: totalTracesAll,
+      distinctUas: aggResult.distinct,
+      totalJsRan: aggResult.jsRanTotal,
       build,
     }),
     { headers: noStore(reportHeaders) },
@@ -1196,23 +1197,27 @@ async function renderTraces(req: Request, db: D1Database, build?: BuildInfo): Pr
 
   const [allTraces, aggResult, queried, allProbes, secProbes, secSummary] = await Promise.all([
     recentTraces(db, 200),
-    uaAggregate(db),
-    queryTraces(db, {
-      ua: uaFilter || undefined,
-      jsOnly,
-      verified: verified || undefined,
-      bot: bot || undefined,
-      kind: kind || undefined,
-      asn: asnNum,
-      country: country || undefined,
-      proto: proto || undefined,
-      sinceMs,
-      limit: 50,
-      offset: reqPage * 50,
-    }),
+    uaLeaderboard(db),
+    queryTraces(
+      db,
+      {
+        ua: uaFilter || undefined,
+        jsOnly,
+        verified: verified || undefined,
+        bot: bot || undefined,
+        kind: kind || undefined,
+        asn: asnNum,
+        country: country || undefined,
+        proto: proto || undefined,
+        sinceMs,
+        limit: 50,
+        offset: reqPage * 50,
+      },
+      { unfilteredTotal: () => tracesTotal(db) },
+    ),
     recentProbes(db, 400),
     recentSecurityProbes(db, { category: secCat || undefined, limit: 100 }),
-    securityProbeSummary(db),
+    securityProbeSummarySnapshot(db, "all"),
   ]);
 
   const { entries: uaEntriesAll, total: totalTracesAll } = aggResult;
@@ -1246,6 +1251,8 @@ async function renderTraces(req: Request, db: D1Database, build?: BuildInfo): Pr
     tracesPageHtml({
       traces: queried.traces,
       totalFiltered: queried.total,
+      totalFilteredCapped: queried.totalCapped,
+      distinctUas: uaFilter ? undefined : aggResult.distinct,
       allTraces,
       uaEntries,
       uaFilter,
@@ -1385,19 +1392,23 @@ async function renderApiTraces(req: Request, db: D1Database): Promise<Response> 
   const offset = Math.max(0, parseInt(url.searchParams.get("offset") ?? "0", 10) || 0);
   const format = url.searchParams.get("format");
 
-  const result = await queryTraces(db, {
-    ua,
-    jsOnly,
-    verified,
-    bot,
-    kind,
-    asn,
-    country,
-    proto,
-    sinceMs,
-    limit,
-    offset,
-  });
+  const result = await queryTraces(
+    db,
+    {
+      ua,
+      jsOnly,
+      verified,
+      bot,
+      kind,
+      asn,
+      country,
+      proto,
+      sinceMs,
+      limit,
+      offset,
+    },
+    { unfilteredTotal: () => tracesTotal(db) },
+  );
 
   if (format === "csv") {
     return new Response(tracesToCsv(result.traces), {
@@ -1409,7 +1420,13 @@ async function renderApiTraces(req: Request, db: D1Database): Promise<Response> 
   }
 
   return new Response(
-    JSON.stringify({ total: result.total, limit, offset, traces: result.traces }),
+    JSON.stringify({
+      total: result.total,
+      ...(result.totalCapped ? { totalCapped: true } : {}),
+      limit,
+      offset,
+      traces: result.traces,
+    }),
     { headers: noStore({ "content-type": "application/json" }) },
   );
 }
@@ -1443,12 +1460,12 @@ async function fetchStatsSnapshot(db: D1Database, url: URL) {
 
   const [agg, matrix, spoofing, series, network, secSummary, cohorts, asnBreakdown, mediaEnv] =
     await Promise.all([
-      uaAggregate(db),
+      uaLeaderboard(db),
       crawlerCapabilityMatrix(db, { sinceMs, groupBy, filter, hideEmpty }),
       botSpoofingReport(db, { sinceMs }),
       dailyActivitySeries(db, { days }),
       protocolAndNetworkBreakdown(db, { sinceMs }),
-      securityProbeSummary(db, { sinceMs }),
+      securityProbeSummarySnapshot(db, win),
       cohortDailySeries(db, { days }),
       asnSpoofingBreakdown(db, { sinceMs }),
       mediaEnvironmentBreakdown(db, { sinceMs }),
@@ -1522,7 +1539,7 @@ async function handleApiStats(
           window: s.win,
           totalTraces: s.mediaEnv.totalTraces,
           allTimeTraces: s.agg.total,
-          distinctUas: s.agg.entries.length,
+          distinctUas: s.agg.distinct,
           groupBy: s.groupBy,
           filter: s.filter,
           hideEmpty: s.hideEmpty,
@@ -1582,7 +1599,7 @@ async function renderApiSecurityProbes(req: Request, db: D1Database): Promise<Re
   const format = url.searchParams.get("format");
 
   const [summary, probes, hourly, campaigns] = await Promise.all([
-    securityProbeSummary(db, { sinceMs }),
+    securityProbeSummarySnapshot(db, winRaw ? win : "all"),
     recentSecurityProbes(db, { category, asn, sinceMs, limit }),
     securityProbeHourlySeries(db, { sinceMs, hours }),
     securityProbeCampaigns(db, { sinceMs, limit: 30 }),
@@ -1619,7 +1636,7 @@ async function handleSecurity(
       const category = parseSecurityCategoryParam(url.searchParams.get("category")?.trim() ?? null);
 
       const [summary, probes, hourly, campaigns] = await Promise.all([
-        securityProbeSummary(db, { sinceMs }),
+        securityProbeSummarySnapshot(db, win),
         recentSecurityProbes(db, { category, sinceMs, limit: 100 }),
         securityProbeHourlySeries(db, { sinceMs, hours }),
         securityProbeCampaigns(db, { sinceMs, limit: 30 }),

@@ -1,6 +1,7 @@
 // Hourly scheduled maintenance pass on Cloudflare Workers Cron Triggers:
 // repairs settled trace stats, prunes expired unsolicited & security probes,
 // records run evidence in D1, and drives /api/health's `repair` status.
+import { refreshStatsSnapshots } from "./snapshots.ts";
 import { type BackfillResult, runBackfill } from "./backfill.ts";
 import {
   detectCapabilityChanges,
@@ -70,6 +71,11 @@ export async function runRepairPass(
     const result = await (opts.backfill ?? ((d: D1Database) => runBackfill(d)))(db);
     const tsNow = now();
     const rollups = await refreshDailyRollups(db, tsNow);
+    try {
+      await refreshStatsSnapshots(db, tsNow);
+    } catch (err) {
+      log(`[cron] stats snapshot refresh failed: ${bounded(err)}`);
+    }
     const prunedProbes = await pruneExpiredProbes(db, tsNow);
     const prunedSecurityProbes = await pruneExpiredSecurityProbes(db, tsNow);
     const historical = await scanHistoricalChangesIfNeeded(db, tsNow);

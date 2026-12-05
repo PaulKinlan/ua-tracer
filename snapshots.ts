@@ -33,8 +33,17 @@ export async function readThroughSnapshot<T>(
       .prepare("SELECT json, computed_at FROM stats_snapshots WHERE key = ?")
       .bind(key)
       .first<{ json: string; computed_at: number }>();
-    if (row && now - Number(row.computed_at) < maxAgeMs) {
-      return JSON.parse(row.json) as T;
+    if (row) {
+      const previous = JSON.parse(row.json) as T;
+      if (now - Number(row.computed_at) < maxAgeMs) return previous;
+      // Stale: claim the refresh by moving computed_at forward only if no other reader has.
+      // Readers that lose the claim (or arrive while it runs) keep serving the previous value,
+      // so a stale snapshot triggers one recomputation rather than a burst of full scans.
+      const claim = await db
+        .prepare("UPDATE stats_snapshots SET computed_at = ? WHERE key = ? AND computed_at = ?")
+        .bind(now, key, row.computed_at)
+        .run();
+      if (Number(claim.meta?.changes ?? 0) !== 1) return previous;
     }
   } catch {
     // Missing table or bad JSON: fall through to a live computation.

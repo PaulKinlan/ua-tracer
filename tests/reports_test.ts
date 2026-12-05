@@ -237,6 +237,9 @@ describe("reports", () => {
     );
     expect(calls).toBe(1);
     expect(hinted.total).toBe(7);
+    // A snapshot that still says 0 is rechecked with a bounded live count.
+    const zero = await queryTraces(db, {}, { unfilteredTotal: async () => 0 });
+    expect(zero.total).toBe(all.total);
     // A filtered query never uses the unfiltered source.
     await queryTraces(db, { jsOnly: true }, { unfilteredTotal: async () => ++calls });
     expect(calls).toBe(1);
@@ -271,6 +274,18 @@ describe("reports", () => {
       await readThroughSnapshot(db, "k", compute, { now: t0 + SNAPSHOT_MAX_AGE_MS + 1 }),
     ).toEqual({ n: 2 });
     expect(computed).toBe(2);
+
+    // Once stale, only the reader that claims the refresh recomputes; one that arrives while
+    // the claim stands keeps the previous value instead of scanning again.
+    const t1 = t0 + 2 * SNAPSHOT_MAX_AGE_MS + 2;
+    const [a, b] = await Promise.all([
+      readThroughSnapshot(db, "k", compute, { now: t1 }),
+      readThroughSnapshot(db, "k", async () => ({ n: -1 }), { now: t1 }),
+    ]);
+    expect([a, b]).toContainEqual({ n: 3 });
+    expect([a, b]).toContainEqual({ n: 2 });
+    expect([a, b]).not.toContainEqual({ n: -1 });
+    expect(computed).toBe(3);
   });
 
   test("uaLeaderboard keeps only the busiest UAs but exact totals; cron refresh warms every snapshot", async () => {

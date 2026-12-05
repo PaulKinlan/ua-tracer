@@ -156,8 +156,10 @@ export async function queryTraces(
   const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
   let total: number;
   let totalCapped = false;
-  if (where.length === 0 && opts.unfilteredTotal) {
-    total = await opts.unfilteredTotal();
+  // A snapshot total of 0 may predate the first traces, so it falls through to a bounded count.
+  const hinted = where.length === 0 && opts.unfilteredTotal ? await opts.unfilteredTotal() : 0;
+  if (hinted > 0) {
+    total = hinted;
     if (total > countCap) {
       total = countCap;
       totalCapped = true;

@@ -125,6 +125,8 @@ const BIOME_FMT_EXTENSIONS = [
   ".css",
   ".graphql",
   ".gql",
+  ".yml",
+  ".yaml",
 ];
 const isFmtable = (f: string) =>
   f !== "package-lock.json" && BIOME_FMT_EXTENSIONS.some((e) => f.endsWith(e));
@@ -215,7 +217,10 @@ function paragraphs(linesArr: string[]): { text: string; lineAt: number[] }[] {
     lineAt = [];
   };
   linesArr.forEach((line, n) => {
-    if (!line.trim()) return flush();
+    if (!line.trim()) {
+      flush();
+      return;
+    }
     if (text.length) {
       text.push(" ");
       lineAt.push(n);

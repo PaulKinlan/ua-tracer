@@ -1,5 +1,5 @@
 {
-  "$schema": "https://biomejs.dev/schemas/2.0.6/schema.json",
+  "$schema": "https://biomejs.dev/schemas/2.6.9/schema.json",
   "vcs": {
     "enabled": true,
     "clientKind": "git",
@@ -16,7 +16,8 @@
       "!**/package-lock.json",
       "!**/migrations",
       "!**/.beads",
-      "!**/.dolt"
+      "!**/.dolt",
+      "!**/*.md"
     ]
   },
   "formatter": {
@@ -28,7 +29,7 @@
   "linter": {
     "enabled": true,
     "rules": {
-      "recommended": true,
+      "preset": "recommended",
       "style": {
         "useNodejsImportProtocol": "error"
       },

@@ -63,11 +63,13 @@ using the trusted edge connection IP (`CF-Connecting-IP` in Workers, **never** c
 
 - **verified** — UA claims bot X and the trusted IP falls inside X's published IPv4 or IPv6 CIDR.
 - **unverified** — UA claims bot X, ranges exist for that IP family, and the IP is outside them.
-- **unverifiable** — operator publishes no ranges (`ChatGPT-User`), ranges for that address family
-  are not published/unavailable, or no trusted peer address was recorded.
+- **unverifiable** — ua-tracer checks no range feed for that bot (`facebookexternalhit`,
+  `Slackbot`, `CCBot`, `Bytespider`), ranges for that address family are not published/unavailable,
+  or no trusted peer address was recorded.
 
-Verified operators: **Googlebot, GPTBot, OAI-SearchBot, Bingbot, ClaudeBot / Claude-User /
-Claude-SearchBot, Applebot, PerplexityBot, and Perplexity-User**.
+Verified operators (13 published range feeds): **Googlebot, GPTBot, OAI-SearchBot, ChatGPT-User,
+Bingbot, ClaudeBot / Claude-User / Claude-SearchBot, Applebot, PerplexityBot, Perplexity-User,
+MistralAI-User, DuckDuckBot, DuckAssistBot, and AhrefsBot**.
 
 Crawlers that document a reverse-DNS domain instead of IP ranges (**YandexBot**, **Baiduspider**,
 **Yahoo! Slurp**) are checked by forward-confirmed reverse DNS: the IP's PTR name must end in the

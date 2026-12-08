@@ -1889,11 +1889,11 @@ describe("reports", () => {
         method: "GET",
         headers: {},
       });
-      // Twitterbot shares Slackbot's family but is not a scorecard bot: its robots.txt request is ignored.
+      // WhatsApp is not a scorecard bot: its robots.txt request is ignored.
       await logProbe(
         testDb(),
         "/robots.txt",
-        req("/robots.txt", { headers: { "user-agent": "Twitterbot/1.0" } }),
+        req("/robots.txt", { headers: { "user-agent": "WhatsApp/2.23" } }),
         "1.2.3.4",
         undefined,
         now - DAY,
@@ -2135,5 +2135,157 @@ describe("reports", () => {
       };
       expect(json.bots).toHaveLength(1);
     });
+
+    test("expands to 58 features, uses horizontal sticky headers, supports ?add= without mutating cache", async () => {
+      expect(CAPABILITY_FEATURES.length).toBe(58);
+      for (const originalKey of [
+        "css",
+        "css-bg",
+        "css-import",
+        "font",
+        "img",
+        "lazy-img",
+        "noscript-img",
+        "shadow-img",
+        "iframe-img",
+        "js-ran",
+        "module-ran",
+        "fetch-ran",
+        "wasm-ran",
+        "worker-ran",
+        "web-bot-auth",
+        "robots",
+        "media-trap",
+      ]) {
+        expect(
+          CAPABILITY_FEATURES.some((f) => f.key === originalKey),
+          originalKey,
+        ).toBe(true);
+      }
+
+      await seed("g1", "Googlebot/2.1", "Googlebot", "verified", ["css"]);
+      for (let i = 0; i < 3; i++) {
+        await seedTrace(
+          testDb(),
+          {
+            id: `chr-${i}`,
+            secret: "s",
+            ts: now - i * 1000,
+            ua: "Mozilla/5.0 (Macintosh; Intel Mac OS X) Chrome/131.0.0.0 Safari/537.36",
+            ip: "198.51.100.1",
+            method: "GET",
+            headers: {},
+          },
+          {
+            id: `chr-${i}`,
+            ts: now - i * 1000,
+            ua: "Mozilla/5.0 (Macintosh; Intel Mac OS X) Chrome/131.0.0.0 Safari/537.36",
+            ip: "198.51.100.1",
+            assetCount: 2,
+            jsRan: true,
+            kinds: ["css", "js-ran"],
+            verified: null,
+          },
+        );
+      }
+      for (let i = 0; i < 3; i++) {
+        await seedTrace(
+          testDb(),
+          {
+            id: `cc-${i}`,
+            secret: "s",
+            ts: now - i * 1000,
+            ua: "CustomCrawler/2.0",
+            ip: "198.51.100.2",
+            method: "GET",
+            headers: {},
+          },
+          {
+            id: `cc-${i}`,
+            ts: now - i * 1000,
+            ua: "CustomCrawler/2.0",
+            ip: "198.51.100.2",
+            assetCount: 1,
+            jsRan: false,
+            kinds: ["css"],
+            verified: null,
+          },
+        );
+      }
+
+      const defaultRes = await handler(req("/capabilities"), testEnv());
+      const defaultHtml = await defaultRes.text();
+      expect(defaultHtml).not.toContain("writing-mode: vertical-rl");
+      expect(defaultHtml).not.toContain("rotate(180deg)");
+      expect(defaultHtml).toContain('id="add-your-bot"');
+      expect(defaultHtml).toContain('name="add_ua"');
+
+      const addUrl =
+        "/capabilities?add=chrome&add=twitterbot&add=ua:CustomCrawler&add=ua:<script>alert(1)</script>&add=gptbot&add=claude&add=bingbot&add=perplexity";
+      const addRes = await handler(req(addUrl), testEnv());
+      const addHtml = await addRes.text();
+      expect(addHtml).toContain("Chrome");
+      expect(addHtml).toContain("CustomCrawler");
+      expect(addHtml).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+      expect(addHtml).not.toContain("<script>alert(1)</script>");
+
+      const addJson = (await (
+        await handler(
+          req(
+            "/api/capabilities?add=chrome&add=ua:CustomCrawler&add=twitterbot&add=firefox&add=safari&add=edge&add=curl",
+          ),
+          testEnv(),
+        )
+      ).json()) as { bots: Array<{ familySlug: string; added?: boolean }> };
+      const addedCols = addJson.bots.filter((b) => b.added);
+      expect(addedCols).toHaveLength(6);
+
+      // Base cached snapshot was NOT mutated by ?add= queries.
+      const baseJson = (await (await handler(req("/api/capabilities"), testEnv())).json()) as {
+        bots: Array<{ familySlug: string; added?: boolean }>;
+      };
+      expect(baseJson.bots.every((b) => !b.added)).toBe(true);
+    });
+  });
+
+  test("agentProfileReport finds older Applebot traces beyond the latest 3,000 rows without pulling Chrome into Safari", async () => {
+    const db = testDb();
+    const baseTs = Date.now() - 10 * 86_400_000;
+    const stmts: D1PreparedStatement[] = [];
+    for (let i = 0; i < 3; i++) {
+      stmts.push(
+        db
+          .prepare(
+            `INSERT INTO traces (id, secret, ts, ua, norm_ua, ip, method, verified_json, verified_status, bot_name, asset_count, js_ran, kinds_json, headers_json)
+             VALUES (?, 's', ?, 'Applebot/0.1', 'applebot/0.1', '17.241.208.1', 'GET', ?, 'verified', 'Applebot', 1, 0, '["css"]', '{}')`,
+          )
+          .bind(
+            `app-${i}`,
+            baseTs + i * 1000,
+            JSON.stringify({ bot: "Applebot", status: "verified", note: "ok" }),
+          ),
+      );
+    }
+    const fillerTs = Date.now() - 10_000;
+    for (let i = 0; i < 3050; i++) {
+      stmts.push(
+        db
+          .prepare(
+            `INSERT INTO traces (id, secret, ts, ua, norm_ua, ip, method, asset_count, js_ran, kinds_json, headers_json)
+             VALUES (?, 's', ?, 'Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36', 'mozilla/5.0 chrome/131.0.0.0 safari/537.36', '198.51.100.1', 'GET', 0, 0, '[]', '{}')`,
+          )
+          .bind(`fill-${i}`, fillerTs + i),
+      );
+    }
+    await db.batch(stmts);
+
+    const apple = await agentProfileReport(db, "applebot");
+    expect(apple?.total).toBe(3);
+
+    const applePage = await (await handler(req("/agent/applebot?window=all"), testEnv())).text();
+    expect(applePage).toContain(">3<");
+
+    const safari = await agentProfileReport(db, "safari");
+    expect(safari?.total).toBe(0);
   });
 });

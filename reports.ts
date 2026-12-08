@@ -10,6 +10,7 @@ import {
   type CohortDailyPoint,
   type CompareAgentsReport,
   classifyAgentFamily,
+  familyQueryHints,
   MAX_TRACE_UA_CHARS,
   type MediaEnvironmentBreakdown,
   type MediaEnvironmentFamilyRow,
@@ -802,8 +803,97 @@ type ProfileTraceRow = Parameters<typeof traceStatsFromRow>[0] & {
   verified_status: string | null;
 };
 
+const PROFILE_COLS = `id, ts, ua, ip, verified_json, bot_name, verified_status,
+              asset_count, js_ran, kinds_json,
+              asn, as_org, country, colo, http_protocol, tls_version, tls_cipher, rtt_ms,
+              web_bot_auth_json, anomaly_flags_json`;
+
+async function loadFamilyProfileRows(
+  db: D1Database,
+  slug: string,
+  hasSince: boolean,
+  sinceMs: number | undefined,
+  limit: number,
+): Promise<ProfileTraceRow[]> {
+  const hints = familyQueryHints(slug);
+  if (hints.botNames.length === 0 && hints.uaTokens.length === 0) {
+    const whereSql = hasSince ? "WHERE ts >= ?" : "";
+    const params = hasSince ? [sinceMs] : [];
+    const res = await db
+      .prepare(
+        `SELECT ${PROFILE_COLS}
+       FROM traces ${whereSql}
+       ORDER BY ts DESC, id ASC
+       LIMIT ?`,
+      )
+      .bind(...params, limit)
+      .all<ProfileTraceRow>();
+    return res.results;
+  }
+
+  // Query tiny ua_aggregates first to resolve exact indexed norm_ua keys for this family.
+  const normUas: string[] = [];
+  if (hints.uaTokens.length > 0) {
+    const tokenCond = hints.uaTokens.map(() => "instr(norm_ua, ?) > 0").join(" OR ");
+    const aggRes = await db
+      .prepare(
+        `SELECT norm_ua, ua FROM ua_aggregates WHERE ${tokenCond} ORDER BY count DESC LIMIT 400`,
+      )
+      .bind(...hints.uaTokens)
+      .all<{ norm_ua: string; ua: string }>();
+    for (const r of aggRes.results) {
+      if (classifyAgentFamily(r.ua, null).slug === slug) {
+        normUas.push(r.norm_ua);
+        if (normUas.length >= 80) break;
+      }
+    }
+  }
+
+  const sinceClause = hasSince ? " AND ts >= ?" : "";
+  const sinceParams = hasSince ? [sinceMs] : [];
+  const stmts: D1PreparedStatement[] = hints.botNames.map((botName) =>
+    db
+      .prepare(
+        `SELECT ${PROFILE_COLS} FROM traces WHERE bot_name = ?${sinceClause} ORDER BY ts DESC LIMIT ?`,
+      )
+      .bind(botName, ...sinceParams, limit),
+  );
+
+  if (normUas.length > 0) {
+    const placeholders = normUas.map(() => "?").join(", ");
+    stmts.push(
+      db
+        .prepare(
+          `SELECT ${PROFILE_COLS} FROM traces WHERE norm_ua IN (${placeholders})${sinceClause} ORDER BY ts DESC, id ASC LIMIT ?`,
+        )
+        .bind(...normUas, ...sinceParams, limit),
+    );
+  } else if (hints.uaTokens.length > 0) {
+    // Fallback when traces were seeded directly without ua_aggregates rows.
+    const tokenCond = hints.uaTokens.map(() => "instr(LOWER(ua), ?) > 0").join(" OR ");
+    stmts.push(
+      db
+        .prepare(
+          `SELECT ${PROFILE_COLS} FROM traces WHERE (${tokenCond})${sinceClause} ORDER BY ts DESC, id ASC LIMIT ?`,
+        )
+        .bind(...hints.uaTokens, ...sinceParams, limit),
+    );
+  }
+
+  const batchResults = await db.batch<ProfileTraceRow>(stmts);
+  const byId = new Map<string, ProfileTraceRow>();
+  for (const res of batchResults) {
+    for (const row of res.results ?? []) {
+      if (!byId.has(row.id)) byId.set(row.id, row);
+    }
+  }
+  return [...byId.values()]
+    .sort((a, b) => Number(b.ts) - Number(a.ts) || a.id.localeCompare(b.id))
+    .slice(0, limit);
+}
+
 /**
- * Build a detailed profile report for an agent family slug over up to 3,000 recent traces.
+ * Build a detailed profile report for an agent family slug over up to 3,000 matching traces.
  * Returns `null` when `slug` is not a known family; returns a zeroed report when no traces match.
  */
 export async function agentProfileReport(
@@ -815,21 +905,13 @@ export async function agentProfileReport(
   if (!family) return null;
 
   const hasSince = opts.sinceMs !== undefined && Number.isFinite(opts.sinceMs);
-  const whereSql = hasSince ? "WHERE ts >= ?" : "";
-  const params = hasSince ? [opts.sinceMs] : [];
-
-  const res = await db
-    .prepare(
-      `SELECT id, ts, ua, ip, verified_json, bot_name, verified_status,
-              asset_count, js_ran, kinds_json,
-              asn, as_org, country, colo, http_protocol, tls_version, tls_cipher, rtt_ms,
-              web_bot_auth_json, anomaly_flags_json
-       FROM traces ${whereSql}
-       ORDER BY ts DESC, id ASC
-       LIMIT ?`,
-    )
-    .bind(...params, PROFILE_SCAN_LIMIT)
-    .all<ProfileTraceRow>();
+  const rows = await loadFamilyProfileRows(
+    db,
+    family.slug,
+    hasSince,
+    opts.sinceMs,
+    PROFILE_SCAN_LIMIT,
+  );
 
   let total = 0;
   let jsRan = 0;
@@ -847,7 +929,7 @@ export async function agentProfileReport(
   const uaMap = new Map<string, number>();
   const recentTraces: TraceStats[] = [];
 
-  for (const row of res.results) {
+  for (const row of rows) {
     if (classifyAgentFamily(row.ua, row.bot_name).slug !== family.slug) continue;
 
     const stats = traceStatsFromRow(row);
@@ -870,6 +952,7 @@ export async function agentProfileReport(
     const flags = new Set(stats.anomalyFlags ?? []);
     if (
       distinctKinds.has("robots-disallowed") ||
+      flags.has("robots-disallowed-fetched") ||
       flags.has("robots-violation") ||
       flags.has("robots-disallowed")
     ) {

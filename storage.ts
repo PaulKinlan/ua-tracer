@@ -124,6 +124,7 @@ export const KNOWN_AGENT_FAMILIES: readonly AgentFamilyInfo[] = [
   { slug: "applebot", label: "Applebot", category: "verified-crawler" },
   { slug: "duckduckbot", label: "DuckDuckBot", category: "verified-crawler" },
   { slug: "ahrefsbot", label: "AhrefsBot", category: "verified-crawler" },
+  { slug: "seznambot", label: "SeznamBot", category: "verified-crawler" },
   { slug: "oai-searchbot", label: "OAI-SearchBot", category: "ai-bot" },
   { slug: "chatgpt-user", label: "ChatGPT-User", category: "ai-bot" },
   { slug: "gptbot", label: "GPTBot", category: "ai-bot" },
@@ -136,6 +137,11 @@ export const KNOWN_AGENT_FAMILIES: readonly AgentFamilyInfo[] = [
   { slug: "bytespider", label: "Bytespider", category: "ai-bot" },
   { slug: "ccbot", label: "CCBot", category: "ai-bot" },
   { slug: "meta-facebook", label: "Meta / Facebook", category: "social" },
+  { slug: "twitterbot", label: "X / Twitterbot", category: "social" },
+  { slug: "telegrambot", label: "TelegramBot", category: "social" },
+  { slug: "bluesky", label: "Bluesky (Cardyb)", category: "social" },
+  { slug: "linkedinbot", label: "LinkedInBot", category: "social" },
+  { slug: "discordbot", label: "Discordbot", category: "social" },
   { slug: "social-unfurlers", label: "Social / Unfurlers", category: "social" },
   { slug: "cli-fetchers", label: "CLI & HTTP Libraries", category: "cli" },
   { slug: "chrome", label: "Chrome / Chromium", category: "browser" },
@@ -164,12 +170,27 @@ const UA_FAMILY_PATTERNS: readonly { tokens: readonly string[]; slug: string }[]
   { tokens: ["duckassistbot"], slug: "duckassistbot" },
   { tokens: ["duckduckbot"], slug: "duckduckbot" },
   { tokens: ["ahrefsbot"], slug: "ahrefsbot" },
+  { tokens: ["seznambot"], slug: "seznambot" },
   { tokens: ["amazonbot"], slug: "amazonbot" },
   { tokens: ["bytespider"], slug: "bytespider" },
   { tokens: ["ccbot"], slug: "ccbot" },
-  { tokens: ["facebookexternalhit", "meta-externalagent"], slug: "meta-facebook" },
   {
-    tokens: ["slackbot", "twitterbot", "discordbot", "linkedinbot", "whatsapp", "telegrambot"],
+    tokens: [
+      "facebookexternalhit",
+      "meta-externalagent",
+      "meta-webindexer",
+      "meta-externalfetcher",
+    ],
+    slug: "meta-facebook",
+  },
+  // TelegramBot's UA contains "(like TwitterBot)", so it must match before twitterbot.
+  { tokens: ["telegrambot"], slug: "telegrambot" },
+  { tokens: ["twitterbot"], slug: "twitterbot" },
+  { tokens: ["bluesky", "cardyb"], slug: "bluesky" },
+  { tokens: ["linkedinbot"], slug: "linkedinbot" },
+  { tokens: ["discordbot"], slug: "discordbot" },
+  {
+    tokens: ["slackbot", "whatsapp", "mastodon", "summalybot", "iframely"],
     slug: "social-unfurlers",
   },
   {
@@ -188,6 +209,54 @@ const UA_FAMILY_PATTERNS: readonly { tokens: readonly string[]; slug: string }[]
     slug: "cli-fetchers",
   },
 ];
+
+export interface FamilyQueryHints {
+  /** Exact `traces.bot_name` values belonging to this family (uses `idx_traces_bot_ts`). */
+  botNames: readonly string[];
+  /** Lower-case substrings in `norm_ua` / `LOWER(ua)` matching this family. */
+  uaTokens: readonly string[];
+}
+
+const FAMILY_BOT_NAMES: Readonly<Record<string, readonly string[]>> = {
+  googlebot: ["Googlebot"],
+  bingbot: ["Bingbot"],
+  applebot: ["Applebot"],
+  duckduckbot: ["DuckDuckBot"],
+  ahrefsbot: ["AhrefsBot"],
+  seznambot: ["SeznamBot"],
+  "oai-searchbot": ["OAI-SearchBot"],
+  "chatgpt-user": ["ChatGPT-User"],
+  gptbot: ["GPTBot"],
+  claudebot: ["ClaudeBot"],
+  perplexitybot: ["PerplexityBot"],
+  "perplexity-user": ["Perplexity-User"],
+  "mistralai-user": ["MistralAI-User"],
+  duckassistbot: ["DuckAssistBot"],
+  amazonbot: ["Amazonbot"],
+  bytespider: ["Bytespider"],
+  ccbot: ["CCBot"],
+  "meta-facebook": ["facebookexternalhit"],
+  twitterbot: ["Twitterbot"],
+  telegrambot: ["TelegramBot"],
+  "social-unfurlers": ["Slackbot"],
+};
+
+const FAMILY_UA_TOKENS: Readonly<Record<string, readonly string[]>> = {
+  ...Object.fromEntries(UA_FAMILY_PATTERNS.map((p) => [p.slug, p.tokens])),
+  edge: ["edg/"],
+  firefox: ["firefox/"],
+  chrome: ["chrome/", "crios/"],
+  safari: ["safari/"],
+};
+
+/** Indexed `bot_name` and `norm_ua` lookup hints for a registered family slug. */
+export function familyQueryHints(slug: string): FamilyQueryHints {
+  const key = (slug || "").toLowerCase();
+  return {
+    botNames: FAMILY_BOT_NAMES[key] ?? [],
+    uaTokens: FAMILY_UA_TOKENS[key] ?? [],
+  };
+}
 
 export function resolveAgentFamilyBySlug(slug: string): AgentFamilyInfo | null {
   return FAMILY_BY_SLUG.get((slug || "").toLowerCase()) ?? null;

@@ -3,18 +3,19 @@
 import "./testenv.ts";
 import { describe, expect, test } from "vitest";
 import {
+  AVIF_64x64,
   assetBase,
   assetKind,
-  AVIF_64x64,
   cssBody,
   cssSafeSegment,
   disallowedAssetBase,
   jsBody,
+  MP4_TINY,
+  makeCardPng,
   makePng,
   manifestBody,
   markdownAltBody,
   moduleBody,
-  MP4_TINY,
   PROBE_KIND_BY_ASSET,
   PROBE_KINDS,
   printCssBody,
@@ -329,5 +330,23 @@ describe("unit_probes", () => {
     expect(String.fromCharCode(...AVIF_64x64.subarray(4, 12))).toBe("ftypavif");
     expect(String.fromCharCode(...MP4_TINY.subarray(4, 12))).toBe("ftypisom");
     expect(VTT_CAPTIONS.startsWith("WEBVTT")).toBe(true);
+  });
+
+  test("makeCardPng produces valid 600x315 indexed PNGs with PLTE and memoization", () => {
+    const a = makeCardPng(600, 315, [26, 86, 176], [253, 252, 248]);
+    const b = makeCardPng(600, 315, [26, 86, 176], [253, 252, 248]);
+    const c = makeCardPng(600, 315, [15, 23, 42], [29, 161, 242]);
+    expect(a).toBe(b);
+    expect(a).not.toBe(c);
+    // 8-byte PNG signature
+    expect([...a.subarray(0, 8)]).toEqual([137, 80, 78, 71, 13, 10, 26, 10]);
+    const view = new DataView(a.buffer, a.byteOffset, a.byteLength);
+    expect(String.fromCharCode(...a.subarray(12, 16))).toBe("IHDR");
+    expect(view.getUint32(16)).toBe(600);
+    expect(view.getUint32(20)).toBe(315);
+    const ascii = Buffer.from(a).toString("latin1");
+    expect(ascii).toContain("PLTE");
+    expect(ascii).toContain("IDAT");
+    expect(ascii).toContain("IEND");
   });
 });

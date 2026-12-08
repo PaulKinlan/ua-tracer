@@ -2,10 +2,15 @@
 // while honoring explicit Cloudflare `ip_source` provenance and falling back to header inspection
 // on migrated legacy Deno traces (`ip_source IS NULL`, ua-tracer-4c9).
 
-import { clearDb, seedBotRanges, testDb } from "./testenv.ts";
 import { beforeEach, describe, expect, test } from "vitest";
-import { runBackfillVerified, storedIpSource } from "../backfill-verified.ts";
+import {
+  getVerifiedBackfillState,
+  runBackfillVerified,
+  runVerifiedBackfillStep,
+  storedIpSource,
+} from "../backfill-verified.ts";
 import { getTrace, getTraceStats, type IpSource, type TraceRecord } from "../storage.ts";
+import { clearDb, seedBotRanges, testDb } from "./testenv.ts";
 
 const TS = 1_700_000_000_000;
 const GOOGLEBOT_UA = "Mozilla/5.0 (compatible; Googlebot/2.1)";
@@ -266,5 +271,192 @@ describe("backfill_verified", () => {
     // Ensure non-id check in traceRecordFromRow safely skips empty id if ever queried.
     const t = (await getTrace(db, "peer6")) as TraceRecord;
     expect(t.id).toBe("peer6");
+  });
+
+  test("runVerifiedBackfillStep upgrades Claude-User/SeznamBot/Twitterbot, skips unchanged, and keeps provenance", async () => {
+    const db = testDb();
+    await seedBotRanges({
+      ClaudeBot: ["160.79.104.0/23"],
+      SeznamBot: ["77.75.77.0/24"],
+    });
+
+    await seedRow(db, {
+      id: "claudePeer",
+      ua: "Claude-User/1.0",
+      ip: "160.79.106.247",
+      ipSource: "peer",
+      ts: TS,
+    });
+    await seedRow(db, {
+      id: "claudeClaimed",
+      ua: "Claude-User/1.0",
+      ip: "160.79.106.247",
+      ipSource: "claimed",
+      ts: TS + 1,
+    });
+    await seedRow(db, {
+      id: "seznam",
+      ua: "Mozilla/5.0 (compatible; SeznamBot/4.0)",
+      ip: "77.75.77.15",
+      ipSource: "peer",
+      ts: TS + 2,
+    });
+    await seedRow(db, {
+      id: "twt",
+      ua: "Twitterbot/1.0",
+      ip: "199.16.156.10",
+      ipSource: "peer",
+      ts: TS + 3,
+    });
+    await seedRow(db, {
+      id: "human",
+      ua: "curl/8.0",
+      ip: "198.51.100.1",
+      ipSource: "peer",
+      ts: TS + 4,
+    });
+
+    // Pre-mark `claudePeer` as the old buggy `unverified` verdict.
+    await db
+      .prepare(
+        "UPDATE traces SET bot_name = 'ClaudeBot', verified_status = 'unverified', verified_json = ? WHERE id = 'claudePeer'",
+      )
+      .bind(JSON.stringify({ bot: "ClaudeBot", status: "unverified", note: "old" }))
+      .run();
+
+    const step = await runVerifiedBackfillStep(db, {
+      version: "v-test-1",
+      now: TS + 10_000,
+      log: () => {},
+    });
+    expect(step.active).toBe(true);
+    expect(step.completed).toBe(true);
+    expect(step.scanned).toBe(5);
+    expect(step.updated).toBe(4); // human stayed null -> unchanged
+
+    expect((await getTrace(db, "claudePeer"))?.verified?.status).toBe("verified");
+    expect((await getTrace(db, "claudeClaimed"))?.verified?.status).toBe("unverifiable");
+    expect((await getTrace(db, "seznam"))?.verified).toMatchObject({
+      bot: "SeznamBot",
+      status: "verified",
+    });
+    expect((await getTrace(db, "twt"))?.verified).toMatchObject({
+      bot: "Twitterbot",
+      status: "unverifiable",
+    });
+
+    // Repeat with same version is a no-op.
+    const noop = await runVerifiedBackfillStep(db, {
+      version: "v-test-1",
+      now: TS + 20_000,
+      log: () => {},
+    });
+    expect(noop.active).toBe(false);
+    expect(noop.scanned).toBe(0);
+    expect(noop.updated).toBe(0);
+  });
+
+  test("runVerifiedBackfillStep guards against missing CIDR feeds and expired FCrDNS caches", async () => {
+    const db = testDb();
+    // Googlebot range is NOT seeded (clearDb below), while ClaudeBot is seeded.
+    await clearDb();
+    await seedBotRanges({ ClaudeBot: ["160.79.104.0/23"] });
+
+    await seedRow(db, {
+      id: "gVerified",
+      ua: GOOGLEBOT_UA,
+      ip: "66.249.66.1",
+      ipSource: "peer",
+      ts: TS,
+    });
+    await db
+      .prepare(
+        "UPDATE traces SET bot_name = 'Googlebot', verified_status = 'verified', verified_json = ? WHERE id = 'gVerified'",
+      )
+      .bind(JSON.stringify({ bot: "Googlebot", status: "verified", note: "cached" }))
+      .run();
+
+    await seedRow(db, {
+      id: "yVerified",
+      ua: "YandexBot/3.0",
+      ip: "5.255.253.1",
+      ipSource: "peer",
+      ts: TS + 1,
+    });
+    await db
+      .prepare(
+        "UPDATE traces SET bot_name = 'YandexBot', verified_status = 'verified', verified_json = ? WHERE id = 'yVerified'",
+      )
+      .bind(JSON.stringify({ bot: "YandexBot", status: "verified", note: "fcrdns ok" }))
+      .run();
+
+    const step = await runVerifiedBackfillStep(db, {
+      version: "v-guard-1",
+      now: TS + 10_000,
+      log: () => {},
+    });
+    expect(step.skippedUnavailable).toBe(1);
+    expect(step.completed).toBe(false);
+    // Both historical verified verdicts remain intact!
+    expect((await getTrace(db, "gVerified"))?.verified?.status).toBe("verified");
+    expect((await getTrace(db, "yVerified"))?.verified?.status).toBe("verified");
+  });
+
+  test("runVerifiedBackfillStep paginates across chunks cleanly and resets on version bump", async () => {
+    const db = testDb();
+    for (let i = 0; i < 5; i++) {
+      await seedRow(db, {
+        id: `p-${i}`,
+        ua: "Twitterbot/1.0",
+        ip: "199.16.156.10",
+        ipSource: "peer",
+        ts: TS + i * 1000,
+      });
+    }
+
+    const s1 = await runVerifiedBackfillStep(db, {
+      version: "v-chunk-1",
+      now: TS + 10_000,
+      batchLimit: 2,
+      pageSize: 2,
+      log: () => {},
+    });
+    expect(s1.completed).toBe(false);
+    expect(s1.scanned).toBe(2);
+    expect(s1.updated).toBe(2);
+
+    const s2 = await runVerifiedBackfillStep(db, {
+      version: "v-chunk-1",
+      now: TS + 20_000,
+      batchLimit: 2,
+      pageSize: 2,
+      log: () => {},
+    });
+    expect(s2.completed).toBe(false);
+    expect(s2.scanned).toBe(2);
+    expect(s2.updated).toBe(2);
+
+    const s3 = await runVerifiedBackfillStep(db, {
+      version: "v-chunk-1",
+      now: TS + 30_000,
+      batchLimit: 2,
+      pageSize: 2,
+      log: () => {},
+    });
+    expect(s3.completed).toBe(true);
+    expect(s3.scanned).toBe(1);
+    expect(s3.updated).toBe(1);
+    expect((await getVerifiedBackfillState(db))?.updated).toBe(5);
+
+    const s4 = await runVerifiedBackfillStep(db, {
+      version: "v-chunk-2",
+      now: TS + 40_000,
+      batchLimit: 10,
+      log: () => {},
+    });
+    expect(s4.active).toBe(true);
+    expect(s4.completed).toBe(true);
+    expect(s4.scanned).toBe(5);
+    expect(s4.updated).toBe(0);
   });
 });

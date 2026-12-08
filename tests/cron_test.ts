@@ -13,15 +13,15 @@ import {
   repairHealth,
   runRepairPass,
 } from "../crons.ts";
-import { classifySecurityProbe, logSecurityProbe } from "../security-probes.ts";
 import {
-  dataPathToKey,
   type DatasetIndex,
   type DatasetManifest,
+  dataPathToKey,
   ipPrefix,
   isDayArchived,
   runDatasetExport,
 } from "../dataset.ts";
+import { classifySecurityProbe, logSecurityProbe } from "../security-probes.ts";
 import { handler } from "../server.ts";
 import { getRepairStatus, seedTrace, setRepairStatus } from "../storage.ts";
 import { clearDb, countTable, req, testDb, testEnv } from "./testenv.ts";
@@ -459,6 +459,147 @@ describe("cron", () => {
       "status",
       "unsettled",
     ]);
+  });
+
+  test("runRepairPass refreshes bot ranges, backfills legacy bot verdicts once, and invalidates snapshots", async () => {
+    const db = testDb();
+    const now = Date.UTC(2026, 11, 7, 12, 0, 0);
+    const oldTs = now - 3 * DAY_MS;
+
+    // Seed an old Claude-User trace previously marked unverified, and an old SeznamBot trace with no bot_name.
+    await seedTrace(
+      db,
+      {
+        id: "claudeOld1",
+        ts: oldTs,
+        ua: "Claude-User/1.0",
+        ip: "160.79.106.247",
+        ipSource: "peer",
+        method: "GET",
+        headers: {},
+        verified: {
+          bot: "ClaudeBot",
+          status: "unverified",
+          note: "UA claims ClaudeBot but IP not in published range",
+        },
+      },
+      {
+        id: "claudeOld1",
+        ts: oldTs,
+        ua: "Claude-User/1.0",
+        ip: "160.79.106.247",
+        assetCount: 1,
+        jsRan: false,
+        kinds: ["css"],
+        verified: {
+          bot: "ClaudeBot",
+          status: "unverified",
+          note: "UA claims ClaudeBot but IP not in published range",
+        },
+      },
+    );
+    await seedTrace(
+      db,
+      {
+        id: "seznamOld1",
+        ts: oldTs + 1000,
+        ua: "Mozilla/5.0 (compatible; SeznamBot/4.0)",
+        ip: "77.75.77.15",
+        ipSource: "peer",
+        method: "GET",
+        headers: {},
+      },
+      {
+        id: "seznamOld1",
+        ts: oldTs + 1000,
+        ua: "Mozilla/5.0 (compatible; SeznamBot/4.0)",
+        ip: "77.75.77.15",
+        assetCount: 1,
+        jsRan: false,
+        kinds: ["css"],
+      },
+    );
+
+    // Pre-populate stale snapshots so cron pass verifies invalidation when traces change.
+    await db
+      .prepare("INSERT INTO stats_snapshots (key, computed_at, json) VALUES (?, ?, ?)")
+      .bind(
+        "capability-matrix:v2",
+        now - 1000,
+        JSON.stringify({
+          generatedAt: new Date(now - 1000).toISOString(),
+          windowDays: 30,
+          minSamples: 3,
+          yesPct: 50,
+          bots: [],
+          features: [],
+        }),
+      )
+      .run();
+
+    // Prevent historical changes scan from adding noise.
+    await db
+      .prepare(
+        "INSERT INTO repair_status (id, status_json) VALUES ('changes_seeded', '{\"ts\":1}')",
+      )
+      .run();
+
+    const rangeFetch: typeof fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("seznambot")) {
+        return new Response(JSON.stringify({ prefixes: [{ ipv4Prefix: "77.75.77.0/24" }] }));
+      }
+      if (url.includes("claude.com")) {
+        return new Response(JSON.stringify({ prefixes: [{ ipv4Prefix: "160.79.104.0/23" }] }));
+      }
+      return new Response(JSON.stringify({ prefixes: [{ ipv4Prefix: "192.0.2.0/24" }] }));
+    }) as typeof fetch;
+
+    const first = await runRepairPass(db, {
+      backfill: () => Promise.resolve(EMPTY_RESULT),
+      now: () => now,
+      log: () => {},
+      rangeFetch,
+    });
+    expect(first.rangesFailed).toEqual([]);
+    expect(first.verifiedBackfillUpdated).toBe(2);
+    expect(first.verifiedBackfillCompleted).toBe(true);
+
+    const claudeRow = await db
+      .prepare("SELECT bot_name, verified_status FROM traces WHERE id = 'claudeOld1'")
+      .first<{ bot_name: string; verified_status: string }>();
+    expect(claudeRow).toEqual({ bot_name: "ClaudeBot", verified_status: "verified" });
+
+    const seznamRow = await db
+      .prepare("SELECT bot_name, verified_status FROM traces WHERE id = 'seznamOld1'")
+      .first<{ bot_name: string; verified_status: string }>();
+    expect(seznamRow).toEqual({ bot_name: "SeznamBot", verified_status: "verified" });
+
+    const staleSnap = await db
+      .prepare("SELECT json FROM stats_snapshots WHERE key = 'capability-matrix:v2'")
+      .first<{ json: string }>();
+    expect(staleSnap).toBeNull();
+
+    // Rollup row for `oldTs` was refreshed with the newly verified counts.
+    const oldDay = new Date(oldTs).toISOString().slice(0, 10);
+    const rollup = await db
+      .prepare(
+        "SELECT COALESCE(SUM(traces), 0) AS verified_traces FROM daily_trace_rollups WHERE day = ? AND verified_bucket = 'verified'",
+      )
+      .bind(oldDay)
+      .first<{ verified_traces: number }>();
+    expect(rollup?.verified_traces).toBe(2);
+
+    // Second run with same version is a no-op.
+    const second = await runRepairPass(db, {
+      backfill: () => Promise.resolve(EMPTY_RESULT),
+      now: () => now + 3_600_000,
+      log: () => {},
+      rangeFetch,
+    });
+    expect(second.verifiedBackfillScanned).toBe(0);
+    expect(second.verifiedBackfillUpdated).toBe(0);
+    expect(second.verifiedBackfillCompleted).toBe(true);
   });
 });
 

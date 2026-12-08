@@ -1,6 +1,27 @@
 // HTTP contract tests against the Worker entrypoint (`handler` + `default.fetch`)
 // backed by hermetic in-memory SQLite D1.
 
+import { beforeEach, describe, expect, test } from "vitest";
+import worker, {
+  boundTiming,
+  edgeCacheKeyUrl,
+  type HitRecord,
+  handler,
+  MAX_PROBE_BODY_BYTES,
+  MAX_TIMING_ENTRIES,
+  readBoundedBody,
+  TRACE_MINT_LIMIT,
+  type TraceRecord,
+} from "../server.ts";
+import {
+  EVIDENCE_KEYS,
+  getTrace,
+  getTraceStats,
+  listHits,
+  recentProbes,
+  redactTestLinkParam,
+  seedTrace,
+} from "../storage.ts";
 import {
   clearDb,
   connInfo,
@@ -13,27 +34,6 @@ import {
   traceIdFromSetCookie,
   withClosedDb,
 } from "./testenv.ts";
-import { beforeEach, describe, expect, test } from "vitest";
-import worker, {
-  boundTiming,
-  edgeCacheKeyUrl,
-  handler,
-  TRACE_MINT_LIMIT,
-  type HitRecord,
-  MAX_PROBE_BODY_BYTES,
-  MAX_TIMING_ENTRIES,
-  readBoundedBody,
-  type TraceRecord,
-} from "../server.ts";
-import {
-  EVIDENCE_KEYS,
-  getTrace,
-  getTraceStats,
-  listHits,
-  recentProbes,
-  redactTestLinkParam,
-  seedTrace,
-} from "../storage.ts";
 
 const UA = "TestAgent/1.0";
 const IP = "203.0.113.7";
@@ -540,6 +540,10 @@ describe("http", () => {
       ["/api/robots-scorecard", "DELETE", read],
       ["/capabilities", "POST", read],
       ["/api/capabilities", "DELETE", read],
+      ["/realtime", "POST", read],
+      ["/realtime/", "POST", read],
+      ["/api/realtime", "DELETE", read],
+      ["/static/realtime.js", "DELETE", read],
       ["/links", "POST", read],
       ["/api/test-links", "GET", "POST, OPTIONS"],
       ["/links/abcdefghijklmnopqrstuvwx", "POST", read],
@@ -575,6 +579,10 @@ describe("http", () => {
       ["/api/subscriptions", "POST, OPTIONS"],
       ["/changes/unsubscribe/token1234567890123", probe],
       ["/static/trace-live.js", read],
+      ["/static/realtime.js", read],
+      ["/realtime", read],
+      ["/realtime/", read],
+      ["/api/realtime", read],
       ["/api/traces", read],
       [`/api/trace/${id}`, read],
       ["/api/stats", read],
@@ -1442,6 +1450,14 @@ describe("http", () => {
     expect(edgeCacheKeyUrl("https://uatracer.com/api/traces?js=%201", "v1", ["js"])).not.toBe(
       edgeCacheKeyUrl("https://uatracer.com/api/traces?js=1", "v1", ["js"]),
     );
+    // Repeated query params (like `/capabilities?add=chrome&add=twitterbot`) stay distinct too.
+    expect(
+      edgeCacheKeyUrl("https://uatracer.com/capabilities?add=chrome&add=twitterbot&junk=1", "v1", [
+        "add",
+        "add_family",
+        "add_ua",
+      ]),
+    ).toBe("https://uatracer.com/capabilities?add=chrome&add=twitterbot&__v=v1");
     // Without keyParams the full query string still forms the key, as before.
     expect(edgeCacheKeyUrl("https://uatracer.com/reports?window=7d", "v2")).toBe(
       "https://uatracer.com/reports?window=7d&__v=v2",
@@ -1670,5 +1686,137 @@ describe("http", () => {
     const limited = await post("one too many");
     expect(limited.status).toBe(429);
     expect(await limited.text()).toContain("Too many test links");
+  });
+
+  test("og-image.png and twitter-image.png serve 600x315 PNG social cards", async () => {
+    const { id, secret } = await mint("Twitterbot/1.0");
+    for (const asset of ["og-image.png", "twitter-image.png"]) {
+      const res = await handler(req(`/r/${id}/${secret}/${asset}`), testEnv(), connInfo(IP));
+      expect(res.status, asset).toBe(200);
+      expect(res.headers.get("content-type")).toBe("image/png");
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      expect([...bytes.subarray(0, 4)]).toEqual([137, 80, 78, 71]);
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      expect(view.getUint32(16)).toBe(600);
+      expect(view.getUint32(20)).toBe(315);
+    }
+  });
+
+  test("/realtime, /api/realtime, /static/realtime.js, sitemap, and llms.txt enforce CSP, privacy, and edge caching", async () => {
+    await seedTrace(
+      testDb(),
+      {
+        id: "rtSecret01",
+        secret: "topsecret123",
+        ts: Date.now() - 1000,
+        ua: "Mozilla/5.0 (compatible; Googlebot/2.1)",
+        ip: "66.249.66.9",
+        method: "GET",
+        headers: {
+          authorization: "Bearer should-never-leak",
+          cookie: "session=hidden-cookie",
+          "x-custom-secret": "nope",
+        },
+        cf: {
+          country: "US",
+          colo: "IAD",
+          asn: 15169,
+          asOrg: "Google LLC",
+          httpProtocol: "HTTP/2",
+          tlsVersion: "TLSv1.3",
+          rttMs: 18,
+        },
+      },
+      {
+        id: "rtSecret01",
+        ts: Date.now() - 1000,
+        ua: "Mozilla/5.0 (compatible; Googlebot/2.1)",
+        ip: "66.249.66.9",
+        assetCount: 3,
+        jsRan: true,
+        kinds: ["css", "js-ran", "wasm-ran"],
+        verified: { bot: "Googlebot", status: "verified", note: "ok" },
+      },
+    );
+
+    const htmlRes = await handler(req("/realtime"), testEnv());
+    expect(htmlRes.status).toBe(200);
+    expect(htmlRes.headers.get("content-type")).toContain("text/html");
+    expect(htmlRes.headers.get("content-security-policy")).toContain("script-src 'self'");
+    const html = await htmlRes.text();
+    expect(html).toContain("Realtime Crawl Observatory");
+    expect(html).toContain('src="/static/realtime.js');
+    expect(html).not.toContain("<script>");
+
+    const jsRes = await handler(req("/static/realtime.js"), testEnv());
+    expect(jsRes.status).toBe(200);
+    expect(jsRes.headers.get("content-type")).toContain("text/javascript");
+    expect(jsRes.headers.get("cache-control")).toContain("max-age=3600");
+    const jsBody = await jsRes.text();
+    expect(() => new Function(jsBody)).not.toThrow();
+
+    const apiRes = await handler(req("/api/realtime"), testEnv());
+    expect(apiRes.status).toBe(200);
+    expect(apiRes.headers.get("content-type")).toBe("application/json");
+    const apiRaw = await apiRes.text();
+    expect(apiRaw).not.toContain("66.249.66.9");
+    expect(apiRaw).not.toContain("topsecret123");
+    expect(apiRaw).not.toContain("should-never-leak");
+    expect(apiRaw).not.toContain("hidden-cookie");
+    expect(apiRaw).not.toContain("headers_json");
+    const payload = JSON.parse(apiRaw) as {
+      traces: Array<{ id: string; tier: string; group: string }>;
+      probes: unknown[];
+      securityProbes: unknown[];
+      summary: { sampleSize: number };
+    };
+    expect(payload.summary.sampleSize).toBeGreaterThanOrEqual(1);
+    const rtRow = payload.traces.find((t) => t.id === "rtSecret01");
+    expect(rtRow?.tier).toBe("deep");
+    expect(rtRow?.group).toBe("verified-bot");
+
+    const sitemap = await (await handler(req("/sitemap.xml"), testEnv())).text();
+    expect(sitemap).toContain("https://uatracer.com/realtime");
+    const llms = await (await handler(req("/llms.txt"), testEnv())).text();
+    expect(llms).toContain("https://uatracer.com/realtime");
+    expect(llms).toContain("https://uatracer.com/api/realtime");
+
+    // Verify edge caching isolates `/capabilities?add=...` variants while sharing `/realtime` and `/api/realtime` across junk params.
+    const origCaches = (globalThis as Record<string, unknown>).caches;
+    const store = new Map<string, Response>();
+    const cacheHits: string[] = [];
+    try {
+      (globalThis as Record<string, unknown>).caches = {
+        default: {
+          async match(key: Request) {
+            const entry = store.get(key.url);
+            if (!entry) return undefined;
+            cacheHits.push(key.url);
+            return entry.clone();
+          },
+          async put(key: Request, value: Response) {
+            store.set(key.url, value.clone());
+          },
+        },
+      };
+      await handler(req("/realtime?utm=1"), testEnv());
+      await handler(req("/realtime?utm=2"), testEnv());
+      expect(cacheHits.some((u) => u.includes("/realtime"))).toBe(true);
+
+      await handler(req("/api/realtime?foo=a"), testEnv());
+      await handler(req("/api/realtime?foo=b"), testEnv());
+      expect(cacheHits.some((u) => u.includes("/api/realtime"))).toBe(true);
+
+      await handler(req("/api/capabilities?add=chrome&add=twitterbot&utm=1"), testEnv());
+      await handler(req("/api/capabilities?add=chrome&add=twitterbot&utm=2"), testEnv());
+      expect(cacheHits.some((u) => u.includes("add=chrome&add=twitterbot"))).toBe(true);
+      const single = await handler(req("/api/capabilities?add=chrome"), testEnv());
+      expect(single.status).toBe(200);
+      expect(
+        [...store.keys()].some((k) => k.endsWith("add=chrome") || k.includes("add=chrome&__v")),
+      ).toBe(true);
+    } finally {
+      (globalThis as Record<string, unknown>).caches = origCaches;
+    }
   });
 });

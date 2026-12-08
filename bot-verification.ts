@@ -9,7 +9,12 @@ export interface BotVerification {
 }
 
 // Bots whose operators publish CIDR ranges we can match against.
-const BOT_RANGE_SOURCES: { name: string; url: string; uaMatches: string[] }[] = [
+const BOT_RANGE_SOURCES: {
+  name: string;
+  url: string;
+  uaMatches: string[];
+  supplementalPrefixes?: readonly string[];
+}[] = [
   {
     name: "Googlebot",
     url: "https://developers.google.com/static/crawling/ipranges/common-crawlers.json",
@@ -36,11 +41,14 @@ const BOT_RANGE_SOURCES: { name: string; url: string; uaMatches: string[] }[] = 
     uaMatches: ["bingbot"],
   },
   // Anthropic publishes one list covering all three of its bots (ClaudeBot,
-  // Claude-User, Claude-SearchBot).
+  // Claude-User, Claude-SearchBot). It omits Anthropic's documented AS396982
+  // outbound IP blocks (https://platform.claude.com/docs/en/api/ip-addresses)
+  // used by live Claude-User / MCP fetches.
   {
     name: "ClaudeBot",
     url: "https://claude.com/crawling/bots.json",
     uaMatches: ["ClaudeBot", "Claude-User", "Claude-SearchBot"],
+    supplementalPrefixes: ["160.79.104.0/21", "153.61.208.0/20", "2607:6bc0::/48"],
   },
   {
     name: "Applebot",
@@ -76,6 +84,11 @@ const BOT_RANGE_SOURCES: { name: string; url: string; uaMatches: string[] }[] = 
     name: "AhrefsBot",
     url: "https://api.ahrefs.com/v3/public/crawler-ip-ranges",
     uaMatches: ["AhrefsBot"],
+  },
+  {
+    name: "SeznamBot",
+    url: "https://search.seznam.cz/ipranges/seznambot.json",
+    uaMatches: ["SeznamBot"],
   },
 ];
 
@@ -218,8 +231,16 @@ export function resetBotRangeCache(): void {
   _rangeFailures = null;
 }
 
+function mergeSupplemental(
+  prefixes: string[],
+  source: { supplementalPrefixes?: readonly string[] },
+): string[] {
+  if (!source.supplementalPrefixes?.length) return prefixes;
+  return [...new Set([...prefixes, ...source.supplementalPrefixes])];
+}
+
 async function fetchRangePrefixes(
-  source: { name: string; url: string },
+  source: { name: string; url: string; supplementalPrefixes?: readonly string[] },
   fetchImpl: typeof fetch,
   timeoutMs: number,
 ): Promise<string[]> {
@@ -233,7 +254,7 @@ async function fetchRangePrefixes(
     ?.map((p) => p.ipv4Prefix ?? p.ipv6Prefix ?? "")
     .filter((p) => p.length > 0);
   if (!prefixes?.length) throw new Error("range source returned no prefixes");
-  return prefixes;
+  return mergeSupplemental(prefixes, source);
 }
 
 /**
@@ -281,7 +302,7 @@ function usesIsolatedCache(deps: BotDependencies): boolean {
 }
 
 async function getBotRanges(
-  source: { name: string; url: string },
+  source: { name: string; url: string; supplementalPrefixes?: readonly string[] },
   deps: BotDependencies,
 ): Promise<string[] | null> {
   const now = (deps.now ?? Date.now)();
@@ -298,7 +319,7 @@ async function getBotRanges(
   }
   const cached = cache.get(source.name);
   if (cached?.prefixes.length && now - cached.fetchedAt < BOT_RANGES_TTL_MS) {
-    return cached.prefixes;
+    return mergeSupplemental(cached.prefixes, source);
   }
 
   const db = deps.db;
@@ -328,8 +349,9 @@ async function getBotRanges(
       return null;
     }
   }
-  cache.set(source.name, { fetchedAt, prefixes });
-  return prefixes;
+  const merged = mergeSupplemental(prefixes, source);
+  cache.set(source.name, { fetchedAt, prefixes: merged });
+  return merged;
 }
 
 // Classify a request by client IP + UA. `ip` must be the trusted client address

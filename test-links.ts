@@ -267,7 +267,8 @@ export function testLinksFormHtml(build?: BuildInfo, error?: string): string {
   <p>Testing your own crawler or agent? Make a labelled link, point the agent at it, and see only the traces it produced
   on a private results page. Links last 30 days.</p>
   <p style="margin-bottom:0">The traces are ordinary ua-tracer traces and also appear in the public lists and stats.
-  Only the label and the grouping are private: anyone with the results link can see them, so share it with care.</p>
+  Only the label and the grouping are private: anyone with the results link can see them, so share it with care.
+  Each link also gets a fresh unique URL, which makes it ideal for testing <strong>social media preview bots</strong> (X / Twitterbot, Bluesky, LinkedIn, Slack, Discord, Facebook) past multi-day card caches.</p>
 </section>
 ${error ? `<p class="badge unverified">${escapeHtml(error)}</p>` : ""}
 <form class="tl-form" method="post" action="/api/test-links">

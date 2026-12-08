@@ -1,16 +1,16 @@
 // Real-browser acceptance journey (FULL gate only — launches headless Chrome,
 // so it is deliberately excluded from the fast suites).
 
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import { join } from "node:path";
-import { clearDb, connInfo, testDb, testEnv } from "./testenv.ts";
 import { describe, expect, test } from "vitest";
 import { handler } from "../server.ts";
 import { getTraceStats, listHits, type TraceRecord } from "../storage.ts";
+import { clearDb, connInfo, testDb, testEnv } from "./testenv.ts";
 
 const UA = "ua-tracer-browser-journey/1.0";
 
@@ -501,6 +501,137 @@ describe("browser_journey", () => {
         cookieSentSubHits: cookieSub.length,
       };
       await writeFile(join(artifactDir, "summary.json"), JSON.stringify(evidence, null, 2));
+    } finally {
+      cdp?.close();
+      if (child && !child.killed) {
+        child.kill("SIGKILL");
+      }
+      await bridge.close();
+      await rm(profileDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }, 30_000);
+
+  test("headless Chrome hydrates /realtime, draws canvases, inspects traces, and renders horizontal /capabilities headers", async () => {
+    await clearDb();
+    const db = testDb();
+    const bridge = await startWorkerBridgeServer();
+    const artifactDir = "artifacts/browser-journey";
+    await mkdir(artifactDir, { recursive: true });
+    const profileDir = await mkdtemp(join(artifactDir, "chrome-profile-rt-"));
+
+    let cdp: Cdp | null = null;
+    let child: ChildProcess | null = null;
+    try {
+      const chromeBin = resolveChromeBinary();
+      const launched = await launchChrome(chromeBin, profileDir);
+      child = launched.child;
+      cdp = await Cdp.connect(launched.wsUrl);
+
+      const { targetId } = (await cdp.send("Target.createTarget", { url: "about:blank" })) as {
+        targetId: string;
+      };
+      const { sessionId } = (await cdp.send("Target.attachToTarget", {
+        targetId,
+        flatten: true,
+      })) as { sessionId: string };
+      await cdp.send("Page.enable", {}, sessionId);
+      await cdp.send("Runtime.enable", {}, sessionId);
+
+      const exceptions: string[] = [];
+      cdp.listen("Runtime.exceptionThrown", (params) => {
+        const desc =
+          (params.exceptionDetails as { text?: string } | undefined)?.text ?? "exception";
+        exceptions.push(desc);
+      });
+
+      const waitForDom = async (expr: string) => {
+        const deadline = Date.now() + 8_000;
+        while (Date.now() < deadline) {
+          const res = (await cdp!.send(
+            "Runtime.evaluate",
+            { expression: expr, returnByValue: true },
+            sessionId,
+          )) as { result: { value: unknown } };
+          if (res.result.value) return res.result.value;
+          await new Promise((r) => setTimeout(r, 80));
+        }
+        throw new Error(`Timed out waiting for DOM expression: ${expr}`);
+      };
+
+      // Seed one real headless Chrome crawl trace before opening /realtime and /capabilities?add=chrome.
+      const homeLoaded = cdp.once("Page.loadEventFired");
+      await cdp.send("Page.navigate", { url: `${bridge.origin}/` }, sessionId);
+      await homeLoaded;
+      await new Promise((r) => setTimeout(r, 800));
+
+      const traceRow = await db.prepare("SELECT id FROM traces ORDER BY ts DESC LIMIT 1").first<{
+        id: string;
+      }>();
+      expect(traceRow?.id).toBeTruthy();
+      const traceId = traceRow!.id;
+
+      // Exercise /realtime dashboard: hydration, canvases, and live trace inspector click.
+      const rtLoaded = cdp.once("Page.loadEventFired");
+      await cdp.send("Page.navigate", { url: `${bridge.origin}/realtime` }, sessionId);
+      await rtLoaded;
+      await waitForDom(
+        `Boolean(document.querySelector("#rt-stream [data-trace-id]") && document.getElementById("rt-live-text")?.textContent?.includes("Live"))`,
+      );
+      const canvasBoxes = (await cdp.send(
+        "Runtime.evaluate",
+        {
+          expression: `(() => {
+            const m = document.getElementById("rt-map")?.getBoundingClientRect();
+            const s = document.getElementById("rt-sparkline")?.getBoundingClientRect();
+            return { mw: m?.width ?? 0, mh: m?.height ?? 0, sw: s?.width ?? 0, sh: s?.height ?? 0 };
+          })()`,
+          returnByValue: true,
+        },
+        sessionId,
+      )) as { result: { value: { mw: number; mh: number; sw: number; sh: number } } };
+      expect(canvasBoxes.result.value.mw).toBeGreaterThan(0);
+      expect(canvasBoxes.result.value.mh).toBeGreaterThan(0);
+      expect(canvasBoxes.result.value.sw).toBeGreaterThan(0);
+      expect(canvasBoxes.result.value.sh).toBeGreaterThan(0);
+
+      await cdp.send(
+        "Runtime.evaluate",
+        {
+          expression: `document.querySelector("#rt-stream [data-trace-id]").click()`,
+          returnByValue: true,
+        },
+        sessionId,
+      );
+      await waitForDom(
+        `Boolean(document.querySelector('#rt-inspector a[href="/trace/${traceId}"]') && document.getElementById("rt-inspector")?.textContent?.includes("homepage"))`,
+      );
+
+      // Exercise /capabilities?add=chrome: horizontal sticky headers (no vertical-rl).
+      const capLoaded = cdp.once("Page.loadEventFired");
+      await cdp.send(
+        "Page.navigate",
+        { url: `${bridge.origin}/capabilities?add=chrome` },
+        sessionId,
+      );
+      await capLoaded;
+      const capHeaders = (await cdp.send(
+        "Runtime.evaluate",
+        {
+          expression: `(() => {
+            const th = document.querySelector("th.bot");
+            return {
+              count: document.querySelectorAll("th.bot").length,
+              writingMode: th ? getComputedStyle(th).writingMode : "",
+            };
+          })()`,
+          returnByValue: true,
+        },
+        sessionId,
+      )) as { result: { value: { count: number; writingMode: string } } };
+      expect(capHeaders.result.value.count).toBeGreaterThanOrEqual(1);
+      expect(capHeaders.result.value.writingMode).toBe("horizontal-tb");
+
+      expect(exceptions).toEqual([]);
     } finally {
       cdp?.close();
       if (child && !child.killed) {

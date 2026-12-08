@@ -1,6 +1,5 @@
 // D1 key/normalization contracts and EXPLAIN QUERY PLAN index regression guards.
 
-import { clearDb, connInfo, req, testDb, testEnv } from "./testenv.ts";
 import { beforeEach, describe, expect, test } from "vitest";
 import { handler } from "../server.ts";
 import {
@@ -11,6 +10,7 @@ import {
   searchTracesByUa,
   seedTrace,
 } from "../storage.ts";
+import { clearDb, connInfo, req, testDb, testEnv } from "./testenv.ts";
 
 async function queryPlanDetails(sql: string, params: unknown[] = []): Promise<string[]> {
   const res = await testDb()
@@ -115,6 +115,36 @@ describe("unit_keys", () => {
         sql: "DELETE FROM security_probes WHERE expires_at <= ?",
         params: [1000],
         expectedIndex: "idx_sec_probes_expires",
+      },
+      {
+        name: "realtimeSnapshot traces",
+        sql: "SELECT id, ts, ua, verified_json, asset_count, js_ran, kinds_json, asn, as_org, country, colo, http_protocol, tls_version, rtt_ms, web_bot_auth_json, anomaly_flags_json FROM traces ORDER BY ts DESC, id ASC LIMIT ?",
+        params: [60],
+        expectedIndex: "idx_traces_ts_id",
+      },
+      {
+        name: "realtimeSnapshot probes",
+        sql: "SELECT id, path, ts, ua, method, asn, as_org, country, http_protocol FROM probes WHERE expires_at > ? ORDER BY ts DESC, id ASC LIMIT ?",
+        params: [1000, 25],
+        expectedIndex: "idx_probes_ts",
+      },
+      {
+        name: "realtimeSnapshot security_probes",
+        sql: "SELECT id, category, rule, path, method, ua, asn, as_org, country, hit_count, first_ts, last_ts FROM security_probes WHERE expires_at > ? ORDER BY last_ts DESC, id ASC LIMIT ?",
+        params: [1000, 20],
+        expectedIndex: "idx_sec_probes_last_ts",
+      },
+      {
+        name: "agentProfileReport bot_name",
+        sql: "SELECT id, ts, ua FROM traces WHERE bot_name = ? ORDER BY ts DESC LIMIT ?",
+        params: ["Applebot", 3000],
+        expectedIndex: "idx_traces_bot_ts",
+      },
+      {
+        name: "agentProfileReport norm_ua",
+        sql: "SELECT id, ts, ua FROM traces WHERE norm_ua IN (?, ?) ORDER BY ts DESC, id ASC LIMIT ?",
+        params: ["applebot/0.1", "applebot/0.2", 3000],
+        expectedIndex: "idx_traces_norm_ua_ts_id",
       },
     ];
 

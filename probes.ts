@@ -113,6 +113,88 @@ export function makePng(
   return png;
 }
 
+/**
+ * Build a memoized 1-bit indexed-color PNG card image (e.g. 600x315 for social
+ * preview unfurlers like X / Twitterbot and Open Graph that reject tiny 64x64 thumbnails).
+ */
+export function makeCardPng(
+  w: number,
+  h: number,
+  bg: readonly [number, number, number],
+  fg: readonly [number, number, number],
+): Uint8Array<ArrayBuffer> {
+  const key = `card:${w}x${h}:${bg.join(",")}:${fg.join(",")}`;
+  const cached = PNG_CACHE.get(key);
+  if (cached) return cached;
+
+  const sig = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+  const ihdr = new Uint8Array(13);
+  ihdr.set(u32be(w), 0);
+  ihdr.set(u32be(h), 4);
+  ihdr[8] = 1; // bit depth 1
+  ihdr[9] = 3; // color type 3 (indexed-color)
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+
+  const plte = new Uint8Array([bg[0], bg[1], bg[2], fg[0], fg[1], fg[2]]);
+  const packedBytesPerRow = Math.ceil(w / 8);
+  const rowLen = 1 + packedBytesPerRow;
+  const raw = new Uint8Array(rowLen * h);
+
+  const marginX = Math.max(16, Math.floor(w * 0.08));
+  const marginY = Math.max(16, Math.floor(h * 0.12));
+  const bar1Y0 = Math.floor(h * 0.34);
+  const bar1Y1 = Math.floor(h * 0.42);
+  const bar2Y0 = Math.floor(h * 0.5);
+  const bar2Y1 = Math.floor(h * 0.56);
+  const bar3Y0 = Math.floor(h * 0.64);
+  const bar3Y1 = Math.floor(h * 0.7);
+  const barX0 = marginX + 24;
+  const bar1X1 = w - marginX - 24;
+  const bar2X1 = Math.floor(w * 0.68);
+  const bar3X1 = Math.floor(w * 0.5);
+
+  const isFg = (x: number, y: number): boolean => {
+    const inBorderX = x >= marginX && x < w - marginX;
+    const inBorderY = y >= marginY && y < h - marginY;
+    if (
+      inBorderX &&
+      inBorderY &&
+      (x < marginX + 4 || x >= w - marginX - 4 || y < marginY + 4 || y >= h - marginY - 4)
+    ) {
+      return true;
+    }
+    if (x >= barX0) {
+      if (y >= bar1Y0 && y < bar1Y1 && x < bar1X1) return true;
+      if (y >= bar2Y0 && y < bar2Y1 && x < bar2X1) return true;
+      if (y >= bar3Y0 && y < bar3Y1 && x < bar3X1) return true;
+    }
+    return false;
+  };
+
+  for (let y = 0; y < h; y++) {
+    const rowOff = y * rowLen;
+    raw[rowOff] = 0;
+    for (let x = 0; x < w; x++) {
+      if (isFg(x, y)) {
+        raw[rowOff + 1 + (x >> 3)] |= 1 << (7 - (x & 7));
+      }
+    }
+  }
+
+  const zlib = deflateStored(raw);
+  const png = concat([
+    sig,
+    pngChunk("IHDR", ihdr),
+    pngChunk("PLTE", plte),
+    pngChunk("IDAT", zlib),
+    pngChunk("IEND", new Uint8Array(0)),
+  ]);
+  PNG_CACHE.set(key, png);
+  return png;
+}
+
 function deflateStored(data: Uint8Array): Uint8Array {
   const blocks: Uint8Array[] = [];
   blocks.push(new Uint8Array([0x78, 0x01]));
@@ -661,12 +743,16 @@ export const TRACE_LIVE_JS = `// ua-tracer live trace watcher
     toggleEl.addEventListener("click", function () {
       paused = !paused;
       toggleEl.textContent = paused ? "Resume live updates" : "Pause";
-      setStatus(paused ? "Live updates paused" : "Watching for new hits...");
+      setStatus(
+        paused
+          ? "Live updates paused"
+          : "Collecting probe results — auto-refreshing as new hits arrive...",
+      );
       if (!paused && !timer) schedule();
     });
   }
 
-  setStatus("Watching for new hits...");
+  setStatus("Collecting probe results — auto-refreshing as new hits arrive...");
 
   function poll() {
     timer = null;

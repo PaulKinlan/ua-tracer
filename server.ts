@@ -1,5 +1,5 @@
 import { classifyBot } from "./bot-verification.ts";
-import { capabilityMatrix, capabilityMatrixHtml } from "./capabilities.ts";
+import { capabilityMatrix, capabilityMatrixHtml, parseAddedBotSpecs } from "./capabilities.ts";
 import {
   type ChangeSeverity,
   type ChangeType,
@@ -23,6 +23,7 @@ import {
   ICO_FAVICON,
   jsBody,
   MP4_TINY,
+  makeCardPng,
   makePng,
   manifestBody,
   markdownAltBody,
@@ -35,6 +36,13 @@ import {
   WOFF2_FONT,
   workerBody,
 } from "./probes.ts";
+import {
+  REALTIME_API_TTL_SEC,
+  REALTIME_CLIENT_JS,
+  REALTIME_PAGE_TTL_SEC,
+  realtimePageHtml,
+  realtimeSnapshot,
+} from "./realtime.ts";
 import {
   agentProfileReport,
   asnSpoofingBreakdown,
@@ -371,13 +379,15 @@ export function edgeCacheKeyUrl(
   if (keyParams) {
     const kept: [string, string][] = [];
     for (const name of [...keyParams].sort()) {
-      // Keep the raw value: handlers compare some params untrimmed (`js === "1"`,
-      // `format === "csv"`), so normalising here could merge responses that differ.
-      const value = url.searchParams.get(name);
-      if (value) kept.push([name, value]);
+      // Keep raw values (including repeated params like `?add=chrome&add=twitterbot`):
+      // handlers compare some params untrimmed (`js === "1"`, `format === "csv"`),
+      // so normalising here could merge responses that differ.
+      for (const value of url.searchParams.getAll(name)) {
+        if (value) kept.push([name, value]);
+      }
     }
     url.search = "";
-    for (const [name, value] of kept) url.searchParams.set(name, value);
+    for (const [name, value] of kept) url.searchParams.append(name, value);
   }
   if (versionTag) url.searchParams.set("__v", versionTag);
   return url.toString();
@@ -987,11 +997,11 @@ async function handleAsset(
         headers: noStore({ "content-type": "image/png" }),
       });
     case "og-image.png":
-      return new Response(makePng(64, 64, 26, 86, 176), {
+      return new Response(makeCardPng(600, 315, [26, 86, 176], [253, 252, 248]), {
         headers: noStore({ "content-type": "image/png" }),
       });
     case "twitter-image.png":
-      return new Response(makePng(64, 64, 29, 161, 242), {
+      return new Response(makeCardPng(600, 315, [15, 23, 42], [29, 161, 242]), {
         headers: noStore({ "content-type": "image/png" }),
       });
     case "manifest.json":
@@ -2182,10 +2192,14 @@ function allowedMethodsFor(path: string): string[] | null {
     path === "/reports" ||
     path === "/security" ||
     path === "/compare" ||
+    path === "/realtime" ||
+    path === "/realtime/" ||
     path === "/static/trace-live.js" ||
+    path === "/static/realtime.js" ||
     path === "/api/traces" ||
     path === "/api/stats" ||
     path === "/api/drift" ||
+    path === "/api/realtime" ||
     path === "/robots-scorecard" ||
     path === "/api/robots-scorecard" ||
     path === "/capabilities" ||
@@ -2263,6 +2277,7 @@ async function buildSitemap(db: D1Database, origin: string): Promise<string> {
   urls.push({ loc: `${origin}/`, priority: "1.0", lastmod: now });
   urls.push({ loc: `${origin}/traces`, priority: "0.9", lastmod: now });
   urls.push({ loc: `${origin}/reports`, priority: "0.8", lastmod: now });
+  urls.push({ loc: `${origin}/realtime`, priority: "0.7", lastmod: now });
   urls.push({ loc: `${origin}/changes`, priority: "0.8", lastmod: now });
   urls.push({ loc: `${origin}/changes.xml`, priority: "0.6", lastmod: now });
   urls.push({ loc: `${origin}/drift.xml`, priority: "0.6", lastmod: now });
@@ -2412,6 +2427,14 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
       },
     });
   }
+  if (path === "/static/realtime.js") {
+    return new Response(REALTIME_CLIENT_JS, {
+      headers: {
+        "content-type": "text/javascript; charset=utf-8",
+        "cache-control": "public, max-age=3600",
+      },
+    });
+  }
 
   if (path === "/favicon.ico") {
     await afterResponse(ctx, "probe", () => logProbe(env.DB, path, req, ip, ctx?.cf));
@@ -2514,6 +2537,12 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
   }
   if (path === "/capabilities" || path === "/api/capabilities") {
     return await handleCapabilities(req, env.DB, build, cacheVersion);
+  }
+  if (path === "/realtime" || path === "/realtime/") {
+    return await handleRealtime(req, env.DB, build, cacheVersion);
+  }
+  if (path === "/api/realtime") {
+    return await handleApiRealtime(req, env.DB, cacheVersion);
   }
   if (path === "/spoofing" || path === "/spoofing.xml" || path === "/api/spoofing-alerts") {
     return await handleSpoofing(req, env.DB, build, cacheVersion);
@@ -2730,21 +2759,63 @@ async function handleCapabilities(
   build?: BuildInfo,
   cacheVersion?: string,
 ): Promise<Response> {
+  const url = new URL(req.url);
+  const added = parseAddedBotSpecs(url.searchParams);
   return edgeCached(
     req,
-    300,
+    added.length > 0 ? 60 : 300,
     async () => {
-      const matrix = await capabilityMatrix(db);
-      if (new URL(req.url).pathname === "/api/capabilities") {
+      const matrix = await capabilityMatrix(db, { add: added });
+      if (url.pathname === "/api/capabilities") {
         return new Response(JSON.stringify(matrix), {
           headers: { "content-type": "application/json" },
         });
       }
-      return new Response(capabilityMatrixHtml(matrix, build), {
+      return new Response(capabilityMatrixHtml(matrix, build, { added }), {
         headers: { "content-type": "text/html; charset=utf-8" },
       });
     },
     cacheVersion,
+    ["add", "add_family", "add_ua"],
+  );
+}
+
+async function handleRealtime(
+  req: Request,
+  db: D1Database,
+  build?: BuildInfo,
+  cacheVersion?: string,
+): Promise<Response> {
+  return edgeCached(
+    req,
+    REALTIME_PAGE_TTL_SEC,
+    async () => {
+      const initial = await realtimeSnapshot(db);
+      return new Response(realtimePageHtml(initial, build), {
+        headers: { "content-type": "text/html; charset=utf-8" },
+      });
+    },
+    cacheVersion,
+    [],
+  );
+}
+
+async function handleApiRealtime(
+  req: Request,
+  db: D1Database,
+  cacheVersion?: string,
+): Promise<Response> {
+  return edgeCached(
+    req,
+    REALTIME_API_TTL_SEC,
+    async () => {
+      const snapshot = await realtimeSnapshot(db);
+      return new Response(JSON.stringify(snapshot), {
+        headers: { "content-type": "application/json" },
+      });
+    },
+    cacheVersion,
+    [],
   );
 }
 
@@ -2867,6 +2938,8 @@ function llmsTxtBody(origin: string): string {
     `- Home (mint trace): ${origin}/`,
     `- Traces browser: ${origin}/traces`,
     `- Analytics reports: ${origin}/reports`,
+    `- Realtime Crawl Observatory: ${origin}/realtime`,
+    `- Realtime Crawl Stream (JSON): ${origin}/api/realtime`,
     `- Bot Drift Watchlist (JSON): ${origin}/api/drift`,
     `- Bot Drift Watchlist (Atom 1.0): ${origin}/drift.xml`,
     `- robots.txt compliance scorecard: ${origin}/robots-scorecard`,

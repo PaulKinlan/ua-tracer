@@ -144,6 +144,9 @@ map_one() {
     capabilities.ts)
       printf '%s\n' tests/reports_test.ts tests/http_test.ts
       ;;
+    realtime.ts)
+      printf '%s\n' tests/unit_views_test.ts tests/http_test.ts
+      ;;
     spoof-alerts.ts)
       printf '%s\n' tests/changes_test.ts tests/cron_test.ts tests/http_test.ts
       ;;
@@ -196,7 +199,7 @@ map_one() {
         tests/http_test.ts
       ;;
     backfill-verified.ts)
-      printf '%s\n' tests/backfill_verified_test.ts tests/unit_bot_test.ts
+      printf '%s\n' tests/backfill_verified_test.ts tests/unit_bot_test.ts tests/cron_test.ts
       ;;
     deploy-check.ts)
       printf '%s\n' tests/deploy_check_test.ts

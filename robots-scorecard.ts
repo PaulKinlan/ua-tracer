@@ -36,6 +36,7 @@ export const SCORECARD_BOT_NAMES: readonly string[] = [
   "DuckDuckBot",
   "DuckAssistBot",
   "AhrefsBot",
+  "SeznamBot",
   "facebookexternalhit",
   "Slackbot",
   "CCBot",

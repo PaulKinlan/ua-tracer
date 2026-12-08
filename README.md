@@ -67,15 +67,17 @@ using the trusted edge connection IP (`CF-Connecting-IP` in Workers, **never** c
   `Slackbot`, `CCBot`, `Bytespider`), ranges for that address family are not published/unavailable,
   or no trusted peer address was recorded.
 
-Verified operators (13 published range feeds): **Googlebot, GPTBot, OAI-SearchBot, ChatGPT-User,
+Verified operators (14 published range feeds): **Googlebot, GPTBot, OAI-SearchBot, ChatGPT-User,
 Bingbot, ClaudeBot / Claude-User / Claude-SearchBot, Applebot, PerplexityBot, Perplexity-User,
-MistralAI-User, DuckDuckBot, DuckAssistBot, and AhrefsBot**.
+MistralAI-User, DuckDuckBot, DuckAssistBot, SeznamBot, and AhrefsBot**.
 
 Crawlers that document a reverse-DNS domain instead of IP ranges (**YandexBot**, **Baiduspider**,
-**Yahoo! Slurp**) are checked by forward-confirmed reverse DNS: the IP's PTR name must end in the
-operator's domain and resolve back to the same IP. Lookups go over DNS-over-HTTPS in the hourly cron,
-never on the request path; a visit is first tagged unverifiable, then re-tagged within the hour, and
-later visits from the same IP use the cached verdict for 7 days.
+**Yahoo! Slurp**, **Amazonbot**, **TelegramBot**, and **Twitterbot**) are checked by
+forward-confirmed reverse DNS: the IP's PTR name must end in the operator's domain and resolve back
+to the same IP. Lookups go over DNS-over-HTTPS in the hourly cron, never on the request path; a
+visit is first tagged unverifiable, then re-tagged within the hour, and later visits from the same
+IP use the cached verdict for 7 days. When published ranges or verification rules are updated, the
+hourly cron also sweeps existing traces automatically in resumable 10,000-row batches.
 
 ## Unsolicited & security recon probes
 
@@ -98,10 +100,14 @@ later visits from the same IP use the cached verdict for 7 days.
 - **`/robots-scorecard`** — robots.txt compliance scorecard: for each named bot over 30 days, how
   many traces fetched the robots.txt-disallowed `/r-disallowed/` trap, how many robots.txt requests
   named it (7 days), and spoofed-UA trap fetches kept apart from the real bot's verdict.
-- **`/capabilities`** — "Can bots use it?": a caniuse-style table of what each verified bot family
-  does with a page (CSS, fonts, AVIF, redirects, JS, ES modules, fetch, Wasm, workers, WebSocket,
-  WebMCP, UA client hints, Web Bot Auth, robots.txt and media-query traps) over 30 days of CIDR or
-  Web Bot Auth verified traces. JSON at `/api/capabilities`.
+- **`/realtime`** — Live Realtime Crawl Observatory: dark/light auto-refreshing stream of recent
+  crawls, edge PoP map, 60-sample activity pulse, JS depth tiering, live `/api/trace/{id}`
+  waterfall inspector, well-known fetches, and security recon events (JSON at `/api/realtime`).
+- **`/capabilities`** — "Can bots use it?": a caniuse-style table comparing 58 measured capabilities
+  (CSS, fonts, AVIF, redirects, JS, ES modules, fetch, Wasm, workers, WebSocket, WebMCP,
+  HTTP/2 & HTTP/3, TLS, UA client hints, Web Bot Auth, robots.txt and media-query traps) over 30
+  days of verified bot traffic, with `?add=` columns to compare browsers or unverified crawlers. JSON
+  at `/api/capabilities`.
 - **`/spoofing`** — bot spoofing alerts: an hourly detector flags any network that sends 5+ requests
   in 24 hours claiming a bot whose published IP ranges it is not in (once a week per bot and
   network). Atom at `/spoofing.xml`, JSON at `/api/spoofing-alerts`, and email/webhook delivery for

@@ -2,6 +2,14 @@
 import "./testenv.ts";
 import { describe, expect, test } from "vitest";
 import { PROBE_KINDS } from "../probes.ts";
+import {
+  classifyRealtimeGroup,
+  classifyRealtimeTier,
+  REALTIME_CLIENT_JS,
+  type RealtimeSnapshot,
+  realtimePageHtml,
+  summarizeRealtime,
+} from "../realtime.ts";
 import type { BotSpoofingRow, DailyActivityPoint } from "../reports.ts";
 import type { SecurityProbeRecord, SecurityProbeSummary } from "../security-probes.ts";
 import {
@@ -25,6 +33,7 @@ import {
   homepageHtml,
   KIND_ORDER,
   NON_BADGE_KINDS,
+  PENDING_SETTLE_MS,
   pageShell,
   parseGitCommit,
   reportsPageHtml,
@@ -1641,5 +1650,175 @@ describe("unit_views", () => {
     });
     expect(repHtml).toContain('href="/api/drift"');
     expect(repHtml).toContain('href="/drift.xml"');
+  });
+
+  test("pending settle state renders collecting/this-visit vs no-JS and emits 600x315 social meta tags", () => {
+    const now = Date.now();
+    const baseRec = {
+      ua: "Mozilla/5.0 Test",
+      ip: "198.51.100.1",
+      assetCount: 2,
+      jsRan: false,
+      kinds: ["css", "img"] as AssetKind[],
+      verified: null,
+    };
+    const traces: TraceStats[] = [
+      { ...baseRec, id: "cur-1", ts: now - 1000 },
+      { ...baseRec, id: "fresh-2", ts: now - Math.floor(PENDING_SETTLE_MS / 2) },
+      { ...baseRec, id: "old-3", ts: now - PENDING_SETTLE_MS - 5_000 },
+    ];
+    const home = homepageHtml({
+      id: "cur-1",
+      origin: "https://uatracer.com",
+      secret: "sec-1",
+      traces,
+      uaGroups: new Map(),
+      uaFilter: "",
+      totalTraces: 3,
+    });
+    expect(home).toContain("this visit");
+    expect(home).toContain("collecting…");
+    expect(home).toContain("no JS");
+    expect(home).toContain('<meta property="og:image:type" content="image/png">');
+    expect(home).toContain('<meta property="og:image:width" content="600">');
+    expect(home).toContain('<meta property="og:image:height" content="315">');
+    expect(home).toContain('<meta name="twitter:image:alt"');
+    expect(home).toContain('href="/realtime"');
+
+    const pageTraces: TraceStats[] = [
+      { ...baseRec, id: "fresh-only", ts: now - 2_000 },
+      { ...baseRec, id: "settled-only", ts: now - PENDING_SETTLE_MS - 1_000 },
+    ];
+    const tracesHtml = tracesPageHtml({
+      traces: pageTraces,
+      allTraces: pageTraces,
+      uaEntries: [],
+      uaFilter: "",
+      pathFilter: "",
+      jsOnly: false,
+      totalTraces: 2,
+      uaPage: 0,
+      reqPage: 0,
+      probes: [],
+      pathEntries: [],
+    });
+    expect(tracesHtml).toContain("collecting…");
+    expect(tracesHtml).toContain("no JS");
+
+    const freshDetail = traceDetailHtml(
+      {
+        id: "fresh-d",
+        secret: "sec",
+        ts: now - 1_000,
+        ua: baseRec.ua,
+        ip: baseRec.ip,
+        method: "GET",
+        headers: {},
+      },
+      [],
+    );
+    expect(freshDetail).toContain("⏳ JS pending…");
+    expect(freshDetail).toContain("Probes may still be arriving");
+
+    const settledDetail = traceDetailHtml(
+      {
+        id: "old-d",
+        secret: "sec",
+        ts: now - PENDING_SETTLE_MS - 5_000,
+        ua: baseRec.ua,
+        ip: baseRec.ip,
+        method: "GET",
+        headers: {},
+      },
+      [],
+    );
+    expect(settledDetail).toContain('<span class="badge no pill">No JS</span>');
+  });
+
+  test("realtime helpers, XSS escaping, zero inline script, and REALTIME_CLIENT_JS syntax", () => {
+    expect(classifyRealtimeTier(1, false, ["css"])).toBe("assets");
+    expect(classifyRealtimeTier(2, true, ["css", "js-ran"])).toBe("js");
+    expect(classifyRealtimeTier(3, true, ["css", "js-ran", "wasm-ran"])).toBe("deep");
+    expect(classifyRealtimeTier(0, false, [])).toBe("html");
+
+    expect(
+      classifyRealtimeGroup(
+        { slug: "googlebot", label: "Googlebot", category: "verified-crawler" },
+        "verified",
+        false,
+      ),
+    ).toBe("verified-bot");
+    expect(
+      classifyRealtimeGroup(
+        { slug: "gptbot", label: "GPTBot", category: "ai-bot" },
+        "verified",
+        false,
+      ),
+    ).toBe("ai-bot");
+    expect(
+      classifyRealtimeGroup(
+        { slug: "googlebot", label: "Googlebot", category: "verified-crawler" },
+        "unverified",
+        false,
+      ),
+    ).toBe("spoofed");
+    expect(
+      classifyRealtimeGroup({ slug: "chrome", label: "Chrome", category: "browser" }, null, false),
+    ).toBe("browser");
+
+    const now = 1_700_000_000_000;
+    const emptySnap: RealtimeSnapshot = {
+      serverTs: now,
+      windowLimit: 60,
+      summary: summarizeRealtime([], now),
+      traces: [],
+      probes: [],
+      securityProbes: [],
+    };
+    const emptyHtml = realtimePageHtml(emptySnap);
+    expect(emptyHtml).toContain("Realtime Crawl Observatory");
+    expect(emptyHtml).not.toContain("<script>");
+
+    const xssTraces: RealtimeSnapshot["traces"] = [
+      {
+        id: "t-xss",
+        ts: now - 500,
+        ua: "BadBot<script>alert(1)</script>/1.0",
+        headline: "BadBot<script>alert(1)</script>/1.0",
+        familySlug: "other",
+        familyLabel: "Other",
+        category: "other",
+        group: "other",
+        tier: "deep",
+        assetCount: 4,
+        jsRan: true,
+        kinds: ["css", "js-ran", "wasm-ran"],
+        verifiedStatus: "unverified",
+        botName: "Googlebot",
+        wbaVerified: false,
+        wbaAgent: null,
+        anomalyFlags: [],
+        country: "US",
+        colo: "LHR",
+        asn: 12345,
+        asOrg: "<img src=x onerror=alert(1)>Org",
+        httpProtocol: "HTTP/2",
+        tlsVersion: "TLSv1.3",
+        rttMs: 24,
+      },
+    ];
+    const richHtml = realtimePageHtml({
+      serverTs: now,
+      windowLimit: 60,
+      summary: summarizeRealtime(xssTraces, now),
+      traces: xssTraces,
+      probes: [],
+      securityProbes: [],
+    });
+    expect(richHtml).not.toContain("<script>alert(1)</script>");
+    expect(richHtml).not.toContain("<img src=x onerror=alert(1)>");
+    expect(richHtml).toContain('src="/static/realtime.js');
+    // Must compile with zero JS syntax errors.
+    expect(() => new Function(REALTIME_CLIENT_JS)).not.toThrow();
   });
 });

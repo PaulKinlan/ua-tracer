@@ -1,9 +1,10 @@
 // Hourly scheduled maintenance pass on Cloudflare Workers Cron Triggers:
 // repairs settled trace stats, prunes expired unsolicited & security probes,
 // records run evidence in D1, and drives /api/health's `repair` status.
-import { refreshBotRanges } from "./bot-verification.ts";
-import { refreshStatsSnapshots } from "./snapshots.ts";
+
 import { type BackfillResult, DEFAULT_SETTLE_MS, maxHitRowid, runBackfill } from "./backfill.ts";
+import { runVerifiedBackfillStep } from "./backfill-verified.ts";
+import { refreshBotRanges } from "./bot-verification.ts";
 import {
   detectCapabilityChanges,
   dispatchChangeNotifications,
@@ -11,9 +12,10 @@ import {
   scanHistoricalChangesIfNeeded,
 } from "./changes.ts";
 import { runDatasetExport } from "./dataset.ts";
-import { refreshDailyRollups } from "./reports.ts";
 import { runRdnsVerification } from "./rdns.ts";
+import { refreshDailyRollups } from "./reports.ts";
 import { pruneExpiredSecurityProbes } from "./security-probes.ts";
+import { refreshStatsSnapshots } from "./snapshots.ts";
 import { runSpoofAlerts } from "./spoof-alerts.ts";
 import { getRepairStatus, pruneExpiredProbes, setRepairStatus } from "./storage.ts";
 
@@ -110,6 +112,9 @@ export interface RepairStatus {
   /** Bot range feeds refreshed this run, and the ones whose fetch failed. */
   rangesRefreshed?: number;
   rangesFailed?: string[];
+  verifiedBackfillScanned?: number;
+  verifiedBackfillUpdated?: number;
+  verifiedBackfillCompleted?: boolean;
   error?: string;
 }
 
@@ -154,6 +159,9 @@ export async function runRepairPass(
       ? await opts.backfill(db)
       : await runBackfill(db, { now, log, ...(since ? { since } : {}) });
     const tsNow = now();
+    // Refresh bot CIDRs first so cron-time backfill & rDNS steps see up-to-date ranges in D1.
+    const ranges = await refreshBotRanges(db, { fetch: opts.rangeFetch, now: () => tsNow });
+    const verifiedBackfill = await runVerifiedBackfillStep(db, { now: tsNow, log });
     // Before rollups and snapshots, so reverse-DNS verdicts land in this run's aggregates.
     const rdns = await runRdnsVerification(db, { now: tsNow, fetchImpl: opts.fetchImpl, log });
     // Re-tagged traces can be up to two days old: refresh those days' rollups too.
@@ -163,17 +171,32 @@ export async function runRepairPass(
         : [];
     const rollups = since
       ? await refreshDailyRollups(db, tsNow, {
-          traceDays: [...new Set([...(result.touchedDays ?? []), ...rdnsDays])].sort(),
+          traceDays: [
+            ...new Set([
+              ...(result.touchedDays ?? []),
+              ...verifiedBackfill.touchedDays,
+              ...rdnsDays,
+            ]),
+          ].sort(),
           securitySinceMs: since.traceTs,
         })
       : await refreshDailyRollups(db, tsNow);
+    if (verifiedBackfill.updated > 0 || rdns.retagged > 0) {
+      try {
+        await db
+          .prepare(
+            "DELETE FROM stats_snapshots WHERE key IN ('capability-matrix:v2', 'robots-scorecard')",
+          )
+          .run();
+      } catch {
+        // Best-effort cache invalidation; snapshots also expire after 1 hour.
+      }
+    }
     try {
       await refreshStatsSnapshots(db, tsNow);
     } catch (err) {
       log(`[cron] stats snapshot refresh failed: ${bounded(err)}`);
     }
-    // Kept off the request path: a failed feed only leaves the stored ranges to age out.
-    const ranges = await refreshBotRanges(db, { fetch: opts.rangeFetch, now: () => tsNow });
     const prunedProbes = await pruneExpiredProbes(db, tsNow);
     const prunedSecurityProbes = await pruneExpiredSecurityProbes(db, tsNow);
     const historical = await scanHistoricalChangesIfNeeded(db, tsNow);
@@ -219,6 +242,9 @@ export async function runRepairPass(
       datasetDaysExported: dataset.exported.length,
       rangesRefreshed: ranges.refreshed,
       rangesFailed: ranges.failed,
+      verifiedBackfillScanned: verifiedBackfill.scanned,
+      verifiedBackfillUpdated: verifiedBackfill.updated,
+      verifiedBackfillCompleted: verifiedBackfill.completed,
     };
   } catch (err) {
     status = {

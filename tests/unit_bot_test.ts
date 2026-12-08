@@ -15,6 +15,7 @@ import {
   RDNS_BOTS,
   RDNS_CACHE_TTL_MS,
   RDNS_ERROR_BACKOFF_MS,
+  rdnsBotForUa,
   resetRdnsSchemaFlag,
   reverseName,
   runRdnsVerification,
@@ -680,5 +681,88 @@ describe("forward-confirmed reverse DNS", () => {
       { id: "claimed", verified_status: "unverifiable" },
       { id: "peer", verified_status: "verified" },
     ]);
+  });
+
+  test("Anthropic supplemental AS396982 ranges verify Claude-User/ClaudeBot/Claude-SearchBot while staying fail-closed unseeded", async () => {
+    await seedBotRanges({ ClaudeBot: ["160.79.104.0/23"] });
+    // 160.79.106.247 is outside bots.json /23 (160.79.104-105.*), inside Anthropic's documented AS396982 /21 block.
+    for (const [ip, ua] of [
+      ["160.79.106.247", "Claude-User/1.0"],
+      ["153.61.208.5", "ClaudeBot/1.0 (+mailto:claudebot@anthropic.com)"],
+      ["2607:6bc0::1", "Claude-SearchBot/1.0"],
+    ]) {
+      const v = await classifyBot(ip, ua, { db: testDb() });
+      expect(v?.bot, `${ua} @ ${ip}`).toBe("ClaudeBot");
+      expect(v?.status, `${ua} @ ${ip}`).toBe("verified");
+    }
+
+    const spoof = await classifyBot("198.51.100.42", "Claude-User/1.0", { db: testDb() });
+    expect(spoof?.bot).toBe("ClaudeBot");
+    expect(spoof?.status).toBe("unverified");
+
+    // When bots.json is neither seeded nor reachable, supplemental prefixes must NOT shortcut fail-closed behavior.
+    await clearDb();
+    await withMockFetch(globalThis.fetch, async () => {
+      const unseeded = await classifyBot("160.79.106.247", "Claude-User/1.0", { db: testDb() });
+      expect(unseeded?.bot).toBe("ClaudeBot");
+      expect(unseeded?.status).toBe("unverifiable");
+    });
+  });
+
+  test("SeznamBot verifies against published CIDRs", async () => {
+    await seedBotRanges({ SeznamBot: ["77.75.77.0/24"] });
+    const ok = await classifyBot(
+      "77.75.77.15",
+      "Mozilla/5.0 (compatible; SeznamBot/4.0; +http://napoveda.seznam.cz/seznambot-intro/)",
+      {
+        db: testDb(),
+      },
+    );
+    expect(ok?.bot).toBe("SeznamBot");
+    expect(ok?.status).toBe("verified");
+
+    const spoof = await classifyBot("198.51.100.9", "Mozilla/5.0 (compatible; SeznamBot/4.0)", {
+      db: testDb(),
+    });
+    expect(spoof?.bot).toBe("SeznamBot");
+    expect(spoof?.status).toBe("unverified");
+  });
+
+  test("FCrDNS verifies Amazonbot, TelegramBot, and Twitterbot without TelegramBot->Twitterbot collision", async () => {
+    const cases: Array<{ ua: string; expectedBot: string; ip: string; rev: string; ptr: string }> =
+      [
+        {
+          ua: "Mozilla/5.0 (compatible; Amazonbot/0.1; +https://developer.amazon.com/support/amazonbot)",
+          expectedBot: "Amazonbot",
+          ip: "54.239.1.5",
+          rev: "5.1.239.54.in-addr.arpa",
+          ptr: "crawl-54-239-1-5.crawl.amazonbot.amazon",
+        },
+        {
+          ua: "TelegramBot (like TwitterBot)",
+          expectedBot: "TelegramBot",
+          ip: "149.154.167.41",
+          rev: "41.167.154.149.in-addr.arpa",
+          ptr: "tbot.telegram.org",
+        },
+        {
+          ua: "Twitterbot/1.0",
+          expectedBot: "Twitterbot",
+          ip: "199.16.156.10",
+          rev: "10.156.16.199.in-addr.arpa",
+          ptr: "crawl.twttr.com",
+        },
+      ];
+    for (const c of cases) {
+      const bot = rdnsBotForUa(c.ua);
+      expect(bot?.name, c.ua).toBe(c.expectedBot);
+      const verdict = await forwardConfirmedRdns(
+        c.ip,
+        bot!,
+        fakeDoh({ [c.rev]: [`${c.ptr}.`] }, { [`A ${c.ptr}`]: [c.ip] }),
+      );
+      expect(verdict.status, c.expectedBot).toBe("verified");
+      expect(verdict.hostname).toBe(c.ptr);
+    }
   });
 });

@@ -22,6 +22,10 @@ export const RDNS_BOTS: readonly RdnsBot[] = [
     suffixes: ["crawl.baidu.com", "crawl.baidu.jp"],
   },
   { name: "Yahoo! Slurp", uaMatches: ["Yahoo! Slurp"], suffixes: ["crawl.yahoo.net"] },
+  { name: "Amazonbot", uaMatches: ["Amazonbot"], suffixes: ["crawl.amazonbot.amazon"] },
+  // TelegramBot's UA includes "(like TwitterBot)", so it must match before Twitterbot.
+  { name: "TelegramBot", uaMatches: ["TelegramBot"], suffixes: ["telegram.org"] },
+  { name: "Twitterbot", uaMatches: ["Twitterbot"], suffixes: ["twttr.com"] },
 ];
 
 export const RDNS_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;

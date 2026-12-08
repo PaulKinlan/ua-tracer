@@ -314,6 +314,7 @@ tr:hover td { background: var(--bg-secondary); }
 .badge.verified { background: #d8f5d8; color: #14532d; border-color: #9fd9a0; }
 .badge.unverified { background: #f5dada; color: #7f1d1d; border-color: #e0a3a3; }
 .badge.unverifiable { background: #f0eee6; color: #555; border-color: #ccc8be; }
+.badge.pending { background: #e7eefb; color: #1a4080; border-color: #93b4ec; }
 .badge.meta { background: var(--bg-secondary); color: var(--muted); border-color: var(--border); font-weight: 500; }
 .badge.sec { background: #f5e6c8; color: #663c00; border-color: #dfbe78; }
 @media (prefers-color-scheme: dark) {
@@ -323,6 +324,7 @@ tr:hover td { background: var(--bg-secondary); }
   .badge.verified { background: #16351a; color: #b6e8bb; border-color: #2f6b35; }
   .badge.unverified { background: #3a1717; color: #f0b4b4; border-color: #6b2f2f; }
   .badge.unverifiable { background: #2a2723; color: #aaa; border-color: #3a362f; }
+  .badge.pending { background: #1d2d4a; color: #9ec5ff; border-color: #35578f; }
   .badge.sec { background: #3a2b10; color: #f0d090; border-color: #6b4e1b; }
 }
 .kinds { display: flex; gap: 0.4em; flex-wrap: wrap; align-items: center; }
@@ -520,6 +522,7 @@ function quickLinks(opts: { currentId?: string; origin?: string; build?: BuildIn
     <span class="qn-label">Browse, reports &amp; filter</span>
     <div class="qn-pills">
       ${pill("/traces", "list", "All recent requests")}
+      ${pill("/realtime", "health", "Realtime dashboard")}
       ${pill("/reports", "chart", "Reports & matrix")}
       ${pill("/changes", "health", "Capability changes")}
       ${pill("/robots-scorecard", "bot", "robots.txt scorecard")}
@@ -591,6 +594,7 @@ export function pageShell(
     `<a href="${href}"${active ? ' class="is-active" aria-current="page"' : ""}>${label}</a>`;
   const siteNav = `<nav class="site-nav" aria-label="Primary">
     ${navLink("/", "Live", canonicalPath === "/")}
+    ${navLink("/realtime", "Realtime", canonicalPath === "/realtime")}
     ${navLink("/traces", "Traces", canonicalPath === "/traces" || canonicalPath.startsWith("/trace/"))}
     ${navLink("/reports", "Reports", canonicalPath === "/reports" || canonicalPath.startsWith("/agent/"))}
     ${navLink("/capabilities", "Capabilities", canonicalPath === "/capabilities")}
@@ -652,7 +656,7 @@ ${extraHead}
 </header>
 ${body}
 <footer>
-  <p>ua-tracer &middot; <a href="/reports">reports</a> &middot; <a href="/changes">changes</a> &middot; <a href="/robots-scorecard">robots.txt scorecard</a> &middot; <a href="/spoofing">spoofing alerts</a> &middot; <a href="/capabilities">can bots use it?</a> &middot; <a href="/links">test your agent</a> &middot; <a href="/dataset">open dataset</a> &middot; <a href="/traces">traces</a> &middot; <a href="/compare">compare</a> &middot; <a href="/security">security</a> &middot; <a href="/about">about</a> &middot; <a href="/api/health">health</a> &middot; <a href="https://paul.kinlan.me">paul.kinlan.me</a> &middot; <a href="https://aifoc.us">aifoc.us</a> &middot; <a href="${REPO_URL}">source on GitHub</a></p>
+  <p>ua-tracer &middot; <a href="/realtime">realtime</a> &middot; <a href="/reports">reports</a> &middot; <a href="/changes">changes</a> &middot; <a href="/robots-scorecard">robots.txt scorecard</a> &middot; <a href="/spoofing">spoofing alerts</a> &middot; <a href="/capabilities">can bots use it?</a> &middot; <a href="/links">test your agent</a> &middot; <a href="/dataset">open dataset</a> &middot; <a href="/traces">traces</a> &middot; <a href="/compare">compare</a> &middot; <a href="/security">security</a> &middot; <a href="/about">about</a> &middot; <a href="/api/health">health</a> &middot; <a href="https://paul.kinlan.me">paul.kinlan.me</a> &middot; <a href="https://aifoc.us">aifoc.us</a> &middot; <a href="${REPO_URL}">source on GitHub</a></p>
   <p class="observatory-spine">Web Platform Observatory: <a href="https://chromestatuslite.com">ChromeStatusLite</a> &middot; <a href="https://timetostable.com">Time to Stable</a> &middot; <a href="https://iwanttouse.com">iwanttouse.com</a> &middot; <a href="https://gendn.dev">gendn</a> &middot; <a href="https://chrome-platform-showcase.com">Chrome Platform Showcase</a></p>${buildMetaLine}
 </footer>
 </main>
@@ -784,12 +788,22 @@ function edgeBadges(cf?: TraceStats["cf"]): string {
   return parts.join("");
 }
 
-function traceRows(traces: TraceStats[]): string {
+export const PENDING_SETTLE_MS = 15_000;
+
+function traceRows(traces: TraceStats[], opts?: { currentId?: string; now?: number }): string {
   return traces
     .map((t) => {
+      const isPending =
+        !t.jsRan &&
+        (t.id === opts?.currentId ||
+          (opts?.now !== undefined && opts.now - t.ts >= 0 && opts.now - t.ts < PENDING_SETTLE_MS));
       const js = t.jsRan
         ? '<span class="badge yes">JS ran</span>'
-        : '<span class="badge no">no JS</span>';
+        : isPending
+          ? '<span class="badge pending" title="Just received — CSS, image, JS, and delayed timer probes may still be arriving. Open the trace or refresh in a few seconds for final results.">⏳ collecting…</span>'
+          : '<span class="badge no">no JS</span>';
+      const thisVisit =
+        t.id === opts?.currentId ? '<span class="badge meta">this visit</span>' : "";
       const full = t.ua || "";
       const fullSafe = escapeHtml(full);
       const uaCell = full
@@ -803,9 +817,9 @@ function traceRows(traces: TraceStats[]): string {
   <td class="ua-cell">${uaCell}</td>
   <td class="mono">${t.assetCount}</td>
 </tr>
-<tr class="pills-row"><td colspan="3"><div class="kinds-cell">${js}${verifiedBadge(t.verified)}${edgeBadges(
-        t.cf,
-      )}${kindBadges(t.kinds)}</div></td></tr>`;
+<tr class="pills-row"><td colspan="3"><div class="kinds-cell">${js}${thisVisit}${verifiedBadge(
+        t.verified,
+      )}${edgeBadges(t.cf)}${kindBadges(t.kinds)}</div></td></tr>`;
     })
     .join("\n");
 }
@@ -889,15 +903,20 @@ export function homepageHtml(opts: HomepageOpts): string {
 <meta property="og:description" content="See what a user agent downloads, follows, and executes.">
 <meta property="og:type" content="website">
 <meta property="og:image" content="${CANONICAL_ORIGIN}${base}/og-image.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="600">
+<meta property="og:image:height" content="315">
+<meta property="og:image:alt" content="ua-tracer Open Graph probe image">
 <meta property="og:url" content="${CANONICAL_ORIGIN}/">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="ua-tracer">
 <meta name="twitter:description" content="See what a user agent downloads, follows, and executes.">
 <meta name="twitter:image" content="${CANONICAL_ORIGIN}${base}/twitter-image.png">
+<meta name="twitter:image:alt" content="ua-tracer X / Twitter card probe image">
 `;
   const recentLimit = uaFilter ? REQ_PAGE_SIZE : HOMEPAGE_RECENT_LIMIT;
   const shownTraces = traces.slice(0, recentLimit);
-  const rows = traceRows(shownTraces);
+  const rows = traceRows(shownTraces, { currentId: id, now: Date.now() });
 
   const tracesHref = uaFilter ? `/traces?ua=${encodeURIComponent(uaFilter)}` : "/traces";
   const table = traces.length
@@ -1005,6 +1024,9 @@ ${REQ_TABLE_HEAD}
       <p>Every visit mints isolated probe URLs under <code>${escapeHtml(
         base,
       )}/…</code> so we can measure whether a visitor only reads HTML or parses CSS, follows nested assets, evaluates media queries, runs JS/Wasm/Workers, and actuates forms.</p>
+      <p class="muted" style="font-size:0.86em;margin-bottom:0.8em"><strong>Heads up:</strong> probes for <code>${escapeHtml(
+        id,
+      )}</code> are firing right now in the background (including a 1.5s delayed JS check &amp; client timing beacon). A brand-new load starts at <code>0</code> assets / <em>collecting…</em> until those sub-requests finish — click <strong>Inspect your trace</strong> to watch results arrive live, or open the <a href="/realtime">Realtime dashboard</a>.</p>
     </div>
     <div class="hero-actions">
       <a class="btn-primary" href="/trace/${escapeHtml(id)}" ping="${base}/ping">Inspect your trace →</a>
@@ -1085,7 +1107,7 @@ ${REQ_TABLE_HEAD}
   <h2>Recent homepage requests</h2>
   <a class="see-all" href="${tracesHref}">Browse all ${totalTraces.toLocaleString()} traces →</a>
 </div>
-<p>Newest first. Showing up to ${recentLimit} recent loads of <code>/</code>.${
+<p>Newest first. Showing up to ${recentLimit} recent loads of <code>/</code> (cached for 60s; brand-new loads show <em>collecting…</em> until subresources and delayed JS probes settle).${
     uaFilter ? ` Filtered to user agents containing <code>${escapeHtml(uaFilter)}</code>.` : ""
   }</p>
 ${filterBar}
@@ -1338,7 +1360,7 @@ export function tracesPageHtml(opts: TracesOpts): string {
     : pager(reqPage, totalCount, REQ_PAGE_SIZE, (p) =>
         tracesUrl(uaFilter, jsOnly, uaPage, p, filters, pathFilter),
       );
-  const rows = traceRows(reqSlice);
+  const rows = traceRows(reqSlice, { now: Date.now() });
   const table =
     reqSlice.length > 0
       ? `<div class="scrollx"><table>
@@ -2037,6 +2059,12 @@ export function traceDetailHtml(
     }</span>`;
   }
 
+  const jsPending = !jsRan && Date.now() - t0 < PENDING_SETTLE_MS;
+  const jsCapPill = jsRan
+    ? '<span class="badge yes pill">JS Ran</span>'
+    : jsPending
+      ? '<span class="badge pending pill" title="Subresources and JS probes may still be arriving — this page auto-updates as hits land.">⏳ JS pending…</span>'
+      : '<span class="badge no pill">No JS</span>';
   const capPills = [
     `<a class="badge meta pill" href="/agent/${escapeHtml(encodeURIComponent(family.slug))}" title="Agent family: ${escapeHtml(family.label)}">${escapeHtml(family.label)}</a>`,
     verifiedBadge(trace.verified),
@@ -2047,7 +2075,7 @@ export function traceDetailHtml(
     cf?.country ? `<span class="badge meta pill">${escapeHtml(cf.country)}</span>` : "",
     cf?.httpProtocol ? `<span class="badge meta pill">${escapeHtml(cf.httpProtocol)}</span>` : "",
     cf?.tlsVersion ? `<span class="badge meta pill">${escapeHtml(cf.tlsVersion)}</span>` : "",
-    `<span class="badge ${jsRan ? "yes" : "no"} pill">${jsRan ? "JS Ran" : "No JS"}</span>`,
+    jsCapPill,
     kinds.has("wasm-ran") ? '<span class="badge kind pill">Wasm</span>' : "",
     kinds.has("worker-ran") || kinds.has("worker")
       ? '<span class="badge kind pill">Worker</span>'
@@ -2358,7 +2386,11 @@ browser&apos;s <code>performance.timeOrigin</code> (<code>t = 0</code> when navi
 <p><a href="/">← all traces</a> &middot; <a href="/traces">browse traces</a> &middot; <a href="/reports">reports</a> &middot; <a href="/agent/${escapeHtml(encodeURIComponent(family.slug))}">${escapeHtml(family.label)} profile</a></p>
 <h2>Trace <code>${escapeHtml(id)}</code></h2>
 <div class="live-watch" data-trace-live data-trace-id="${escapeHtml(id)}" data-hit-count="${hits.length}" data-trace-ts="${t0}">
-  <span class="muted" data-live-status></span>
+  <span class="muted" data-live-status>${
+    Date.now() - t0 < 120_000
+      ? "Probes may still be arriving (delayed JS &amp; timing beacons take ~2s) — keep this page open or refresh for updates."
+      : ""
+  }</span>
   <button type="button" data-live-toggle hidden>Pause</button>
   <a href="/api/trace/${encodeURIComponent(id)}">View JSON</a>
 </div>

@@ -30,11 +30,11 @@
     "test": "bash tools/full-gate.sh"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.6.9",
-    "@cloudflare/workers-types": "^5.20261201.1",
-    "@types/node": "^24.19.4",
+    "@biomejs/biome": "^2.6.10",
+    "@cloudflare/workers-types": "^5.20261209.1",
+    "@types/node": "^24.19.5",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2",
-    "wrangler": "^4.171.0"
+    "wrangler": "^4.173.1"
   }
 }

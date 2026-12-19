@@ -4,8 +4,10 @@
 #  1. `fast-gate.sh` against the PR's base: fmt + lint + typecheck, the gate guards, the
 #     suites the delta affects, and a hard failure on any changed path no suite covers. An
 #     affected browser journey is skipped with a warning (FAST_GATE_SKIP_BROWSER=1).
-#  2. Every hermetic suite, whatever the delta. The browser journey is excluded: it needs a
-#     local Chrome bridge and already fails headless on main (css-fine/css-hover).
+#  2. Every hermetic suite, whatever the delta.
+#  3. The real-browser journey against the runner's preinstalled Google Chrome (headless, over a
+#     loopback bridge to the Worker handler, still no network). It is what proves a real engine
+#     fires the SSE, `<a ping>`, pagehide and other JS-only probes.
 name: ci
 
 on:
@@ -48,3 +50,6 @@ jobs:
 
       - name: Every hermetic suite
         run: npx vitest run --exclude '**/browser_journey_test.ts'
+
+      - name: Real-browser journey (headless Chrome)
+        run: npx vitest run tests/browser_journey_test.ts

@@ -132,6 +132,10 @@ async function launchChrome(
       "--no-first-run",
       "--no-default-browser-check",
       "--disable-dev-shm-usage",
+      // Headless Chrome has no mouse, so it reports (pointer: none) and (hover: none) and never
+      // fetches the css-fine / css-hover probes. Declare a fine, hovering pointer like a desktop
+      // browser (ui::PointerType fine = 4, ui::HoverType hover = 2) so those probes are testable.
+      "--blink-settings=primaryPointerType=4,availablePointerTypes=4,primaryHoverType=2,availableHoverTypes=2",
       `--user-data-dir=${profileDir}`,
       "--remote-debugging-port=0",
       `--user-agent=${UA}`,
@@ -386,7 +390,10 @@ describe("browser_journey", () => {
         "css-bg",
         "css-font",
         "css-import",
+        "css-import-print",
+        "shadow-img",
         "js-ran",
+        "js-delayed",
         "module",
         "module-ran",
         "fetch-ran",
@@ -418,6 +425,10 @@ describe("browser_journey", () => {
       expect(kinds.has("css-print-bg")).toBe(false);
       expect(kinds.has("css-scripting-none")).toBe(false);
       expect(kinds.has("agent-form")).toBe(false);
+      // JS is on, so the <noscript> image must not load, and a browser never fetches the
+      // robots.txt-disallowed trap.
+      expect(kinds.has("noscript-img")).toBe(false);
+      expect(kinds.has("robots-disallowed")).toBe(false);
       expect(kinds.has("webmcp-tool")).toBe(false);
 
       // At least one sub-request carried the `ua-tracer-trace` cookie back cleanly without exposing raw value.
@@ -460,10 +471,35 @@ describe("browser_journey", () => {
       expect(servedProbeResponses.length).toBeGreaterThanOrEqual(hits.length - 1);
 
       // Verify /trace/{id} (including /static/trace-live.js), /about, and /reports load cleanly.
+      // Reach the trace page by clicking the homepage's "Inspect your trace" link, the way a
+      // visitor does, so a real engine fires its `<a ping>` hyperlink-auditing beacon.
       const traceLoaded = cdp.once("Page.loadEventFired");
-      await cdp.send("Page.navigate", { url: `${bridge.origin}/trace/${trace.id}` }, sessionId);
+      const clicked = (await cdp.send(
+        "Runtime.evaluate",
+        {
+          expression: `(() => {
+            const a = document.querySelector('a.btn-primary[ping]');
+            if (!a) return null;
+            const ping = a.getAttribute('ping');
+            a.click();
+            return ping;
+          })()`,
+          returnByValue: true,
+        },
+        sessionId,
+      )) as { result: { value: string | null } };
+      expect(clicked.result.value).toBe(`/r/${trace.id}/${trace.secret}/ping`);
       await traceLoaded;
       await new Promise((r) => setTimeout(r, 500));
+
+      // Chromium sends the ping as a POST with `text/ping` and, for a same-origin link, both
+      // Ping-From (the page the link was on) and Ping-To (the link target).
+      const pingHit = (await listHits(db, trace.id)).find((h) => h.kind === "ping");
+      expect(pingHit, "the <a ping> beacon was recorded").toBeDefined();
+      expect(pingHit!.method).toBe("POST");
+      expect(pingHit!.headers["content-type"]).toBe("text/ping");
+      expect(pingHit!.headers["ping-from"]).toBe(`${bridge.origin}/`);
+      expect(pingHit!.headers["ping-to"]).toBe(`${bridge.origin}/trace/${trace.id}`);
 
       // Navigating away from `/` fires the `pagehide` leave beacon on the original trace.
       const hitsAfterNav = await listHits(db, trace.id);

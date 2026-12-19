@@ -22,6 +22,7 @@ import {
   redactTestLinkParam,
   seedTrace,
 } from "../storage.ts";
+import { disallowedAssetBase, PROBE_KIND_BY_ASSET, PROBE_KINDS } from "../probes.ts";
 import {
   clearDb,
   connInfo,
@@ -1066,12 +1067,29 @@ describe("http", () => {
     const pingRes = await handler(
       req(`/r/${id}/${secret}/ping`, {
         method: "POST",
-        headers: { "content-type": "text/ping", "ping-from": "https://uatracer.com/" },
+        headers: {
+          "content-type": "text/ping",
+          "ping-from": "https://uatracer.com/",
+          "ping-to": `https://uatracer.com/trace/${id}`,
+          "user-agent": UA,
+        },
         body: "PING",
       }),
       testEnv(),
     );
     expect(pingRes.status).toBe(204);
+    expect(await pingRes.text()).toBe("");
+    // The hyperlink-auditing POST is recorded as a `ping` hit with its method and the
+    // Ping-From / Ping-To headers kept, which is what the trace page's
+    // "sent <a ping> POST beacon" check reads.
+    const pingHit = (await listHits(testDb(), id)).find((h) => h.kind === "ping");
+    expect(pingHit).toBeDefined();
+    expect(pingHit!.method).toBe("POST");
+    expect(pingHit!.ua).toBe(UA);
+    expect(pingHit!.headers["content-type"]).toBe("text/ping");
+    expect(pingHit!.headers["ping-from"]).toBe("https://uatracer.com/");
+    expect(pingHit!.headers["ping-to"]).toBe(`https://uatracer.com/trace/${id}`);
+    expect((await getTraceStats(testDb(), id))?.kinds).toContain("ping");
 
     expect((await handler(req(`/r/${id}/${secret}/fetch-later`), testEnv())).status).toBe(204);
     expect(
@@ -1079,10 +1097,21 @@ describe("http", () => {
         .status,
     ).toBe(204);
 
-    const sseRes = await handler(req(`/r/${id}/${secret}/sse`), testEnv());
+    const sseRes = await handler(
+      req(`/r/${id}/${secret}/sse`, { headers: { accept: "text/event-stream" } }),
+      testEnv(),
+    );
     expect(sseRes.status).toBe(200);
     expect(sseRes.headers.get("content-type")).toContain("text/event-stream");
-    expect(await sseRes.text()).toContain(`"id":"${id}"`);
+    expect(sseRes.headers.get("cache-control")).toContain("no-store");
+    // A well-formed single SSE message: one `data:` line, terminated by a blank line,
+    // carrying JSON an EventSource `onmessage` handler can parse.
+    const sseBody = await sseRes.text();
+    expect(sseBody).toMatch(/^data: .+\n\n$/);
+    expect(JSON.parse(sseBody.slice("data: ".length).trim())).toEqual({ ok: true, id });
+    const sseHit = (await listHits(testDb(), id)).find((h) => h.kind === "sse");
+    expect(sseHit?.method).toBe("GET");
+    expect(sseHit?.headers.accept).toBe("text/event-stream");
 
     const redirRes = await handler(req(`/r/${id}/${secret}/redirect.png`), testEnv());
     expect(redirRes.status).toBe(302);
@@ -1818,5 +1847,50 @@ describe("http", () => {
     } finally {
       (globalThis as Record<string, unknown>).caches = origCaches;
     }
+  });
+  // Every probe asset in the URL contract must be recorded as a hit of its declared kind, with
+  // the method it arrived with. This catches a probe whose route answers but never logs, or
+  // logs under the wrong kind, which per-asset spot checks above don't cover for every kind.
+  test("every probe asset records a hit of its declared kind", async () => {
+    const { id, secret } = await mint();
+    const postAssets = new Set([
+      "ping",
+      "pagehide",
+      "timing",
+      "csp-report",
+      "report",
+      "harness",
+      "webmcp-tool",
+      "agent-form",
+    ]);
+    const entries = Object.entries(PROBE_KIND_BY_ASSET);
+    expect(entries.length).toBeGreaterThan(0);
+    const seenKinds = new Set<string>();
+    for (const [asset, kind] of entries) {
+      const method = postAssets.has(asset) ? "POST" : "GET";
+      const base = asset === "trap.png" ? disallowedAssetBase(id, secret) : `/r/${id}/${secret}`;
+      const before = (await listHits(testDb(), id)).length;
+      const res = await handler(
+        req(`${base}/${asset}`, {
+          method,
+          headers: { "user-agent": UA, "content-type": "application/json" },
+          ...(method === "POST" ? { body: "{}" } : {}),
+        }),
+        testEnv(),
+        connInfo(IP),
+      );
+      await res.arrayBuffer();
+      expect(res.status, `${asset} status`).not.toBe(404);
+      expect(res.status, `${asset} status`).toBeLessThan(500);
+      const hits = await listHits(testDb(), id);
+      expect(hits.length, `${asset} recorded one hit`).toBe(before + 1);
+      const hit = hits.find((h) => h.kind === kind && h.method === method);
+      expect(hit, `${asset} recorded as ${kind}`).toBeDefined();
+      expect(hit!.ua).toBe(UA);
+      seenKinds.add(kind);
+    }
+    expect([...seenKinds].sort()).toEqual([...PROBE_KINDS].sort());
+    const stats = await getTraceStats(testDb(), id);
+    for (const kind of PROBE_KINDS) expect(stats?.kinds, kind).toContain(kind);
   });
 });

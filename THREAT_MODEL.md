@@ -142,10 +142,10 @@ Actors:
   evaluates probe state over loopback CDP (`Runtime.evaluate`, tools/prod-probe-loop.ts:236), and
   writes artifacts under `ARTIFACT_DIR` (tools/prod-probe-loop.ts:38). Creates ordinary public
   traffic on demand only.
-- **`tests/browser_journey_test.ts` — in-process browser journey** (full gate only): spawns Chrome
-  with a throwaway dir named `chrome-profile-` (tests/browser_journey_test.ts:291), navigates only
-  its local loopback bridge via `Page.navigate` (tests/browser_journey_test.ts:326), and inspects
-  DOM state via `Runtime.evaluate` (tests/browser_journey_test.ts:338).
+- **`tests/browser_journey_test.ts` — in-process browser journey** (full gate and CI): spawns Chrome
+  with a throwaway dir named `chrome-profile-` (tests/browser_journey_test.ts:295), navigates only
+  its local loopback bridge via `Page.navigate` (tests/browser_journey_test.ts:330), and inspects
+  DOM state via `Runtime.evaluate` (tests/browser_journey_test.ts:342).
 - **`/api/health`, `/health`, and `/healthz` status disclosures** (`repairHealth`, server.ts:2383-2398):
   exposes build ID, validated git commit metadata (`parseGitCommit`, views.ts:143), repair
   timestamps, and `REPAIR_ENV_VAR` readiness (`crons.ts`, crons.ts:21) — deliberately

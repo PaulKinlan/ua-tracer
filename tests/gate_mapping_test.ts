@@ -870,7 +870,7 @@ describe("gate_mapping", () => {
       },
       {
         name: "in-range wrong line on literal-anchored config citation",
-        from: "`chrome-profile-` (tests/browser_journey_test.ts:291)",
+        from: "`chrome-profile-` (tests/browser_journey_test.ts:295)",
         to: "`chrome-profile-` (tests/browser_journey_test.ts:10)",
         expect: /cites tests\/browser_journey_test\.ts:10, but nothing it names is on that line/,
       },

@@ -56,7 +56,7 @@ bash tools/check-cmd.sh --install
 | `tests/migration_test.ts`          | Deno KV NDJSON -> chunked D1 SQL (<90KB, no transactions) -> SQLite import & verify parity, delta merge, legacy provenance, `RemoteD1`   |
 | `tests/gate_mapping_test.ts`       | Affected-path dispatcher fail-closed checks, doc table parity, Biome fmt coverage, reserved evidence namespace, `THREAT_MODEL.md` audit   |
 | `tests/gate_config_test.ts`        | `tools/check.conf` + `tools/check-cmd.sh` + `package.json` scripts + documented `npm run` command verification                            |
-| `tests/browser_journey_test.ts`    | **Full tier or self-change** — headless Chrome over loopback bridge verifies 24 probe kinds (incl. Wasm, Worker, cookies, `/reports`)     |
+| `tests/browser_journey_test.ts`    | **Full tier, CI, or self-change** — headless Chrome over loopback bridge verifies 46 probe kinds (incl. SSE, `<a ping>`, Wasm, Worker, cookies) |
 
 ## Affected-path mapping
 

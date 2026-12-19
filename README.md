@@ -157,8 +157,8 @@ npm run deploy:check         # probe /api/health for CF build id
   variable `UA_TRACER_MIGRATE=1`, and give the build token D1 Edit, to apply pending D1
   migrations before each deploy; without it migrations stay a manual
   `npm run db:migrate:remote`.
-- **CI** (`.github/workflows/ci.yml`) runs the fast gate and every hermetic suite on each pull
-  request and push to `main`.
+- **CI** (`.github/workflows/ci.yml`) runs the fast gate, every hermetic suite and the
+  headless-Chrome browser journey on each pull request and push to `main`.
 - **Production health** (`.github/workflows/production-health.yml`) runs on each push, every
   3 hours and on demand. On a push it waits up to 15 minutes for that commit to be live, then
   fails if the hourly repair cron is unregistered, stale or erroring.

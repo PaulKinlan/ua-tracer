@@ -46,14 +46,24 @@ On top of the direct assets, the page and its assets reference _layered_ runtime
 | `fetch-ran.json`                           | `fetch(…)` inside `main.js`                                                 | the UA **executed Fetch + Promises**                                 |
 | `wasm-ran.gif`                             | `WebAssembly.instantiate(...)` callback inside `main.js`                    | the UA **executed WebAssembly** (`'wasm-unsafe-eval'` CSP)           |
 | `worker.js` → `worker-ran.gif`             | `new Worker(…)` inside `main.js`                                            | the UA **spawned a dedicated Web Worker**                            |
+| `html-link.html`                           | a plain `<a href>` in the homepage HTML                                     | the agent follows links it finds in the HTML source                  |
+| `js-link.html`                             | an `<a href>` that `main.js` adds to the DOM (never in the HTML)            | the agent **read links from the rendered page**, not the raw HTML    |
+| `wasm-link.html`                           | an `<a href>` `main.js` adds only after a Wasm export returns 42            | the agent rendered a page whose content depends on WebAssembly       |
 | `csp-report` / `report`                    | `report-uri` / `report-to` CSP directive + `ReportingObserver`              | the UA **enforced CSP** / Reporting API and posted a report          |
 | `timing`                                   | a `POST` from `main.js` carrying `performance.getEntriesByType('resource')` | a real engine ran and produced a client-side waterfall               |
+
+The three link probes answer "does this agent read the rendered page, or only the HTML it was
+sent?". A crawler that renders often queues links and fetches them later, possibly from another
+IP, so a follow is matched to its trace by the per-trace secret in the URL, never by IP, and the
+trace page shows how long after the visit it arrived and whether the follower claimed a different
+user agent. The target page is `noindex` and contains no links.
 
 Each trace also records **Edge & State signals**:
 
 - **Cloudflare `request.cf` telemetry**: ASN, AS organization, country, edge PoP (`colo`), HTTP protocol (`HTTP/2`, `HTTP/3`), TLS version/cipher, and TCP/QUIC RTT.
 - **Sub-request cookie persistence (`cookieSent`)**: boolean indicating whether the `ua-tracer-trace` cookie came back on asset fetches (without storing the raw cookie value).
 - **Content negotiation & Client Hints**: `Accept-CH` (`Sec-CH-UA*`) and `Accept: text/markdown` detection.
+- **Header consistency flags**: a modern Chrome, Edge, Firefox or Safari (17+) user agent arriving with no `Sec-Fetch-*` headers (`missing-sec-fetch`), `Sec-Fetch-*` values or combinations no browser sends (`sec-fetch-invalid`, e.g. only some of Site/Mode/Dest, `navigate` to an image, `Sec-Fetch-User` off a navigation), and `Sec-CH-UA` from a Firefox or Safari user agent (`client-hints-non-chromium`). These sit beside the existing `missing-sec-ch-ua` and `sec-ch-ua-mismatch` flags.
 
 ## Is it really that bot? (IPv4 & IPv6 IP-range verification)
 

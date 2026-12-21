@@ -14,6 +14,9 @@ export const ANOMALY_LABELS: Record<string, string> = {
   "http1-modern-browser": "Modern browser UA over HTTP/1.1",
   "missing-sec-ch-ua": "Modern Chromium UA missing Sec-CH-UA",
   "sec-ch-ua-mismatch": "Sec-CH-UA disagrees with User-Agent",
+  "missing-sec-fetch": "Modern browser UA missing Sec-Fetch-* headers",
+  "sec-fetch-invalid": "Sec-Fetch-* headers no browser would send",
+  "client-hints-non-chromium": "Firefox/Safari UA sending Sec-CH-UA",
   "spoofed-bot": "Claimed bot IP outside published ranges",
   "robots-disallowed-fetched": "Fetched robots.txt-disallowed probe",
   "css-media-trap-fetched": "Fetched @media not all CSS trap probe",
@@ -786,6 +789,88 @@ function detectSecChUaMismatch(ua: string, headers: Record<string, string>): boo
   return false;
 }
 
+// Fetch Metadata (https://w3c.github.io/webappsec-fetch-metadata/): the values a browser can put in
+// each header. Chrome 76+, Firefox 90+ and Safari 16.4+ send Site, Mode and Dest together on every
+// request to a potentially trustworthy URL, so uatracer.com over HTTPS always gets all three.
+const SEC_FETCH_SITE_VALUES = new Set(["cross-site", "same-origin", "same-site", "none"]);
+const SEC_FETCH_MODE_VALUES = new Set([
+  "cors",
+  "navigate",
+  "no-cors",
+  "same-origin",
+  "websocket",
+  "webtransport",
+]);
+const SEC_FETCH_DEST_VALUES = new Set([
+  "audio",
+  "audioworklet",
+  "document",
+  "embed",
+  "empty",
+  "fencedframe",
+  "font",
+  "frame",
+  "iframe",
+  "image",
+  "json",
+  "manifest",
+  "object",
+  "paintworklet",
+  "report",
+  "script",
+  "serviceworker",
+  "sharedworker",
+  "style",
+  "track",
+  "video",
+  "webidentity",
+  "worker",
+  "xslt",
+]);
+const SEC_FETCH_NAVIGATION_DESTS = new Set([
+  "document",
+  "embed",
+  "fencedframe",
+  "frame",
+  "iframe",
+  "object",
+]);
+
+/**
+ * True when the Sec-Fetch-* headers could not have come from a browser: only some of Site, Mode
+ * and Dest present, a value outside the spec's set, a navigation to a non-navigable destination,
+ * or Sec-Fetch-User on anything but a navigation (where the only legal value is `?1`).
+ */
+export function secFetchHeadersInvalid(headers: Record<string, string>): boolean {
+  const site = getHeaderCaseInsensitive(headers, "sec-fetch-site")?.toLowerCase() ?? null;
+  const mode = getHeaderCaseInsensitive(headers, "sec-fetch-mode")?.toLowerCase() ?? null;
+  const dest = getHeaderCaseInsensitive(headers, "sec-fetch-dest")?.toLowerCase() ?? null;
+  const user = getHeaderCaseInsensitive(headers, "sec-fetch-user");
+  const present = [site, mode, dest].filter((v) => v !== null).length;
+  if (present === 0) return user !== null;
+  if (present < 3) return true;
+  if (!SEC_FETCH_SITE_VALUES.has(site as string)) return true;
+  if (!SEC_FETCH_MODE_VALUES.has(mode as string)) return true;
+  if (!SEC_FETCH_DEST_VALUES.has(dest as string)) return true;
+  if (mode === "navigate" && !SEC_FETCH_NAVIGATION_DESTS.has(dest as string)) return true;
+  if (user !== null && (user !== "?1" || mode !== "navigate")) return true;
+  return false;
+}
+
+function hasAnySecFetch(headers: Record<string, string>): boolean {
+  return ["sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest", "sec-fetch-user"].some(
+    (h) => getHeaderCaseInsensitive(headers, h) !== null,
+  );
+}
+
+/** Desktop or mobile Safari (WebKit `Version/N ... Safari/`) that is not a Chromium or Firefox build. */
+function safariMajor(ua: string): number | null {
+  if (/\b(?:chrome|chromium|crios|fxios|edg|edgios|opr|firefox)\//i.test(ua)) return null;
+  if (!/\bsafari\//i.test(ua)) return null;
+  const m = ua.match(/\bversion\/([1-9]\d*)\b/i);
+  return m ? Number(m[1]) : null;
+}
+
 /**
  * Compute sorted, deduplicated anomaly flags for a trace based on UA, headers, Cloudflare edge
  * metadata, bot verification status, and fetched probe asset kinds.
@@ -831,6 +916,27 @@ export function detectTraceAnomalies(input: {
     }
     if (detectSecChUaMismatch(ua, input.headers)) {
       flags.add("sec-ch-ua-mismatch");
+    }
+  }
+
+  if (!looksLikeBot) {
+    const safari = safariMajor(ua);
+    const isModernSafari = safari !== null && safari >= 17;
+    // Gate "missing" on edge metadata, as with Sec-CH-UA: only a real Cloudflare request is HTTPS
+    // to a browser-visible origin, which is when browsers attach Fetch Metadata.
+    if (
+      input.cf &&
+      (isModernChromium || isModernFirefox || isModernSafari) &&
+      !hasAnySecFetch(input.headers)
+    ) {
+      flags.add("missing-sec-fetch");
+    }
+    if (secFetchHeadersInvalid(input.headers)) {
+      flags.add("sec-fetch-invalid");
+    }
+    const isFirefox = /\bfirefox\/\d/i.test(ua) && !/\b(?:chrome|chromium|edg)\//i.test(ua);
+    if ((isFirefox || safari !== null) && getHeaderCaseInsensitive(input.headers, "sec-ch-ua")) {
+      flags.add("client-hints-non-chromium");
     }
   }
 

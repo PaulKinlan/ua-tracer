@@ -10,6 +10,8 @@ import {
   cssSafeSegment,
   disallowedAssetBase,
   jsBody,
+  LINK_PROBE_SOURCES,
+  linkProbeBody,
   MP4_TINY,
   makeCardPng,
   makePng,
@@ -21,6 +23,7 @@ import {
   printCssBody,
   speculationRulesBody,
   TRACE_LIVE_JS,
+  WASM_LINK_MODULE_BYTES,
   VTT_CAPTIONS,
   WEBP_1x1,
   WOFF2_FONT,
@@ -148,6 +151,30 @@ describe("unit_probes", () => {
     expect(moduleBody("id", "secret")).toContain(`${base}/module-ran.gif`);
     expect(manifestBody("id", "secret")).toContain(`${base}/manifest-icon.png`);
     expect(TRACE_LIVE_JS).toContain("/api/trace/");
+  });
+
+  test("rendered-link probes: kinds, JS insertion, Wasm gate and target page", () => {
+    for (const kind of ["html-link", "js-link", "wasm-link"] as const) {
+      expect(assetKind(`${kind}.html`)).toBe(kind);
+      expect(PROBE_KINDS).toContain(kind);
+      expect(LINK_PROBE_SOURCES[kind]).toBeTruthy();
+    }
+    const js = jsBody("id", "secret");
+    expect(js).toContain("/r/id/secret/js-link.html");
+    expect(js).toContain("/r/id/secret/wasm-link.html");
+    expect(js).toContain(JSON.stringify(WASM_LINK_MODULE_BYTES));
+    expect(js).toContain('getElementById("ua-tracer-link-probes")');
+
+    const instance = new WebAssembly.Instance(
+      new WebAssembly.Module(new Uint8Array(WASM_LINK_MODULE_BYTES)),
+    );
+    expect((instance.exports.v as () => number)()).toBe(42);
+
+    const page = linkProbeBody("abc_123", "js-link");
+    expect(page).toContain('<meta name="robots" content="noindex">');
+    expect(page).toContain("<code>abc_123</code>");
+    expect(page).toContain("an &lt;a href&gt; that main.js added to the DOM");
+    expect(() => linkProbeBody("bad id", "html-link")).toThrow();
   });
 
   test("registers all 6 new browser and AI crawler probe kinds", () => {

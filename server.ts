@@ -26,6 +26,8 @@ import {
   makeCardPng,
   makePng,
   manifestBody,
+  LINK_PROBE_SOURCES,
+  linkProbeBody,
   markdownAltBody,
   moduleBody,
   printCssBody,
@@ -1027,6 +1029,12 @@ async function handleAsset(
         )}/iframe-img.png" width="16" height="16" alt="image inside the iframe"></body></html>`,
         { headers: noStore({ "content-type": "text/html; charset=utf-8" }) },
       );
+    case "html-link.html":
+    case "js-link.html":
+    case "wasm-link.html":
+      return new Response(linkProbeBody(id, kind as keyof typeof LINK_PROBE_SOURCES), {
+        headers: noStore({ "content-type": "text/html; charset=utf-8" }),
+      });
     case "iframe-img.png":
       return new Response(makePng(16, 16, 90, 60, 160), {
         headers: noStore({ "content-type": "image/png" }),

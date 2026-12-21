@@ -2136,8 +2136,8 @@ describe("reports", () => {
       expect(json.bots).toHaveLength(1);
     });
 
-    test("expands to 58 features, uses horizontal sticky headers, supports ?add= without mutating cache", async () => {
-      expect(CAPABILITY_FEATURES.length).toBe(58);
+    test("expands to 61 features, uses horizontal sticky headers, supports ?add= without mutating cache", async () => {
+      expect(CAPABILITY_FEATURES.length).toBe(61);
       for (const originalKey of [
         "css",
         "css-bg",

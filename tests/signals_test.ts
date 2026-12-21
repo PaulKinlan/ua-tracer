@@ -9,9 +9,32 @@ import {
   isDatacenterAsn,
   isSafePublicHttpsUrl,
   parseWebBotAuth,
+  secFetchHeadersInvalid,
   verifyWebBotAuth,
 } from "../signals.ts";
 import { classifyAgentFamily } from "../storage.ts";
+
+// What a browser sends on a top-level navigation typed into the address bar.
+const NAV_FETCH_HEADERS: Record<string, string> = {
+  "sec-fetch-site": "none",
+  "sec-fetch-mode": "navigate",
+  "sec-fetch-dest": "document",
+  "sec-fetch-user": "?1",
+};
+const CHROME_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const CHROME_HINTS: Record<string, string> = {
+  "sec-ch-ua": '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+  "sec-ch-ua-platform": '"Windows"',
+};
+const FIREFOX_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0";
+const SAFARI_17_UA =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15";
+const SAFARI_15_UA =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.6 Safari/605.1.15";
+const CRIOS_UA =
+  "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/131.0.6778.73 Mobile/15E148 Safari/604.1";
 
 function bytesToBase64(bytes: Uint8Array): string {
   let bin = "";
@@ -339,14 +362,17 @@ describe("signals", () => {
   });
 
   describe("isDatacenterAsn & detectTraceAnomalies", () => {
-    test("ANOMALY_LABELS documents all seven anomaly keys", () => {
+    test("ANOMALY_LABELS documents all ten anomaly keys", () => {
       expect(Object.keys(ANOMALY_LABELS).sort()).toEqual([
+        "client-hints-non-chromium",
         "css-media-trap-fetched",
         "datacenter-browser",
         "http1-modern-browser",
         "missing-sec-ch-ua",
+        "missing-sec-fetch",
         "robots-disallowed-fetched",
         "sec-ch-ua-mismatch",
+        "sec-fetch-invalid",
         "spoofed-bot",
       ]);
     });
@@ -367,6 +393,7 @@ describe("signals", () => {
         headers: {
           "sec-ch-ua": '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
           "sec-ch-ua-platform": '"macOS"',
+          ...NAV_FETCH_HEADERS,
         },
         cf: { asn: 7922, asOrg: "Comcast Cable Communications, LLC", httpProtocol: "HTTP/2" },
         verified: null,
@@ -381,6 +408,7 @@ describe("signals", () => {
         headers: {
           "sec-ch-ua": '"Chromium";v="90", "Not_A Brand";v="99"',
           "sec-ch-ua-platform": '"Linux"',
+          ...NAV_FETCH_HEADERS,
         },
         cf: { asn: 16509, asOrg: "Amazon Data Services", httpProtocol: "HTTP/1.1" },
         verified: null,
@@ -398,11 +426,11 @@ describe("signals", () => {
         headers: {},
         cf: { asn: 7922, asOrg: "Comcast", httpProtocol: "HTTP/2" },
       });
-      expect(missingHints).toEqual(["missing-sec-ch-ua"]);
+      expect(missingHints).toEqual(["missing-sec-ch-ua", "missing-sec-fetch"]);
 
       const firefoxHttp1 = detectTraceAnomalies({
         ua: "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0",
-        headers: {},
+        headers: { ...NAV_FETCH_HEADERS },
         cf: { asn: 7922, asOrg: "Comcast", httpProtocol: "HTTP/1.1" },
       });
       expect(firefoxHttp1).toEqual(["http1-modern-browser"]);
@@ -412,6 +440,7 @@ describe("signals", () => {
         headers: {
           "sec-ch-ua": '"Google Chrome";v="131", "Chromium";v="131"',
           "sec-ch-ua-platform": '"Windows"',
+          ...NAV_FETCH_HEADERS,
         },
         cf: { asn: 7922, asOrg: "Comcast", httpProtocol: "HTTP/2" },
       });
@@ -422,6 +451,7 @@ describe("signals", () => {
         headers: {
           "sec-ch-ua": '"Google Chrome";v="131", "Chromium";v="131"',
           "sec-ch-ua-platform": '"Android"',
+          ...NAV_FETCH_HEADERS,
         },
         cf: { asn: 7922, asOrg: "Comcast", httpProtocol: "HTTP/2" },
       });
@@ -450,6 +480,95 @@ describe("signals", () => {
         },
       });
       expect(spoofed).toEqual(["spoofed-bot"]);
+    });
+    test("flags modern browser UAs that send no Sec-Fetch-* headers on the edge", () => {
+      const cf = { asn: 7922, asOrg: "Comcast", httpProtocol: "HTTP/2" };
+      const chrome = detectTraceAnomalies({ ua: CHROME_UA, headers: { ...CHROME_HINTS }, cf });
+      expect(chrome).toEqual(["missing-sec-fetch"]);
+      const safari = detectTraceAnomalies({ ua: SAFARI_17_UA, headers: {}, cf });
+      expect(safari).toEqual(["missing-sec-fetch"]);
+      const firefox = detectTraceAnomalies({ ua: FIREFOX_UA, headers: {}, cf });
+      expect(firefox).toEqual(["missing-sec-fetch"]);
+      // Safari before 17 is left alone (Fetch Metadata shipped in 16.4), and without edge
+      // metadata the request is not known to be a real HTTPS visit.
+      expect(detectTraceAnomalies({ ua: SAFARI_15_UA, headers: {}, cf })).toEqual([]);
+      expect(detectTraceAnomalies({ ua: CHROME_UA, headers: { ...CHROME_HINTS } })).toEqual([]);
+      // Bots and CLI tools never claim to be browsers, so they are not expected to send them.
+      expect(detectTraceAnomalies({ ua: "curl/8.5.0", headers: {}, cf })).toEqual([]);
+      expect(
+        detectTraceAnomalies({ ua: "Mozilla/5.0 (compatible; GPTBot/1.2)", headers: {}, cf }),
+      ).toEqual([]);
+      // Any one Sec-Fetch header is enough to clear "missing"; a partial set is "invalid" instead.
+      expect(
+        detectTraceAnomalies({
+          ua: SAFARI_17_UA,
+          headers: { "sec-fetch-mode": "navigate" },
+          cf,
+        }),
+      ).toEqual(["sec-fetch-invalid"]);
+    });
+
+    test("accepts every shape of Sec-Fetch-* a browser sends", () => {
+      expect(secFetchHeadersInvalid({})).toBe(false);
+      expect(secFetchHeadersInvalid(NAV_FETCH_HEADERS)).toBe(false);
+      expect(
+        secFetchHeadersInvalid({
+          "Sec-Fetch-Site": "cross-site",
+          "Sec-Fetch-Mode": "navigate",
+          "Sec-Fetch-Dest": "iframe",
+        }),
+      ).toBe(false);
+      expect(
+        secFetchHeadersInvalid({
+          "sec-fetch-site": "same-origin",
+          "sec-fetch-mode": "cors",
+          "sec-fetch-dest": "empty",
+        }),
+      ).toBe(false);
+      expect(
+        secFetchHeadersInvalid({
+          "sec-fetch-site": "same-origin",
+          "sec-fetch-mode": "no-cors",
+          "sec-fetch-dest": "image",
+        }),
+      ).toBe(false);
+    });
+
+    test("refuses Sec-Fetch-* combinations no browser sends", () => {
+      const invalid: Record<string, string>[] = [
+        { "sec-fetch-mode": "navigate", "sec-fetch-dest": "document" },
+        { ...NAV_FETCH_HEADERS, "sec-fetch-site": "anywhere" },
+        { ...NAV_FETCH_HEADERS, "sec-fetch-mode": "navigation" },
+        { ...NAV_FETCH_HEADERS, "sec-fetch-dest": "page" },
+        { ...NAV_FETCH_HEADERS, "sec-fetch-dest": "image" },
+        { ...NAV_FETCH_HEADERS, "sec-fetch-user": "?0" },
+        {
+          "sec-fetch-site": "same-origin",
+          "sec-fetch-mode": "cors",
+          "sec-fetch-dest": "empty",
+          "sec-fetch-user": "?1",
+        },
+        { "sec-fetch-user": "?1" },
+      ];
+      for (const headers of invalid) {
+        expect(secFetchHeadersInvalid(headers), JSON.stringify(headers)).toBe(true);
+        expect(
+          detectTraceAnomalies({ ua: CHROME_UA, headers: { ...CHROME_HINTS, ...headers } }),
+        ).toEqual(["sec-fetch-invalid"]);
+      }
+    });
+
+    test("flags Sec-CH-UA from a Firefox or Safari user agent", () => {
+      const headers = { ...NAV_FETCH_HEADERS, ...CHROME_HINTS };
+      expect(detectTraceAnomalies({ ua: FIREFOX_UA, headers })).toEqual([
+        "client-hints-non-chromium",
+      ]);
+      expect(detectTraceAnomalies({ ua: SAFARI_17_UA, headers })).toEqual([
+        "client-hints-non-chromium",
+      ]);
+      // Chromium on iOS (CriOS) and Firefox on iOS (FxiOS) are WebKit but not "Safari" here.
+      expect(detectTraceAnomalies({ ua: CRIOS_UA, headers: { ...NAV_FETCH_HEADERS } })).toEqual([]);
+      expect(detectTraceAnomalies({ ua: CHROME_UA, headers })).toEqual([]);
     });
   });
 

@@ -238,6 +238,8 @@ describe("http", () => {
       "worker-ran.gif",
       "manifest-icon.png",
       "iframe-img.png",
+      "js-link.html",
+      "wasm-link.html",
     ]) {
       expect(html).not.toContain(`${base}/${layered}`);
     }
@@ -256,7 +258,14 @@ describe("http", () => {
 
     const js = await handler(req(`${base}/main.js`), testEnv());
     const jsText = await js.text();
-    for (const ref of ["js-ran.gif", "fetch-ran.json", "wasm-ran.gif", "worker.js"]) {
+    for (const ref of [
+      "js-ran.gif",
+      "fetch-ran.json",
+      "wasm-ran.gif",
+      "worker.js",
+      "js-link.html",
+      "wasm-link.html",
+    ]) {
       expect(jsText).toContain(`${base}/${ref}`);
     }
 
@@ -1892,5 +1901,37 @@ describe("http", () => {
     expect([...seenKinds].sort()).toEqual([...PROBE_KINDS].sort());
     const stats = await getTraceStats(testDb(), id);
     for (const kind of PROBE_KINDS) expect(stats?.kinds, kind).toContain(kind);
+  });
+
+  test("link probes: only the HTML link is in the source, and a late follow shows on the trace", async () => {
+    const { html, id, secret } = await mint();
+    const base = `/r/${id}/${secret}`;
+    expect(html).toContain(`href="${base}/html-link.html"`);
+    expect(html).toContain('id="ua-tracer-link-probes"');
+
+    const follower = "Mozilla/5.0 (compatible; ExampleRenderBot/1.0)";
+    for (const asset of ["html-link.html", "js-link.html", "wasm-link.html"]) {
+      const res = await handler(
+        req(`${base}/${asset}`, {
+          headers: { "user-agent": asset === "js-link.html" ? follower : UA },
+        }),
+        testEnv(),
+        connInfo(IP),
+      );
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-type")).toContain("text/html");
+      expect(res.headers.get("cache-control")).toContain("no-store");
+      const body = await res.text();
+      expect(body).toContain('<meta name="robots" content="noindex">');
+      expect(body).not.toContain("<a ");
+    }
+    const wrongSecret = await handler(req(`/r/${id}/nope/js-link.html`), testEnv(), connInfo(IP));
+    expect(wrongSecret.status).toBe(404);
+
+    const detail = await (await handler(req(`/trace/${id}`), testEnv(), connInfo(IP))).text();
+    expect(detail).toContain("Link following");
+    expect(detail).toMatch(/✓ followed HTML-source link \(\+\d+ ?ms\)/);
+    expect(detail).toMatch(/✓ followed JS-inserted link \([^)]*different user agent\)/);
+    expect(detail).toMatch(/✓ followed Wasm-gated link \(\+\d+ ?ms\)/);
   });
 });

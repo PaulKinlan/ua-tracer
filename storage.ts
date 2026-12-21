@@ -607,7 +607,10 @@ export type AssetKind =
   | "harness"
   | "webmcp-api"
   | "webmcp-tool"
-  | "agent-form";
+  | "agent-form"
+  | "html-link"
+  | "js-link"
+  | "wasm-link";
 
 export interface HitRecord {
   id: string; // trace id

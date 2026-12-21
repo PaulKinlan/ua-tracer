@@ -400,6 +400,32 @@ export function jsBody(id: string, secret?: string): string {
     }
   } catch (e) {}
 
+  // (c2) Rendered-link probes. These links exist only in the DOM after this script runs (and, for
+  // the second, only after a Wasm export returns 42), never in the HTML source. A request for
+  // either one means the agent read links out of the rendered page, not the raw response.
+  function addRenderedLink(href, text) {
+    var a = document.createElement("a");
+    a.href = href;
+    a.textContent = text;
+    a.tabIndex = -1;
+    var host = document.getElementById("ua-tracer-link-probes") || document.body || document.documentElement;
+    host.appendChild(document.createTextNode(" "));
+    host.appendChild(a);
+  }
+  try {
+    addRenderedLink(${JSON.stringify(`${base}/js-link.html`)}, "JS-inserted link probe");
+  } catch (e) {}
+  try {
+    if (typeof WebAssembly !== "undefined" && WebAssembly.instantiate) {
+      // (module (func (export "v") (result i32) i32.const 42))
+      WebAssembly.instantiate(new Uint8Array(${JSON.stringify(WASM_LINK_MODULE_BYTES)})).then(function (res) {
+        if (res.instance.exports.v() === 42) {
+          addRenderedLink(${JSON.stringify(`${base}/wasm-link.html`)}, "Wasm-gated link probe");
+        }
+      }).catch(function () {});
+    }
+  } catch (e) {}
+
   var workerLaunchStart = 0;
   var workerReadyEnd = 0;
   try {
@@ -813,6 +839,36 @@ export function markdownAltBody(id: string): string {
   return `# ua-tracer\n\nMarkdown alternate probe for trace \`${safeId}\`.\n`;
 }
 
+/**
+ * Smallest Wasm module whose export `v()` returns 42: `(module (func (export "v") (result i32)
+ * i32.const 42))`. `main.js` only inserts the Wasm-gated link once this export has run.
+ */
+// biome-ignore format: one row per Wasm section keeps the byte layout readable
+export const WASM_LINK_MODULE_BYTES: readonly number[] = [
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic + version
+  0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f, // type section: () -> i32
+  0x03, 0x02, 0x01, 0x00, // function section: func 0 uses type 0
+  0x07, 0x05, 0x01, 0x01, 0x76, 0x00, 0x00, // export section: "v" = func 0
+  0x0a, 0x06, 0x01, 0x04, 0x00, 0x41, 0x2a, 0x0b, // code section: i32.const 42; end
+];
+
+/** Which link a rendered-link probe asset stands for, and how the agent could have found it. */
+export const LINK_PROBE_SOURCES: Readonly<Record<"html-link" | "js-link" | "wasm-link", string>> = {
+  "html-link": "a plain <a href> in the HTML source",
+  "js-link": "an <a href> that main.js added to the DOM",
+  "wasm-link": "an <a href> that main.js added only after a Wasm export returned 42",
+};
+
+/**
+ * Small HTML page served when an agent follows one of the rendered-link probes. `noindex` keeps
+ * the per-trace URLs out of search results; the hit itself is the evidence.
+ */
+export function linkProbeBody(id: string, kind: keyof typeof LINK_PROBE_SOURCES): string {
+  const safeId = assertProbeSegment(id, "id");
+  const source = LINK_PROBE_SOURCES[kind].replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="robots" content="noindex"><title>ua-tracer link probe</title></head><body style="font:14px sans-serif;margin:1em"><h1>ua-tracer link probe</h1><p>This page records that an agent followed ${source} on trace <code>${safeId}</code>.</p></body></html>`;
+}
+
 /** Generate JSON Speculation Rules prefetch payload targeting `speculation.png`. */
 export function speculationRulesBody(id: string, secret?: string): string {
   const base = assetBase(id, secret);
@@ -910,6 +966,9 @@ export const PROBE_KIND_BY_ASSET: Record<string, AssetKind> = {
   "webmcp-api": "webmcp-api",
   "webmcp-tool": "webmcp-tool",
   "agent-form": "agent-form",
+  "html-link.html": "html-link",
+  "js-link.html": "js-link",
+  "wasm-link.html": "wasm-link",
 };
 
 // Every kind a probe can actually record, in the order the map declares them.

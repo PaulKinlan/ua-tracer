@@ -430,6 +430,22 @@ describe("browser_journey", () => {
       expect(kinds.has("noscript-img")).toBe(false);
       expect(kinds.has("robots-disallowed")).toBe(false);
       expect(kinds.has("webmcp-tool")).toBe(false);
+      // main.js adds the JS link at once and the Wasm link after the Wasm export returns, so the
+      // rendered DOM holds all three link probes while the HTML source held only the first. A
+      // browser does not follow anchors on its own, so none of them is fetched.
+      const linkProbes = (await cdp.send(
+        "Runtime.evaluate",
+        {
+          expression:
+            "[...document.querySelectorAll('#ua-tracer-link-probes a')].map((a) => new URL(a.href).pathname.split('/').pop())",
+          returnByValue: true,
+        },
+        sessionId,
+      )) as { result: { value: string[] } };
+      expect(linkProbes.result.value).toEqual(["html-link.html", "js-link.html", "wasm-link.html"]);
+      for (const k of ["html-link", "js-link", "wasm-link"] as const) {
+        expect(kinds.has(k), k).toBe(false);
+      }
 
       // At least one sub-request carried the `ua-tracer-trace` cookie back cleanly without exposing raw value.
       const cookieSub = hits.filter((h) => h.kind !== "homepage" && h.cookieSent === true);

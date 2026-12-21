@@ -118,6 +118,27 @@ export const CAPABILITY_FEATURES: readonly CapabilityFeature[] = [
     test: has("shadow-img"),
   },
   {
+    key: "html-link",
+    group: "Fetching & HTML",
+    label: "Follows HTML links",
+    description: "Requests a page linked by a plain <a href> in the HTML source",
+    test: has("html-link"),
+  },
+  {
+    key: "js-link",
+    group: "Fetching & HTML",
+    label: "Follows JS-inserted links",
+    description: "Requests a link that exists only in the DOM after JavaScript ran (rendered page)",
+    test: has("js-link"),
+  },
+  {
+    key: "wasm-link",
+    group: "Fetching & HTML",
+    label: "Follows Wasm-gated links",
+    description: "Requests a link that JavaScript adds only after a WebAssembly export returns",
+    test: has("wasm-link"),
+  },
+  {
     key: "iframe",
     group: "Fetching & HTML",
     label: "<iframe> subdocuments",

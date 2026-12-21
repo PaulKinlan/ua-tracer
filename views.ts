@@ -747,6 +747,9 @@ const SHORT_KIND: Record<BadgeKind, string> = {
   "webmcp-api": "webmcp-api",
   "webmcp-tool": "webmcp-tool",
   "agent-form": "agent-form",
+  "html-link": "html-link",
+  "js-link": "js-link",
+  "wasm-link": "wasm-link",
 };
 
 export const KIND_ORDER: readonly BadgeKind[] = Object.keys(SHORT_KIND) as BadgeKind[];
@@ -1136,6 +1139,7 @@ ${uaSummary}
   <noscript><img src="${base}/noscript.png" width="1" height="1" alt=""></noscript>
   <div aria-hidden="true"><template shadowrootmode="open"><img src="${base}/shadow.png" width="1" height="1" alt=""></template></div>
   <a href="${disallowedBase}/trap.png" rel="nofollow" class="sr-only" tabindex="-1" aria-hidden="true">robots trap</a>
+  <p id="ua-tracer-link-probes">Link probes (an agent that reads links from the rendered page follows all three; one that reads only the HTML source follows the first): <a href="${base}/html-link.html" tabindex="-1">HTML link probe</a></p>
   <div class="probe-mq-strip" style="display:flex;height:1px;overflow:hidden;opacity:0" aria-hidden="true">
     <span class="ua-tracer-print-probe" style="display:inline-block;width:1px;height:1px"></span>
     <span class="ua-tracer-mq-scheme" style="display:inline-block;width:1px;height:1px"></span>
@@ -1706,6 +1710,9 @@ const KIND_LABEL: Record<AssetKind, string> = {
   "webmcp-api": "WebMCP modelContext API present",
   "webmcp-tool": "WebMCP tool invoked",
   "agent-form": "Agent / WebMCP diagnostic form submitted",
+  "html-link": "followed <a href> from the HTML source",
+  "js-link": "followed <a href> added by JS (rendered DOM)",
+  "wasm-link": "followed <a href> added after Wasm ran (rendered DOM)",
 };
 
 const WATERFALL_GREEN_KINDS = new Set<AssetKind>([
@@ -1932,6 +1939,9 @@ const ANOMALY_LABEL: Record<string, string> = {
   "http1-modern-browser": "HTTP/1.1 modern browser",
   "missing-sec-ch-ua": "Missing Sec-CH-UA",
   "sec-ch-ua-mismatch": "Sec-CH-UA mismatch",
+  "missing-sec-fetch": "Missing Sec-Fetch",
+  "sec-fetch-invalid": "Invalid Sec-Fetch",
+  "client-hints-non-chromium": "Sec-CH-UA from non-Chromium",
   "spoofed-bot": "Spoofed bot",
   "robots-disallowed-fetched": "Robots-disallowed fetched",
   "css-media-trap-fetched": "CSS @media not all trap fetched",
@@ -1991,6 +2001,17 @@ export function traceDetailHtml(
   const hasClientHints = receivedHints.length > 0;
   const videoRangeUsed = hits.some((h) => h.kind === "video-src" && Boolean(h.headers.range));
   const pingWasPost = hits.some((h) => h.kind === "ping" && h.method === "POST");
+  // A link-probe follow can arrive long after the render and from a different crawler process,
+  // so say how late it came and whether the requester claimed a different user agent.
+  const linkFollowLabel = (kind: AssetKind, text: string): string => {
+    const first = hits
+      .filter((h) => h.kind === kind)
+      .reduce<HitRecord | null>((a, h) => (a === null || h.ts < a.ts ? h : a), null);
+    if (!first) return chk(false, text);
+    const delay = fmtTraceDelta(Math.max(0, first.ts - t0), true);
+    const otherUa = first.ua !== trace.ua ? ", different user agent" : "";
+    return chk(true, `${text} (${delay}${otherUa})`);
+  };
   const harnessHit = hits.find((h) => h.kind === "harness");
   const webmcpToolHit = hits.find((h) => h.kind === "webmcp-tool");
   const agentFormHit = hits.find((h) => h.kind === "agent-form");
@@ -2156,6 +2177,12 @@ export function traceDetailHtml(
   ${chk(followedCssFont, "followed CSS @font-face")}
   ${chk(kinds.has("manifest-icon"), "followed manifest icon")}
   ${chk(kinds.has("css-import"), "followed CSS @import")}
+</div>
+<p style="font-size:0.95em;margin-bottom:0.6em">Link following (does it read links from the rendered page, or only from the HTML source?):</p>
+<div class="kinds" style="margin-bottom:0.6em">
+  ${linkFollowLabel("html-link", "followed HTML-source link")}
+  ${linkFollowLabel("js-link", "followed JS-inserted link")}
+  ${linkFollowLabel("wasm-link", "followed Wasm-gated link")}
 </div>
 <p style="font-size:0.95em;margin-bottom:0.6em">Frames (does it descend into iframes?):</p>
 <div class="kinds" style="margin-bottom:0.6em">

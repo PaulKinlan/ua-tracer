@@ -197,6 +197,78 @@ describe("changes", () => {
     expect(await countTable("capability_changes")).toBe(3);
   });
 
+  test("stacked /changes filters live in the URL, so returning from an evidence trace restores them", async () => {
+    const seedChange = (
+      id: string,
+      family: string,
+      severity: string,
+      changeType: string,
+      traceId = "unused",
+    ) =>
+      testDb()
+        .prepare(
+          `INSERT INTO capability_changes
+             (id, detected_at, family_slug, bot_name, kind, change_type, severity,
+              baseline_rate, recent_rate, baseline_count, baseline_total,
+              recent_count, recent_total, delta_pp, sample_trace_ids_json, summary, dedup_key)
+           VALUES (?, ?, ?, ?, 'js-ran', ?, ?, 1, 0, 4, 4, 0, 4, -100, ?, ?, ?)`,
+        )
+        .bind(id, NOW, family, family, changeType, severity, JSON.stringify([traceId]), id, id)
+        .run();
+    await seedVerifiedBotTrace({
+      id: "bing-evidence",
+      ts: NOW,
+      ua: "bingbot/2.0",
+      bot: "Bingbot",
+      status: "verified",
+    });
+    await seedChange("match-1", "bingbot", "major", "decrease", "bing-evidence");
+    await seedChange("match-2", "bingbot", "major", "decrease");
+    // Each of these misses exactly one of the three filters.
+    await seedChange("wrong-bot", "ahrefsbot", "major", "decrease");
+    await seedChange("wrong-severity", "bingbot", "notable", "decrease");
+    await seedChange("wrong-type", "bingbot", "major", "increase");
+
+    const get = async (path: string) => {
+      const r = await handler(req(path), testEnv());
+      expect(r.status, path).toBe(200);
+      return await r.text();
+    };
+    const pillHref = (html: string, label: string) => {
+      const href = html.match(
+        new RegExp(`<a class="qn-pill[^"]*" href="([^"]+)">${label}</a>`),
+      )?.[1];
+      expect(href, `${label} filter link`).toBeDefined();
+      return href!.replaceAll("&amp;", "&");
+    };
+    const activePills = (html: string) =>
+      [...html.matchAll(/<a class="qn-pill qn-primary" href="[^"]+">([^<]+)<\/a>/g)].map(
+        (m) => m[1],
+      );
+    const changeIds = (html: string) =>
+      [...html.matchAll(/<article [^>]*id="change-([^"]+)"/g)].map((m) => m[1]);
+
+    // Follow the links a visitor clicks: Major, then Decreases, then Bingbot.
+    let url = "/changes";
+    let html = await get(url);
+    expect(changeIds(html)).toHaveLength(5);
+    for (const label of ["Major", "Decreases", "Bingbot"]) {
+      url = pillHref(html, label);
+      html = await get(url);
+    }
+    const expectFiltered = (page: string) => {
+      expect(activePills(page).sort()).toEqual(["Bingbot", "Decreases", "Major"]);
+      expect(changeIds(page)).toEqual(["match-1", "match-2"]);
+    };
+    expectFiltered(html);
+
+    // Open the evidence trace, then reload the filtered URL as the browser's Back button would.
+    const traceHref = html.match(/href="(\/trace\/bing-evidence)"/)?.[1];
+    expect(traceHref).toBeDefined();
+    expect(await get(traceHref!)).toContain("bing-evidence");
+    expectFiltered(await get(url));
+  });
+
   test("ignores spoofed/unverified UAs and accepts RFC 9421 Web Bot Auth verified traces", async () => {
     // Spoofed/unverified Bingbot + unverifiable PerplexityBot must NEVER generate changes
     for (let i = 0; i < 4; i++) {

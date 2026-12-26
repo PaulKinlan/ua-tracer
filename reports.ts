@@ -1,4 +1,5 @@
 // SQL-backed analytical queries, multi-filter trace search, and CSV export for /traces, /reports, and /api/*.
+import { publicTraceStats } from "./public-ip.ts";
 import {
   type AgentCategory,
   type AgentFamilyInfo,
@@ -781,7 +782,7 @@ export function tracesToCsv(traces: TraceStats[]): string {
       csvCell(t.ts),
       csvCell(new Date(t.ts).toISOString()),
       csvCell(t.ua),
-      csvCell(t.ip),
+      csvCell(publicTraceStats(t).ip),
       csvCell(t.verified?.bot ?? ""),
       csvCell(t.verified?.status ?? ""),
       csvCell(t.assetCount),

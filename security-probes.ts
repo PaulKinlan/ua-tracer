@@ -1,4 +1,5 @@
 // Recon & vulnerability-scanner probe classifier and burst-deduplicated D1 logger.
+import { HIDDEN_IP } from "./public-ip.ts";
 import {
   boundCfMeta,
   type CfEdgeMeta,
@@ -669,7 +670,7 @@ export function securityProbesToCsv(probes: SecurityProbeRecord[]): string {
       csvCell(p.method),
       csvCell(p.path),
       csvCell(p.querySample ?? ""),
-      csvCell(p.ip),
+      csvCell(HIDDEN_IP),
       csvCell(p.cf?.asn ?? ""),
       csvCell(p.cf?.asOrg ?? ""),
       csvCell(p.cf?.country ?? ""),

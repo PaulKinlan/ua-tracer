@@ -66,7 +66,8 @@ function decodeJson(part: string): Record<string, unknown> {
 export async function identify(
   request: Request,
   config: AccessConfig,
-  fetchImpl: typeof fetch = (input, init) => fetch(input, init),
+  fetchImpl: typeof fetch = (input, init) =>
+    fetch(input, { signal: AbortSignal.timeout(5000), ...init }),
 ): Promise<Identity | null> {
   const { ACCESS_TEAM_DOMAIN: domain, ACCESS_AUD: aud } = config;
   const parts = (request.headers.get("cf-access-jwt-assertion") ?? "").split(".");

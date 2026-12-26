@@ -157,7 +157,7 @@ map_one() {
     rdns.ts)
       printf '%s\n' tests/unit_bot_test.ts tests/cron_test.ts tests/http_test.ts
       ;;
-    fabric.ts | fabric-admin.ts | tools/fabric-build.mjs)
+    fabric.ts | fabric-*.ts | tools/fabric-build.mjs)
       printf '%s\n' tests/fabric_test.ts tests/http_test.ts
       ;;
     dataset.ts)

@@ -65,8 +65,8 @@ JS?". It runs on Cloudflare Workers + Cloudflare D1 (live at uatracer.com):
   `tools/import-d1.ts`, and `tools/verify-migration.ts` migrate historical Deno KV state into D1;
   `deploy-check.ts` probes live deploys; `tools/prod-probe-loop.ts` is an on-demand headless Chrome
   verifier against live.
-- No login accounts. The only owner surface is `/_fabric/admin/*`, gated by the `FABRIC_OWNER_TOKEN`
-  secret and 404 without it. Every trace/report/change endpoint is public by design, while
+- No login accounts. The only owner surface is `/_fabric/admin/*`, behind Cloudflare Access
+  (`identify`, fabric-access.ts) and 404 without the `ACCESS_TEAM_DOMAIN` and `ACCESS_AUD` secrets. Every trace/report/change endpoint is public by design, while
   alert subscription addresses, webhook URLs, tokens, and HMAC secrets stay private in D1 and
   credential-shaped trace headers are redacted before storage (`SENSITIVE_HEADER_NAME`, storage.ts:6-7).
 
@@ -411,9 +411,10 @@ does the same shape recur at the next ingress?"**
 
 ## 7. Explicit exclusions (accepted risks / wontfix)
 
-- **No login accounts.** Owner routes exist only under `/_fabric/admin/*` (`fabric.ts`): `isOwner`
-  compares SHA-256 digests of the bearer token in constant time, and the routes can only answer and
-  label proposals and questions. Trace/analytics browsing stays completely public
+- **No login accounts.** Owner routes exist only under `/_fabric/admin/*` (`fabric.ts`): `identify`
+  (fabric-access.ts) checks the signature, issuer, audience and expiry of the Cloudflare Access token,
+  forms must come from this origin, and the routes can only answer and label proposals and questions.
+  The sign-in cookie also reaches public pages, and trace storage redacts it (`SENSITIVE_HEADER_NAME`). Trace/analytics browsing stays completely public
   with bounded record sizes, hourly dedup in `security_probes`, edge caching on read-heavy views, and
   per-IP hourly caps (`MAX_SUBS_PER_IP_HOUR`, changes.ts:30) on single-purpose change subscriptions.
 - **UA spoofing without published ranges or signatures is probabilistic.** Range-less bots remain

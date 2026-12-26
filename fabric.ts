@@ -10,6 +10,7 @@
 // A proposed change is stored for the owner and nothing in it runs. It stays unlisted until the
 // owner marks it public. Owner routes need the `FABRIC_OWNER_TOKEN` secret and are 404 without it.
 
+import { fabricOwnerPage, PR_STATUSES } from "./fabric-admin.ts";
 import { ALERT_FROM_ADDRESS, type EmailSenderBinding, hashPeerIp } from "./changes.ts";
 import { CANONICAL_ORIGIN } from "./views.ts";
 
@@ -27,6 +28,8 @@ export const FABRIC_MAX_EMAILS_DAY = 10;
 export const FABRIC_RETENTION_MS = 180 * 24 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const BASE = "/_fabric";
+/** The page can be found by anyone, so it needs a token that can't be guessed. */
+const MIN_PAGE_TOKEN_CHARS = 20;
 const CODE_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const PATH_SEGMENT_RE = /^(?!\.{1,2}$)[A-Za-z0-9._@+-]+$/;
 
@@ -41,7 +44,7 @@ export interface FabricEnv {
   EMAIL?: EmailSenderBinding;
   /** Source snapshot written by `tools/fabric-build.mjs`; absent in tests and local runs without it. */
   ASSETS?: { fetch(req: Request): Promise<Response> };
-  /** Bearer token for the owner routes. Unset means those routes do not exist. */
+  /** Password for the owner page and Bearer token for the owner routes. Unset means neither exists. */
   FABRIC_OWNER_TOKEN?: string;
   /** Address told about new pull requests and messages. Unset means no mail. */
   FABRIC_NOTIFY_TO?: string;
@@ -574,16 +577,29 @@ async function inboxRoutes(
   return text(transcript, last.role === "owner" ? 200 : 202, headers);
 }
 
-async function isOwner(req: Request, env: FabricEnv): Promise<boolean> {
-  const sent = /^Bearer (.+)$/.exec(req.headers.get("authorization") ?? "")?.[1];
+/** The password of a Basic sign-in, which is how a browser sends the owner token. */
+function basicPassword(authorization: string): string | undefined {
+  try {
+    const bytes = Uint8Array.from(atob(/^Basic (.+)$/.exec(authorization)?.[1] ?? ""), (c) =>
+      c.charCodeAt(0),
+    );
+    return /^[^:]*:([\s\S]+)$/.exec(new TextDecoder().decode(bytes))?.[1];
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether a request carries the owner token. Only the page takes Basic, since it checks Origin. */
+async function isOwner(req: Request, env: FabricEnv, page = false): Promise<boolean> {
+  const authorization = req.headers.get("authorization") ?? "";
+  const sent =
+    /^Bearer (.+)$/.exec(authorization)?.[1] ?? (page ? basicPassword(authorization) : undefined);
   if (!env.FABRIC_OWNER_TOKEN || !sent) return false;
   const digest = async (s: string) =>
     new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)));
   const [a, b] = await Promise.all([digest(sent), digest(env.FABRIC_OWNER_TOKEN)]);
   return a.reduce((diff, byte, i) => diff | (byte ^ b[i]), 0) === 0;
 }
-
-const PR_STATUSES = ["open", "merged", "accepted", "closed"];
 
 /** Owner routes. No CORS header, and the same 404 as any unknown path without the right token. */
 async function ownerRoutes(
@@ -593,6 +609,16 @@ async function ownerRoutes(
   rest: string,
   now: number,
 ): Promise<Response> {
+  if (rest === "") {
+    if ((env.FABRIC_OWNER_TOKEN ?? "").length < MIN_PAGE_TOKEN_CHARS) return notFound();
+    if (!(await isOwner(req, env, true))) {
+      return text("Sign in with the owner token as the password", 401, {
+        "www-authenticate": 'Basic realm="Fabric inbox", charset="UTF-8"',
+      });
+    }
+    await ensureFabricSchema(env.DB);
+    return fabricOwnerPage(req, env.DB, ctx.readBody, now);
+  }
   if (!(await isOwner(req, env))) return notFound();
   await ensureFabricSchema(env.DB);
   if (rest === "queue" && req.method === "GET") {

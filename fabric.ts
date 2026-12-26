@@ -653,8 +653,10 @@ export async function handleFabric(
   if (sub !== "") return notFound();
 
   const help = helpText(version);
+  // Links to itself, for a tool that was given this address instead of a page.
+  const found = { ...PUBLIC_READ, link: `<${BASE}>; rel="fabric"` };
   if (!(req.headers.get("accept") ?? "").includes("application/json")) {
-    return text(help, 200, PUBLIC_READ);
+    return text(help, 200, found);
   }
   return json(
     {
@@ -669,6 +671,6 @@ export async function handleFabric(
       help,
     },
     200,
-    PUBLIC_READ,
+    found,
   );
 }

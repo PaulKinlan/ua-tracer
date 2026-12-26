@@ -106,6 +106,7 @@ describe("discovery and reading", () => {
 
   test("/_fabric answers in plain words, and in JSON on request", async () => {
     const plain = await send("/_fabric");
+    expect(plain.headers.get("link")).toBe('</_fabric>; rel="fabric"');
     expect(plain.headers.get("content-type")).toContain("text/plain");
     const res = await send("/_fabric", { headers: { accept: "application/json" } });
     expect(res.headers.get("access-control-allow-origin")).toBe("*");

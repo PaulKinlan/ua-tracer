@@ -21,3 +21,6 @@ skills-lock.json
 
 # Gate artifacts: browser-journey evidence and throwaway Chrome profiles
 artifacts/
+
+# Fabric source snapshot (tools/fabric-build.mjs)
+.fabric/

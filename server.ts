@@ -13,6 +13,7 @@ import {
 } from "./changes.ts";
 import { handleScheduledRepair, repairHealth } from "./crons.ts";
 import { dataPathToKey, datasetPageHtml, readDatasetIndex, serveDatasetFile } from "./dataset.ts";
+import { type FabricEnv, fabricMethodsFor, handleFabric, isFabricPath } from "./fabric.ts";
 import {
   AVIF_64x64,
   assetBase,
@@ -159,7 +160,7 @@ export type {
 export { hitIdFor, normUa } from "./storage.ts";
 export { escapeHtml, fmtDelta, fmtTs, uaHeadline } from "./views.ts";
 
-export interface Env {
+export interface Env extends FabricEnv {
   DB: D1Database;
   EMAIL?: EmailSenderBinding;
   CF_VERSION_METADATA?: {
@@ -2247,6 +2248,7 @@ function allowedMethodsFor(path: string): string[] | null {
   }
   if (path === "/sitemap.xml" || path === "/sitemap_index.xml") return READ_METHODS;
   if (path.startsWith("/data/v1/")) return READ_METHODS;
+  if (isFabricPath(path)) return fabricMethodsFor(path);
   if (wellKnownResponse(path, "") !== null) return READ_METHODS;
   return null;
 }
@@ -2576,6 +2578,14 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
     return await handleApiSecurityProbes(req, env.DB, cacheVersion);
   }
 
+  if (isFabricPath(path)) {
+    return await handleFabric(req, env, {
+      peerIp: trustedPeerIp(ctx),
+      readBody: readBoundedBody,
+      background: (task) => afterResponse(ctx, "fabric", task),
+    });
+  }
+
   if (path === "/") {
     if (!(await traceMintAllowed(env, trustedPeerIp(ctx) ?? ip))) {
       console.log(`[ratelimit] trace mint refused ip=${ip.slice(0, 80)}`);
@@ -2644,6 +2654,9 @@ export async function handler(req: Request, env: Env, ctx?: HandlerContext): Pro
   }
   const headers = new Headers(res.headers);
   securityHeaders(headers);
+  if (headers.get("content-type")?.startsWith("text/html")) {
+    headers.append("link", '</_fabric>; rel="fabric"');
+  }
   if (req.method === "HEAD") {
     await res.body?.cancel();
     return new Response(null, { status: res.status, statusText: res.statusText, headers });
@@ -2964,6 +2977,10 @@ function llmsTxtBody(origin: string): string {
     `- Capability Changes JSON API: ${origin}/api/changes`,
     `- Corpus Stats JSON API: ${origin}/api/stats`,
     `- Traces JSON/CSV API: ${origin}/api/traces`,
+    "",
+    "## Source, suggestions and questions",
+    `- Read this site's code, suggest a change or ask a question (no account needed): ${origin}/_fabric`,
+    "- That address follows the Fabric protocol: https://fabric.stevekrouse.com/protocol",
     "",
     "## Web Platform Observatory",
     "- ChromeStatusLite: https://chromestatuslite.com",

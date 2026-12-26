@@ -90,6 +90,16 @@ if (mode === "deploy" && process.env.UA_TRACER_MIGRATE === "1" && !nonDeploying)
   }
 }
 
+// The source snapshot behind /_fabric/source is the Worker's assets directory, so wrangler needs it.
+const snapshot = spawnSync(process.execPath, [join(repoRoot, "tools", "fabric-build.mjs")], {
+  cwd: repoRoot,
+  stdio: "inherit",
+});
+if (snapshot.status !== 0) {
+  console.error("[deploy] Could not write the Fabric source snapshot.");
+  process.exit(snapshot.status ?? 1);
+}
+
 const res = spawnSync(wranglerBin, [mode, ...args], {
   cwd: repoRoot,
   stdio: "inherit",

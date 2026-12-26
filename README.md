@@ -143,6 +143,23 @@ hourly cron also sweeps existing traces automatically in resumable 10,000-row ba
   - `/api/security-probes` — recon probe summary + recent deduplicated scanner buckets.
   - `/api/health` — `{ ok, ts, build, repair }` (`CF_VERSION_METADATA.id` + cron health).
 
+## Fabric: read the code, suggest a change, ask a question
+
+`/_fabric` follows the [Fabric protocol](https://fabric.stevekrouse.com/protocol), so a person or an
+agent without an account can read this site's source, propose a change to it, or send a question.
+Nothing sent there runs. It never returns traces, which carry full IP addresses; its data address
+points to the anonymised open dataset.
+
+- `FABRIC_OWNER_TOKEN` (secret) turns on the owner routes. Send it as `Authorization: Bearer …`:
+  - `GET /_fabric/admin/queue` lists open proposals and unanswered questions.
+  - `POST /_fabric/admin/pull-requests/{id}` with any of `{"status", "answer", "version", "public"}`.
+    `status` is `open`, `merged`, `accepted` or `closed`. A proposal is listed publicly only after
+    `"public": true`.
+  - `POST /_fabric/admin/inbox/{conversation}` with `{"text"}` answers a question.
+- `FABRIC_NOTIFY_TO` (secret) is the address mailed about new ones, at most 10 times a day.
+
+Applying an accepted change is an ordinary commit here; the Worker has no GitHub access.
+
 ## Run locally
 
 ```sh

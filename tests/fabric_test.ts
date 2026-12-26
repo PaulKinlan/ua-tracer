@@ -2,12 +2,12 @@
 // never come out of them.
 
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { EmailSendPayload } from "../changes.ts";
 import {
   FABRIC_MAX_EMAILS_DAY,
@@ -20,7 +20,8 @@ import { type Env, handler } from "../server.ts";
 import { clearDb, connInfo, countTable, req, testDb, testEnv } from "./testenv.ts";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const TOKEN = "owner-token-for-tests";
+const ACCESS = { ACCESS_TEAM_DOMAIN: "team.cloudflareaccess.com", ACCESS_AUD: "this-site" };
+const PAGE = "/_fabric/admin";
 const VERSION = "abc123abc123";
 const FILES: Record<string, string> = {
   "views.ts": "one\ntwo\ntwo\nthree\n",
@@ -41,7 +42,7 @@ const ASSETS = {
 };
 
 const send = (path: string, init: RequestInit = {}, env: Partial<Env> = {}, ip = "203.0.113.9") =>
-  handler(req(path, init), testEnv({ ASSETS, FABRIC_OWNER_TOKEN: TOKEN, ...env }), connInfo(ip));
+  handler(req(path, init), testEnv({ ASSETS, ...ACCESS, ...env }), connInfo(ip));
 const post = (path: string, body: unknown, env: Partial<Env> = {}, ip?: string) =>
   send(
     path,
@@ -49,15 +50,52 @@ const post = (path: string, body: unknown, env: Partial<Env> = {}, ip?: string) 
     env,
     ip,
   );
-const asOwner = (path: string, body?: unknown, token = TOKEN) =>
-  send(path, {
-    method: body === undefined ? "GET" : "POST",
-    headers: { authorization: `Bearer ${token}` },
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+
+// Cloudflare Access as the Worker sees it: a signed token on the request, and the keys to check it.
+const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const KEYS = { keys: [{ ...publicKey.export({ format: "jwk" }), kid: "k1" }] };
+const part = (value: string | Buffer) => Buffer.from(value).toString("base64url");
+function signIn(claims: Record<string, unknown>): Record<string, string> {
+  const iss = `https://${ACCESS.ACCESS_TEAM_DOMAIN}`;
+  const all = { iss, aud: [ACCESS.ACCESS_AUD], exp: Date.now() / 1000 + 60, ...claims };
+  const body = [{ alg: "RS256", kid: "k1" }, all].map((o) => part(JSON.stringify(o))).join(".");
+  const signature = part(sign("RSA-SHA256", Buffer.from(body), privateKey));
+  return { "cf-access-jwt-assertion": `${body}.${signature}` };
+}
+const OWNER = signIn({ email: "owner@example.com" });
+const AGENT = signIn({ common_name: "agent.access" });
+
+const rpc = (message: object, headers = AGENT) =>
+  send(`${PAGE}/mcp`, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...headers },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, ...message }),
+  });
+/** Calls one of the agent's tools; its error comes back as `problem`. */
+async function tool(name: string, args: Record<string, unknown> = {}) {
+  const res = await rpc({ method: "tools/call", params: { name, arguments: args } });
+  const { result } = (await res.json()) as {
+    result: { isError?: boolean; content: { text: string }[] };
+  };
+  const [{ text }] = result.content;
+  return result.isError ? { problem: text } : JSON.parse(text);
+}
+const submit = (form: Record<string, string>, headers: Record<string, string> = {}) =>
+  send(PAGE, {
+    method: "POST",
+    headers: { ...OWNER, origin: new URL(req(PAGE).url).origin, ...headers },
+    body: new URLSearchParams(form),
   });
 const pathOf = (url: string) => new URL(url).pathname;
 
-beforeEach(() => clearDb());
+beforeEach(async () => {
+  await clearDb();
+  vi.stubGlobal("fetch", async (url: string) => {
+    expect(url).toBe(`https://${ACCESS.ACCESS_TEAM_DOMAIN}/cdn-cgi/access/certs`);
+    return Response.json(KEYS);
+  });
+});
+afterEach(() => vi.unstubAllGlobals());
 
 describe("discovery and reading", () => {
   test("HTML pages link to /_fabric and other responses do not", async () => {
@@ -122,7 +160,7 @@ describe("discovery and reading", () => {
     expect(await data.clone().json()).toMatchObject({
       index: "https://uatracer.com/data/v1/index.json",
     });
-    for (const res of [data, await send("/_fabric"), await asOwner("/_fabric/admin/queue")]) {
+    for (const res of [data, await send("/_fabric"), await send(PAGE, { headers: OWNER })]) {
       expect(await res.text()).not.toContain("198.51.100.77");
     }
   });
@@ -156,8 +194,8 @@ describe("pull requests", () => {
     expect(status.headers.get("x-robots-tag")).toBe("noindex, nofollow");
     expect(await status.json()).toMatchObject({ id, status: "open", public: false });
 
-    const update = { status: "merged", answer: "Thanks", version: "def", public: true };
-    expect((await asOwner(`/_fabric/admin/pull-requests/${id}`, update)).status).toBe(200);
+    const update = { status: "merged", answer: "Thanks", public: "on" };
+    expect((await submit({ pr: String(id), ...update })).status).toBe(303);
     const shown = await (await send(pathOf(url))).json();
     expect(shown).toMatchObject({ status: "merged", answer: "Thanks", changes: good.changes });
     expect(JSON.stringify(shown)).not.toContain(statusUrl.split("/").pop());
@@ -198,7 +236,7 @@ describe("pull requests", () => {
 
   test("hidden characters are shown to the owner as escapes", async () => {
     await post("/_fabric/pull-requests", "safe\u202egnitirw");
-    const queue = await (await asOwner("/_fabric/admin/queue")).text();
+    const queue = JSON.stringify(await tool("read_queue"));
     expect(queue).not.toContain("\u202e");
     expect(queue).toContain("202e");
   });
@@ -215,10 +253,10 @@ describe("inbox", () => {
     expect((await send(address, { headers: { "if-none-match": etag } })).status).toBe(304);
 
     const code = address.split("/").pop();
-    expect((await asOwner(`/_fabric/admin/inbox/${code}`, { text: "By range." })).status).toBe(200);
+    expect(await tool("reply", { conversation: code, text: "By range." })).toEqual({ ok: true });
     const answered = await send(address, { headers: { "if-none-match": etag } });
     expect(answered.status).toBe(200);
-    expect(await answered.text()).toContain("By range.");
+    expect(await answered.text()).toMatch(/Owner's agent, .*\nBy range\./);
     expect((await post(address, "Thanks")).status).toBe(202);
   });
 
@@ -226,9 +264,8 @@ describe("inbox", () => {
     const unknown = `/_fabric/inbox/${crypto.randomUUID()}`;
     expect((await send(unknown)).status).toBe(404);
     expect((await post(unknown, "hi")).status).toBe(404);
-    expect((await asOwner(unknown.replace("inbox", "admin/inbox"), { text: "x" })).status).toBe(
-      404,
-    );
+    const conversation = unknown.split("/").pop();
+    expect(await tool("reply", { conversation, text: "x" })).toHaveProperty("problem");
     expect(await countTable("fabric_messages")).toBe(0);
   });
 
@@ -250,46 +287,67 @@ describe("inbox", () => {
 });
 
 describe("owner routes and mail", () => {
-  test("they are 404 without the token, with a wrong one, or when none is configured", async () => {
-    const path = "/_fabric/admin/queue";
-    expect((await send(path)).status).toBe(404);
-    expect((await asOwner(path, undefined, "wrong")).status).toBe(404);
-    const headers = { authorization: `Bearer ${TOKEN}` };
-    expect((await send(path, { headers }, { FABRIC_OWNER_TOKEN: undefined })).status).toBe(404);
-    const ok = await send(path, { headers });
+  test("they need a sign-in for this site, and are 404 when Access is not set up", async () => {
+    const none = { ACCESS_AUD: undefined };
+    expect((await send(PAGE, { headers: OWNER }, none)).status).toBe(404);
+    const [head, , signature] = OWNER["cf-access-jwt-assertion"].split(".");
+    const forged = part(JSON.stringify({ email: "owner@example.com" }));
+    for (const headers of [
+      {},
+      { "cf-access-jwt-assertion": `${head}.${forged}.${signature}` },
+      signIn({ email: "owner@example.com", aud: ["another-site"] }),
+      signIn({ email: "owner@example.com", exp: 1 }),
+      signIn({}),
+    ] as Record<string, string>[]) {
+      expect((await send(PAGE, { headers })).status).toBe(403);
+      expect((await rpc({ method: "ping" }, headers)).status).toBe(403);
+    }
+    const ok = await send(PAGE, { headers: OWNER });
     expect(ok.status).toBe(200);
     expect(ok.headers.get("access-control-allow-origin")).toBeNull();
+    expect((await send(PAGE, { headers: AGENT })).status).toBe(403);
+    expect((await send(`${PAGE}/queue`, { headers: OWNER })).status).toBe(404);
   });
 
-  test("the owner page asks for the token, and is 404 when none is set or it is short", async () => {
-    const page = "/_fabric/admin";
-    const basic = (token: string) => ({ authorization: `Basic ${btoa(`me:${token}`)}` });
-    const asked = await send(page);
-    expect(asked.status).toBe(401);
-    expect(asked.headers.get("www-authenticate")).toContain("Basic");
-    expect((await send(page, { headers: basic("wrong") })).status).toBe(401);
-    expect((await send(page, {}, { FABRIC_OWNER_TOKEN: undefined })).status).toBe(404);
-    const short = await send(page, { headers: basic("short") }, { FABRIC_OWNER_TOKEN: "short" });
-    expect(short.status).toBe(404);
-    // A browser would send Basic from another site's form, so the JSON routes don't take it.
-    expect((await send(`${page}/queue`, { headers: basic(TOKEN) })).status).toBe(404);
+  test("an agent reads the queue and records what became of a proposal", async () => {
+    await post("/_fabric/inbox", "Hello?");
+    expect(await tool("read_inbox")).toMatchObject([{ waiting: true }]);
+    const sent = await post("/_fabric/pull-requests", {
+      note: "n",
+      changes: [{ path: "n.ts", new: "x" }],
+    });
+    const { id, statusUrl } = (await sent.json()) as { id: number; statusUrl: string };
+    expect(await tool("read_queue")).toMatchObject([{ id, files: ["n.ts"], public: false }]);
+    expect(await tool("read_pull_request", { id })).toMatchObject({ changes: [{ new: "x" }] });
+    expect(await tool("read_pull_request", { id: id + 1 })).toHaveProperty("problem");
+    await tool("set_pull_request_status", { id, status: "accepted", answer: "Thanks" });
+    await tool("set_pull_request_status", { id, status: "merged", version: "def" });
+    expect(await (await send(pathOf(statusUrl))).json()).toMatchObject({
+      status: "merged",
+      answer: "Thanks",
+      answeredBy: "owner-agent",
+      version: "def",
+      public: false,
+    });
+  });
+
+  test("a sign-in never reaches a trace", async () => {
+    const cookie = `CF_Authorization=${OWNER["cf-access-jwt-assertion"]}`;
+    await send("/", { headers: { ...OWNER, cookie, "user-agent": "Mozilla/5.0" } });
+    await send(PAGE, { headers: { ...OWNER, cookie } });
+    const { results } = await testDb().prepare("SELECT * FROM traces").all();
+    expect(results).toHaveLength(1);
+    expect(JSON.stringify(results)).not.toContain(OWNER["cf-access-jwt-assertion"].slice(0, 20));
   });
 
   test("the owner reads, replies and answers on the page, and visitor text stays text", async () => {
-    const headers = { authorization: `Basic ${btoa(`me:${TOKEN}`)}` };
-    const submit = (form: Record<string, string>, more: Record<string, string> = {}) =>
-      send("/_fabric/admin", {
-        method: "POST",
-        headers: { ...headers, ...more },
-        body: new URLSearchParams(form),
-      });
     const address =
       (await post("/_fabric/inbox", "<img src=x>\u202e")).headers.get("location") ?? "";
     const { url, statusUrl } = (await (await post("/_fabric/pull-requests", "An idea")).json()) as {
       url: string;
       statusUrl: string;
     };
-    const page = await send("/_fabric/admin", { headers });
+    const page = await send(PAGE, { headers: OWNER });
     expect(page.status).toBe(200);
     expect(page.headers.get("content-security-policy")).toContain("default-src 'none'");
     const html = await page.text();
@@ -314,8 +372,8 @@ describe("owner routes and mail", () => {
   });
 
   test("an unknown status is refused", async () => {
-    await post("/_fabric/pull-requests", "idea");
-    expect((await asOwner("/_fabric/admin/pull-requests/1", { status: "done" })).status).toBe(400);
+    const { id } = (await (await post("/_fabric/pull-requests", "idea")).json()) as { id: number };
+    expect(await tool("set_pull_request_status", { id, status: "done" })).toHaveProperty("problem");
   });
 
   test("the owner is mailed only when an address is set, and at most a few times a day", async () => {

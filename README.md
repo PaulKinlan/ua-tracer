@@ -150,14 +150,12 @@ agent without an account can read this site's source, propose a change to it, or
 Nothing sent there runs. It never returns traces, which carry full IP addresses; its data address
 points to the anonymised open dataset.
 
-- `FABRIC_OWNER_TOKEN` (secret, at least 20 characters) turns on the owner's page and routes. To read
-  and answer messages, open `/_fabric/admin` and sign in with any user name and the token as the
-  password. For scripts, send it as `Authorization: Bearer …`:
-  - `GET /_fabric/admin/queue` lists open proposals and unanswered questions.
-  - `POST /_fabric/admin/pull-requests/{id}` with any of `{"status", "answer", "version", "public"}`.
-    `status` is `open`, `merged`, `accepted` or `closed`. A proposal is listed publicly only after
-    `"public": true`.
-  - `POST /_fabric/admin/inbox/{conversation}` with `{"text"}` answers a question.
+- The owner reads and answers at `/_fabric/admin`, and publishes a proposal there. The owner's agents
+  use the MCP tools at `/_fabric/admin/mcp`: they read the inbox and the queue, reply, and record what
+  became of a proposal. The sender sees whether the owner or the owner's agent answered.
+- Cloudflare Access signs both in. Add a self-hosted application for the hostname with the path
+  `_fabric/admin`, then set the secrets `ACCESS_TEAM_DOMAIN` (such as `example.cloudflareaccess.com`)
+  and `ACCESS_AUD` (the application's Audience tag). Without them both addresses are a 404.
 - `FABRIC_NOTIFY_TO` (secret) is the address mailed about new ones, at most 10 times a day.
 
 Applying an accepted change is an ordinary commit here; the Worker has no GitHub access.

@@ -8,10 +8,12 @@
 // never exposed here.
 //
 // A proposed change is stored for the owner and nothing in it runs. It stays unlisted until the
-// owner marks it public. Owner routes need the `FABRIC_OWNER_TOKEN` secret and are 404 without it.
+// owner marks it public. Cloudflare Access signs in the owner and their agents, and without its settings
+// the owner routes are 404.
 
-import { fabricOwnerPage, PR_STATUSES } from "./fabric-admin.ts";
 import { ALERT_FROM_ADDRESS, type EmailSenderBinding, hashPeerIp } from "./changes.ts";
+import { type AccessConfig, identify, isAccessConfigured, type Role } from "./fabric-access.ts";
+import { AUTHORS, fabricOwner } from "./fabric-admin.ts";
 import { CANONICAL_ORIGIN } from "./views.ts";
 
 export const FABRIC_PROTOCOL_URL = "https://fabric.stevekrouse.com/protocol";
@@ -28,8 +30,6 @@ export const FABRIC_MAX_EMAILS_DAY = 10;
 export const FABRIC_RETENTION_MS = 180 * 24 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const BASE = "/_fabric";
-/** The page can be found by anyone, so it needs a token that can't be guessed. */
-const MIN_PAGE_TOKEN_CHARS = 20;
 const CODE_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const PATH_SEGMENT_RE = /^(?!\.{1,2}$)[A-Za-z0-9._@+-]+$/;
 
@@ -39,13 +39,12 @@ export interface FabricManifest {
   files: Record<string, string>;
 }
 
-export interface FabricEnv {
+/** The Access settings name the application on `/_fabric/admin`. Unset means there are no owner routes. */
+export interface FabricEnv extends AccessConfig {
   DB: D1Database;
   EMAIL?: EmailSenderBinding;
   /** Source snapshot written by `tools/fabric-build.mjs`; absent in tests and local runs without it. */
   ASSETS?: { fetch(req: Request): Promise<Response> };
-  /** Password for the owner page and Bearer token for the owner routes. Unset means neither exists. */
-  FABRIC_OWNER_TOKEN?: string;
   /** Address told about new pull requests and messages. Unset means no mail. */
   FABRIC_NOTIFY_TO?: string;
 }
@@ -92,6 +91,15 @@ let schemaEnsured = false;
 async function ensureFabricSchema(db: D1Database): Promise<void> {
   if (schemaEnsured) return;
   for (const sql of FABRIC_SCHEMA_SQL) await db.prepare(sql).run();
+  // Added after the first release, so a table made before it lacks the column.
+  const column = await db
+    .prepare(
+      "SELECT 1 AS found FROM pragma_table_info('fabric_pull_requests') WHERE name = 'answered_by'",
+    )
+    .first();
+  if (!column) {
+    await db.prepare("ALTER TABLE fabric_pull_requests ADD COLUMN answered_by TEXT").run();
+  }
   schemaEnsured = true;
 }
 
@@ -293,7 +301,7 @@ export async function checkChanges(
   return { ok: true, changes };
 }
 
-interface PullRequestRow {
+export interface PullRequestRow {
   id: number;
   code: string;
   base: string;
@@ -302,6 +310,7 @@ interface PullRequestRow {
   status: string;
   is_public: number;
   answer: string | null;
+  answered_by: Role | null;
   version: string | null;
   created_at: number;
 }
@@ -309,7 +318,7 @@ interface PullRequestRow {
 const prUrl = (id: number) => `${CANONICAL_ORIGIN}${BASE}/pull-requests/${id}`;
 const title = (note: string) => visibleText(note.trim().split(/\r?\n/)[0].slice(0, 120));
 
-function prDetail(row: PullRequestRow) {
+export function prDetail(row: PullRequestRow) {
   const changes = (JSON.parse(row.changes_json) as FabricChange[]).map((c) => ({
     path: c.path,
     ...(c.old === undefined ? {} : { old: visibleText(c.old) }),
@@ -323,6 +332,7 @@ function prDetail(row: PullRequestRow) {
     base: row.base,
     version: row.version,
     answer: row.answer,
+    answeredBy: row.answered_by,
     createdAt: new Date(row.created_at).toISOString(),
     changes,
   };
@@ -485,6 +495,7 @@ async function pullRequestRoutes(
         status: row.status,
         version: row.version,
         answer: row.answer,
+        answeredBy: row.answered_by,
         url: prUrl(row.id),
         public: row.is_public === 1,
       },
@@ -569,39 +580,12 @@ async function inboxRoutes(
     return new Response(null, { status: 304, headers });
   }
   const transcript = history
-    .map(
-      (m) =>
-        `${m.role === "owner" ? "Owner" : "You"}, ${new Date(m.created_at).toISOString()}\n${m.body}`,
-    )
+    .map((m) => `${AUTHORS[m.role] ?? "You"}, ${new Date(m.created_at).toISOString()}\n${m.body}`)
     .join("\n\n");
-  return text(transcript, last.role === "owner" ? 200 : 202, headers);
+  return text(transcript, last.role === "visitor" ? 202 : 200, headers);
 }
 
-/** The password of a Basic sign-in, which is how a browser sends the owner token. */
-function basicPassword(authorization: string): string | undefined {
-  try {
-    const bytes = Uint8Array.from(atob(/^Basic (.+)$/.exec(authorization)?.[1] ?? ""), (c) =>
-      c.charCodeAt(0),
-    );
-    return /^[^:]*:([\s\S]+)$/.exec(new TextDecoder().decode(bytes))?.[1];
-  } catch {
-    return undefined;
-  }
-}
-
-/** Whether a request carries the owner token. Only the page takes Basic, since it checks Origin. */
-async function isOwner(req: Request, env: FabricEnv, page = false): Promise<boolean> {
-  const authorization = req.headers.get("authorization") ?? "";
-  const sent =
-    /^Bearer (.+)$/.exec(authorization)?.[1] ?? (page ? basicPassword(authorization) : undefined);
-  if (!env.FABRIC_OWNER_TOKEN || !sent) return false;
-  const digest = async (s: string) =>
-    new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)));
-  const [a, b] = await Promise.all([digest(sent), digest(env.FABRIC_OWNER_TOKEN)]);
-  return a.reduce((diff, byte, i) => diff | (byte ^ b[i]), 0) === 0;
-}
-
-/** Owner routes. No CORS header, and the same 404 as any unknown path without the right token. */
+/** The owner's page and the agents' tools. No CORS header on any of it. */
 async function ownerRoutes(
   req: Request,
   env: FabricEnv,
@@ -609,81 +593,11 @@ async function ownerRoutes(
   rest: string,
   now: number,
 ): Promise<Response> {
-  if (rest === "") {
-    if ((env.FABRIC_OWNER_TOKEN ?? "").length < MIN_PAGE_TOKEN_CHARS) return notFound();
-    if (!(await isOwner(req, env, true))) {
-      return text("Sign in with the owner token as the password", 401, {
-        "www-authenticate": 'Basic realm="Fabric inbox", charset="UTF-8"',
-      });
-    }
-    await ensureFabricSchema(env.DB);
-    return fabricOwnerPage(req, env.DB, ctx.readBody, now);
-  }
-  if (!(await isOwner(req, env))) return notFound();
+  if (!isAccessConfigured(env) || (rest !== "" && rest !== "mcp")) return notFound();
+  const who = await identify(req, env);
+  if (!who) return text("This needs the owner's Cloudflare Access sign-in", 403);
   await ensureFabricSchema(env.DB);
-  if (rest === "queue" && req.method === "GET") {
-    const prs = await env.DB.prepare(
-      "SELECT * FROM fabric_pull_requests WHERE status = 'open' ORDER BY id LIMIT 50",
-    ).all<PullRequestRow>();
-    const waiting = await env.DB.prepare(
-      `SELECT conversation, body, created_at FROM fabric_messages m WHERE role = 'visitor'
-         AND id = (SELECT MAX(id) FROM fabric_messages WHERE conversation = m.conversation)
-       ORDER BY id LIMIT 50`,
-    ).all<{ conversation: string; body: string; created_at: number }>();
-    return json({
-      pullRequests: prs.results.map((r) => ({ ...prDetail(r), public: r.is_public === 1 })),
-      waiting: waiting.results.map((m) => ({
-        conversation: m.conversation,
-        text: visibleText(m.body),
-        createdAt: new Date(m.created_at).toISOString(),
-      })),
-    });
-  }
-  if (req.method !== "POST") return json({ error: "Not found" }, 404);
-  const raw = await ctx.readBody(req, FABRIC_MAX_MESSAGE_BYTES);
-  let body: Record<string, unknown> | null = null;
-  try {
-    body = JSON.parse(raw ?? "");
-  } catch {
-    // Answered below.
-  }
-  if (!body || typeof body !== "object") return json({ error: "Send a JSON object" }, 400);
-
-  const pr = /^pull-requests\/(\d{1,10})$/.exec(rest);
-  if (pr) {
-    const status = body.status ?? null;
-    if (status !== null && !PR_STATUSES.includes(String(status))) {
-      return json({ error: `"status" must be one of ${PR_STATUSES.join(", ")}` }, 400);
-    }
-    const res = await env.DB.prepare(
-      `UPDATE fabric_pull_requests SET status = COALESCE(?2, status), answer = COALESCE(?3, answer),
-         version = COALESCE(?4, version), is_public = COALESCE(?5, is_public), updated_at = ?6
-       WHERE id = ?1`,
-    )
-      .bind(
-        Number(pr[1]),
-        status,
-        typeof body.answer === "string" ? body.answer : null,
-        typeof body.version === "string" ? body.version : null,
-        typeof body.public === "boolean" ? Number(body.public) : null,
-        now,
-      )
-      .run();
-    return res.meta?.changes ? json({ ok: true }) : json({ error: "Not found" }, 404);
-  }
-
-  const conversation = /^inbox\/([^/]+)$/.exec(rest)?.[1] ?? "";
-  if (CODE_RE.test(conversation) && typeof body.text === "string" && body.text.trim()) {
-    const res = await env.DB.prepare(
-      `INSERT INTO fabric_messages (conversation, role, body, ip_hash, created_at)
-       SELECT ?1, 'owner', ?2, 'owner', ?3
-       WHERE EXISTS (SELECT 1 FROM fabric_messages WHERE conversation = ?1)`,
-    )
-      .bind(conversation, body.text.trim(), now)
-      .run();
-    return res.meta?.changes ? json({ ok: true }) : json({ error: "Not found" }, 404);
-  }
-  return json({ error: "Not found" }, 404);
+  return fabricOwner(req, env.DB, ctx.readBody, now, who, rest === "mcp");
 }
 
 async function sourceRoute(env: FabricEnv, rest: string): Promise<Response> {

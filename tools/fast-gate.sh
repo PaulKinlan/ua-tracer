@@ -157,6 +157,13 @@ map_one() {
     rdns.ts)
       printf '%s\n' tests/unit_bot_test.ts tests/cron_test.ts tests/http_test.ts
       ;;
+    public-ip.ts)
+      printf '%s\n' \
+        tests/http_test.ts \
+        tests/reports_test.ts \
+        tests/security_probes_test.ts \
+        tests/unit_views_test.ts
+      ;;
     fabric.ts | fabric-admin.ts | tools/fabric-build.mjs)
       printf '%s\n' tests/fabric_test.ts tests/http_test.ts
       ;;

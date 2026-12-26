@@ -512,10 +512,11 @@ describe("reports", () => {
         id: "c2",
         ts: 1_700_000_001_000,
         ua: "+1+2",
-        ip: "-10",
+        ip: "-20",
         assetCount: 0,
         jsRan: false,
         kinds: [],
+        cf: { asOrg: "-10" },
       },
     ]);
     const lines = csv.trim().split("\n");
@@ -524,6 +525,9 @@ describe("reports", () => {
     expect(lines[1]).toContain(`"'@Org, Inc."`);
     expect(lines[2]).toContain("'+1+2");
     expect(lines[2]).toContain("'-10");
+    // Neither trace is a verified bot, so neither address reaches the export.
+    expect(lines[1]).toContain(",[ip hidden],");
+    expect(csv).not.toContain("-20");
   });
 
   test("HTTP /reports and /api/* endpoints serve complete read-only telemetry without secrets", async () => {

@@ -15,7 +15,7 @@ Live at uatracer.com, **Cloudflare Workers + Cloudflare D1** (`wrangler.jsonc`).
 The **entrypoint is `server.ts`** (exported `handler` + Cloudflare Worker `default` export with
 `fetch` and `scheduled`). All runtime Worker modules (`server.ts`, `storage.ts`,
 `bot-verification.ts`, `signals.ts`, `probes.ts`, `security-probes.ts`, `reports.ts`, `snapshots.ts`, `robots-scorecard.ts`, `capabilities.ts`, `realtime.ts`, `views.ts`,
-`crons.ts`, `changes.ts`, `spoof-alerts.ts`, `test-links.ts`, `rdns.ts`, `dataset.ts`, `fabric.ts`, `fabric-admin.ts`, `backfill.ts`, `backfill-verified.ts`) are free of `node:*` imports so they bundle
+`crons.ts`, `changes.ts`, `spoof-alerts.ts`, `test-links.ts`, `rdns.ts`, `public-ip.ts`, `dataset.ts`, `fabric.ts`, `fabric-admin.ts`, `backfill.ts`, `backfill-verified.ts`) are free of `node:*` imports so they bundle
 cleanly for Cloudflare Workers. Node-only SQLite/REST adapters live in `d1-client.ts` and CLI
 scripts live under `tools/` and `deploy-check.ts`. Every tracked top-level `.ts` module must appear
 in `map_one()` in `tools/fast-gate.sh` and in the table below (`tests/gate_mapping_test.ts`
@@ -41,6 +41,7 @@ enforces both):
 | `changes.ts`                          | Verified-bot capability change detector, Atom XML feed builder (`/changes.xml`), double-opt-in email (`send_email`) & SSRF-safe HMAC webhook subscriptions. Pure Worker code. |
 | `spoof-alerts.ts`                     | Hourly bot spoofing detector (claimed bot + ASN outside published ranges), `/spoofing`, `/spoofing.xml`, `/api/spoofing-alerts`, and delivery to subscribers on the `spoofing` topic. |
 | `test-links.ts`                       | Private labelled test links: `/links` form, `POST /api/test-links`, `/?l={linkId}` visits tied to the link, private results at `/links/{viewToken}` and `/api/links/{viewToken}`. |
+| `public-ip.ts`                        | Which client addresses may be served: only traces of bots verified against published IP ranges keep theirs; everything else is served as `[ip hidden]` (`publicTrace`, `publicTraceStats`, `hideIp`). |
 | `dataset.ts`                          | Daily open dataset on R2 (`DATA` binding): anonymised gzipped NDJSON per UTC day + manifest + index, `/dataset` and `/data/v1/*`; `isDayArchived` gates D1 retention. |
 | `fabric.ts`                           | Fabric protocol (`/_fabric`): source snapshot from the `ASSETS` binding (`tools/fabric-build.mjs`), change proposals, inbox, token-gated owner routes. Text and JSON only, never trace data. |
 | `fabric-admin.ts`                     | The owner's page at `/_fabric/admin`: read, answer and publish what visitors sent. No script; visitor text is escaped. `fabric.ts` checks the token first. |
@@ -95,6 +96,7 @@ verifies all three):
 | `spoof-alerts.ts`                                                                                                                                                 | `changes_test`, `cron_test`, `http_test`                                                                         |
 | `test-links.ts`                                                                                                                                                   | `http_test`                                                                                                      |
 | `rdns.ts`                                                                                                                                                         | `unit_bot_test`, `cron_test`, `http_test`                                                                        |
+| `public-ip.ts`                                                                                                                                                    | `http_test`, `reports_test`, `security_probes_test`, `unit_views_test`                                           |
 | `dataset.ts`                                                                                                                                                      | `cron_test`, `http_test`                                                                                         |
 | `fabric.ts`, `fabric-admin.ts`, `tools/fabric-build.mjs`                                                                                                            | `fabric_test`, `http_test`                                                                                      |
 | `reports.ts`                                                                                                                                                       | `reports_test`, `http_test`, `scale_and_profiles_test`                                                          |
@@ -154,6 +156,8 @@ State lives in D1 (`migrations/0001_initial.sql`):
   by `default.fetch`), never from forwarding headers. Cloudflare sets `x-forwarded-for` too, so new
   Cloudflare traces persist explicit `ip_source = 'peer' | 'claimed' | 'unknown'`; migrated Deno KV
   traces keep `ip_source = NULL` so `storedIpSource()` continues header provenance checks (`ua-tracer-4c9`).
+- Client addresses are stored in full but served only through `public-ip.ts`. Any new page, API, feed
+  or export that returns a trace, hit or scanner record must use it, never `ip` or raw headers.
 - Reserved evidence namespace (`x-report-*`, `x-timing-*`, `x-payload-*`) is enforced solely in
   `storage.ts` via `clientHeaders()` + `withEvidence()` + `EVIDENCE_KEYS`; writing a literal reserved
   prefix in any other non-test `.ts` file fails `tests/gate_mapping_test.ts`.

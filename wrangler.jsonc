@@ -24,6 +24,13 @@
       "migrations_dir": "migrations"
     }
   ],
+  // Source snapshot for /_fabric/source, written by tools/fabric-build.mjs. The Worker runs first on
+  // every request, so these files are reachable only through fabric.ts.
+  "assets": {
+    "directory": ".fabric",
+    "binding": "ASSETS",
+    "run_worker_first": true
+  },
   "r2_buckets": [
     {
       "binding": "DATA",

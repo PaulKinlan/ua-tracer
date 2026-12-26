@@ -158,7 +158,9 @@ agent without an account can read this site's source, propose a change to it, or
 Nothing sent there runs. It never returns traces, which carry full IP addresses; its data address
 points to the anonymised open dataset.
 
-- `FABRIC_OWNER_TOKEN` (secret) turns on the owner routes. Send it as `Authorization: Bearer …`:
+- `FABRIC_OWNER_TOKEN` (secret, at least 20 characters) turns on the owner's page and routes. To read
+  and answer messages, open `/_fabric/admin` and sign in with any user name and the token as the
+  password. For scripts, send it as `Authorization: Bearer …`:
   - `GET /_fabric/admin/queue` lists open proposals and unanswered questions.
   - `POST /_fabric/admin/pull-requests/{id}` with any of `{"status", "answer", "version", "public"}`.
     `status` is `open`, `merged`, `accepted` or `closed`. A proposal is listed publicly only after

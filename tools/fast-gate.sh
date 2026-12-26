@@ -164,7 +164,7 @@ map_one() {
         tests/security_probes_test.ts \
         tests/unit_views_test.ts
       ;;
-    fabric.ts | tools/fabric-build.mjs)
+    fabric.ts | fabric-admin.ts | tools/fabric-build.mjs)
       printf '%s\n' tests/fabric_test.ts tests/http_test.ts
       ;;
     dataset.ts)

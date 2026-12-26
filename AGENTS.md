@@ -15,7 +15,7 @@ Live at uatracer.com, **Cloudflare Workers + Cloudflare D1** (`wrangler.jsonc`).
 The **entrypoint is `server.ts`** (exported `handler` + Cloudflare Worker `default` export with
 `fetch` and `scheduled`). All runtime Worker modules (`server.ts`, `storage.ts`,
 `bot-verification.ts`, `signals.ts`, `probes.ts`, `security-probes.ts`, `reports.ts`, `snapshots.ts`, `robots-scorecard.ts`, `capabilities.ts`, `realtime.ts`, `views.ts`,
-`crons.ts`, `changes.ts`, `spoof-alerts.ts`, `test-links.ts`, `rdns.ts`, `public-ip.ts`, `dataset.ts`, `fabric.ts`, `backfill.ts`, `backfill-verified.ts`) are free of `node:*` imports so they bundle
+`crons.ts`, `changes.ts`, `spoof-alerts.ts`, `test-links.ts`, `rdns.ts`, `public-ip.ts`, `dataset.ts`, `fabric.ts`, `fabric-admin.ts`, `backfill.ts`, `backfill-verified.ts`) are free of `node:*` imports so they bundle
 cleanly for Cloudflare Workers. Node-only SQLite/REST adapters live in `d1-client.ts` and CLI
 scripts live under `tools/` and `deploy-check.ts`. Every tracked top-level `.ts` module must appear
 in `map_one()` in `tools/fast-gate.sh` and in the table below (`tests/gate_mapping_test.ts`
@@ -44,6 +44,7 @@ enforces both):
 | `public-ip.ts`                        | Which client addresses may be served: only traces of bots verified against published IP ranges keep theirs; everything else is served as `[ip hidden]` (`publicTrace`, `publicTraceStats`, `hideIp`). |
 | `dataset.ts`                          | Daily open dataset on R2 (`DATA` binding): anonymised gzipped NDJSON per UTC day + manifest + index, `/dataset` and `/data/v1/*`; `isDayArchived` gates D1 retention. |
 | `fabric.ts`                           | Fabric protocol (`/_fabric`): source snapshot from the `ASSETS` binding (`tools/fabric-build.mjs`), change proposals, inbox, token-gated owner routes. Text and JSON only, never trace data. |
+| `fabric-admin.ts`                     | The owner's page at `/_fabric/admin`: read, answer and publish what visitors sent. No script; visitor text is escaped. `fabric.ts` checks the token first. |
 | `backfill.ts`                         | Recomputes trace stats & reconciles `ua_aggregates` in D1; imported by `crons.ts` and `tools/run-backfill.ts`.                                  |
 | `backfill-verified.ts`                | Re-tags traces with IPv4/IPv6 CIDR verdicts respecting explicit `ip_source` vs legacy Deno provenance; imported by `crons.ts` and `tools/run-backfill-verified.ts`.|
 | `deploy-check.ts`                     | Standalone deploy verification (`node deploy-check.ts`): samples `/api/health` for `CF_VERSION_METADATA.id`.                                      |
@@ -97,7 +98,7 @@ verifies all three):
 | `rdns.ts`                                                                                                                                                         | `unit_bot_test`, `cron_test`, `http_test`                                                                        |
 | `public-ip.ts`                                                                                                                                                    | `http_test`, `reports_test`, `security_probes_test`, `unit_views_test`                                           |
 | `dataset.ts`                                                                                                                                                      | `cron_test`, `http_test`                                                                                         |
-| `fabric.ts`, `tools/fabric-build.mjs`                                                                                                                               | `fabric_test`, `http_test`                                                                                      |
+| `fabric.ts`, `fabric-admin.ts`, `tools/fabric-build.mjs`                                                                                                            | `fabric_test`, `http_test`                                                                                      |
 | `reports.ts`                                                                                                                                                       | `reports_test`, `http_test`, `scale_and_profiles_test`                                                          |
 | `views.ts`                                                                                                                                                         | `unit_views_test`, `unit_format_test`, `reports_test`, `http_test`                                              |
 | `crons.ts`                                                                                                                                                         | `cron_test`, `http_test`, `gate_mapping_test` (`/api/health` and scheduled repair contract)                     |

@@ -261,6 +261,58 @@ describe("owner routes and mail", () => {
     expect(ok.headers.get("access-control-allow-origin")).toBeNull();
   });
 
+  test("the owner page asks for the token, and is 404 when none is set or it is short", async () => {
+    const page = "/_fabric/admin";
+    const basic = (token: string) => ({ authorization: `Basic ${btoa(`me:${token}`)}` });
+    const asked = await send(page);
+    expect(asked.status).toBe(401);
+    expect(asked.headers.get("www-authenticate")).toContain("Basic");
+    expect((await send(page, { headers: basic("wrong") })).status).toBe(401);
+    expect((await send(page, {}, { FABRIC_OWNER_TOKEN: undefined })).status).toBe(404);
+    const short = await send(page, { headers: basic("short") }, { FABRIC_OWNER_TOKEN: "short" });
+    expect(short.status).toBe(404);
+    // A browser would send Basic from another site's form, so the JSON routes don't take it.
+    expect((await send(`${page}/queue`, { headers: basic(TOKEN) })).status).toBe(404);
+  });
+
+  test("the owner reads, replies and answers on the page, and visitor text stays text", async () => {
+    const headers = { authorization: `Basic ${btoa(`me:${TOKEN}`)}` };
+    const submit = (form: Record<string, string>, more: Record<string, string> = {}) =>
+      send("/_fabric/admin", {
+        method: "POST",
+        headers: { ...headers, ...more },
+        body: new URLSearchParams(form),
+      });
+    const address =
+      (await post("/_fabric/inbox", "<img src=x>\u202e")).headers.get("location") ?? "";
+    const { url, statusUrl } = (await (await post("/_fabric/pull-requests", "An idea")).json()) as {
+      url: string;
+      statusUrl: string;
+    };
+    const page = await send("/_fabric/admin", { headers });
+    expect(page.status).toBe(200);
+    expect(page.headers.get("content-security-policy")).toContain("default-src 'none'");
+    const html = await page.text();
+    expect(html).toContain("&lt;img src=x&gt;\\u{202e}");
+    expect(html).toContain("An idea");
+
+    const conversation = address.split("/").pop() ?? "";
+    const elsewhere = await submit({ conversation, text: "x" }, { origin: "https://evil.example" });
+    expect(elsewhere.status).toBe(403);
+    expect((await submit({ conversation, text: "Hello back" })).status).toBe(303);
+    expect(await (await send(address)).text()).toContain("Hello back");
+
+    const id = url.split("/").pop() ?? "";
+    expect((await submit({ pr: id, status: "nope" })).status).toBe(400);
+    const saved = await submit({ pr: id, status: "accepted", answer: "Yes", public: "on" });
+    expect(saved.status).toBe(303);
+    expect(await (await send(pathOf(statusUrl))).json()).toMatchObject({
+      status: "accepted",
+      answer: "Yes",
+      public: true,
+    });
+  });
+
   test("an unknown status is refused", async () => {
     await post("/_fabric/pull-requests", "idea");
     expect((await asOwner("/_fabric/admin/pull-requests/1", { status: "done" })).status).toBe(400);

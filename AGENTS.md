@@ -15,7 +15,7 @@ Live at uatracer.com, **Cloudflare Workers + Cloudflare D1** (`wrangler.jsonc`).
 The **entrypoint is `server.ts`** (exported `handler` + Cloudflare Worker `default` export with
 `fetch` and `scheduled`). All runtime Worker modules (`server.ts`, `storage.ts`,
 `bot-verification.ts`, `signals.ts`, `probes.ts`, `security-probes.ts`, `reports.ts`, `snapshots.ts`, `robots-scorecard.ts`, `capabilities.ts`, `realtime.ts`, `views.ts`,
-`crons.ts`, `changes.ts`, `spoof-alerts.ts`, `test-links.ts`, `rdns.ts`, `public-ip.ts`, `dataset.ts`, `backfill.ts`, `backfill-verified.ts`) are free of `node:*` imports so they bundle
+`crons.ts`, `changes.ts`, `spoof-alerts.ts`, `test-links.ts`, `rdns.ts`, `public-ip.ts`, `dataset.ts`, `fabric.ts`, `backfill.ts`, `backfill-verified.ts`) are free of `node:*` imports so they bundle
 cleanly for Cloudflare Workers. Node-only SQLite/REST adapters live in `d1-client.ts` and CLI
 scripts live under `tools/` and `deploy-check.ts`. Every tracked top-level `.ts` module must appear
 in `map_one()` in `tools/fast-gate.sh` and in the table below (`tests/gate_mapping_test.ts`
@@ -43,11 +43,12 @@ enforces both):
 | `test-links.ts`                       | Private labelled test links: `/links` form, `POST /api/test-links`, `/?l={linkId}` visits tied to the link, private results at `/links/{viewToken}` and `/api/links/{viewToken}`. |
 | `public-ip.ts`                        | Which client addresses may be served: only traces of bots verified against published IP ranges keep theirs; everything else is served as `[ip hidden]` (`publicTrace`, `publicTraceStats`, `hideIp`). |
 | `dataset.ts`                          | Daily open dataset on R2 (`DATA` binding): anonymised gzipped NDJSON per UTC day + manifest + index, `/dataset` and `/data/v1/*`; `isDayArchived` gates D1 retention. |
+| `fabric.ts`                           | Fabric protocol (`/_fabric`): source snapshot from the `ASSETS` binding (`tools/fabric-build.mjs`), change proposals, inbox, token-gated owner routes. Text and JSON only, never trace data. |
 | `backfill.ts`                         | Recomputes trace stats & reconciles `ua_aggregates` in D1; imported by `crons.ts` and `tools/run-backfill.ts`.                                  |
 | `backfill-verified.ts`                | Re-tags traces with IPv4/IPv6 CIDR verdicts respecting explicit `ip_source` vs legacy Deno provenance; imported by `crons.ts` and `tools/run-backfill-verified.ts`.|
 | `deploy-check.ts`                     | Standalone deploy verification (`node deploy-check.ts`): samples `/api/health` for `CF_VERSION_METADATA.id`.                                      |
 | `vitest.config.ts`                    | Vitest runner configuration (Node environment, `tests/*_test.ts`).                                                                               |
-| `migrations/`                         | D1 SQL schema migrations (`0001_initial.sql`, `0002_rollups_and_signals.sql`, `0003_change_detector.sql`, `0004_stats_snapshots.sql`, `0005_probes_path_index.sql`, `0006_spoof_alerts.sql`, `0007_test_links.sql`, `0008_rdns_results.sql`, `0009_traces_filter_indexes.sql`).                                    |
+| `migrations/`                         | D1 SQL schema migrations (`0001_initial.sql`, `0002_rollups_and_signals.sql`, `0003_change_detector.sql`, `0004_stats_snapshots.sql`, `0005_probes_path_index.sql`, `0006_spoof_alerts.sql`, `0007_test_links.sql`, `0008_rdns_results.sql`, `0009_traces_filter_indexes.sql`, `0010_fabric.sql`).                                    |
 | `tools/`                              | Gate dispatchers (`fast-gate.sh`, `full-gate.sh`, `check.conf`, `check-cmd.sh`), Deno KV export/SQL/verify scripts, CLI backfill runners, and `tools/prod-probe-loop.ts`. |
 | `tests/`                              | Vitest suites + `tests/testenv.ts` (hermetic `:memory:` SQLite D1 + fail-closed `globalThis.fetch` blocker).                                    |
 | `docs/`                               | Gate budgets & mapping ([docs/speed.md](docs/speed.md)) and Deno KV cutover runbook ([docs/cloudflare-migration.md](docs/cloudflare-migration.md)).|
@@ -64,7 +65,7 @@ enforces both):
 | Guards only | `npm run test:guards`                     | —              | When touching the gate, config, docs, or `THREAT_MODEL.md`.    |
 
 `npm run check:all` (`fmt:check` via Biome + `lint:check` via Biome + `tsc --noEmit`) runs in both
-tiers. The tiers run across 20 suite files: 2 gate guards, 17 code suites, 1 real-browser journey
+tiers. The tiers run across 21 suite files: 2 gate guards, 18 code suites, 1 real-browser journey
 plus `tests/testenv.ts`.
 
 `CHECK_CMD` in `tools/check.conf` is empty so `fleet-check` auto-detects `npm test` from
@@ -96,6 +97,7 @@ verifies all three):
 | `rdns.ts`                                                                                                                                                         | `unit_bot_test`, `cron_test`, `http_test`                                                                        |
 | `public-ip.ts`                                                                                                                                                    | `http_test`, `reports_test`, `security_probes_test`, `unit_views_test`                                           |
 | `dataset.ts`                                                                                                                                                      | `cron_test`, `http_test`                                                                                         |
+| `fabric.ts`, `tools/fabric-build.mjs`                                                                                                                               | `fabric_test`, `http_test`                                                                                      |
 | `reports.ts`                                                                                                                                                       | `reports_test`, `http_test`, `scale_and_profiles_test`                                                          |
 | `views.ts`                                                                                                                                                         | `unit_views_test`, `unit_format_test`, `reports_test`, `http_test`                                              |
 | `crons.ts`                                                                                                                                                         | `cron_test`, `http_test`, `gate_mapping_test` (`/api/health` and scheduled repair contract)                     |
@@ -140,6 +142,8 @@ State lives in D1 (`migrations/0001_initial.sql`):
 - `test_links` & `test_link_traces` — labelled test links (random visit id + private view token,
   30-day expiry) and the traces minted through `/?l={linkId}` (`test-links.ts`).
 - `rdns_results` — forward-confirmed reverse-DNS verdicts per (IP, bot), reused for 7 days (`rdns.ts`).
+- `fabric_pull_requests` & `fabric_messages` — proposals and questions sent through `/_fabric`,
+  deleted 180 days after their last activity (`fabric.ts`).
 - `stats_snapshots` — precomputed JSON aggregates (UA leaderboard, trace total, security summaries)
   keyed by name, so shared stats cost one row read instead of a full scan (`snapshots.ts`).
 

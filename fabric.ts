@@ -176,7 +176,7 @@ function helpText(version: string | null): string {
   const o = CANONICAL_ORIGIN;
   return [
     "ua-tracer records what a user agent fetches and runs when it opens a page.",
-    `This site speaks the Fabric protocol: ${FABRIC_PROTOCOL_URL}`,
+    `Protocol: ${FABRIC_PROTOCOL_URL}`,
     "",
     "Read the code",
     `  GET ${o}/_fabric/source/live lists every file with its SHA-256.`,

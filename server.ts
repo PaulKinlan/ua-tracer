@@ -39,6 +39,7 @@ import {
   WOFF2_FONT,
   workerBody,
 } from "./probes.ts";
+import { hideIp, publicTrace, publicTraceStats } from "./public-ip.ts";
 import {
   REALTIME_API_TTL_SEC,
   REALTIME_CLIENT_JS,
@@ -1443,9 +1444,9 @@ async function handleApiTrace(db: D1Database, id: string): Promise<Response> {
       headers: noStore({ "content-type": "application/json" }),
     });
   }
-  const hits = await listHits(db, id);
-  const { secret: _secret, ...safeTrace } = trace;
-  const safeHits = hits.map((h) => ({
+  const shown = publicTrace(trace, await listHits(db, id));
+  const { secret: _secret, ...safeTrace } = shown.trace;
+  const safeHits = shown.hits.map((h) => ({
     ...h,
     headers: redactHeaders(h.headers),
   }));
@@ -1546,7 +1547,7 @@ async function renderApiTraces(req: Request, db: D1Database): Promise<Response> 
       ...(before ? { before } : { offset }),
       hasMore: result.hasMore,
       ...(result.nextBefore ? { nextBefore: result.nextBefore } : {}),
-      traces: result.traces,
+      traces: result.traces.map(publicTraceStats),
     }),
     { headers: noStore({ "content-type": "application/json" }) },
   );
@@ -1735,9 +1736,15 @@ async function renderApiSecurityProbes(req: Request, db: D1Database): Promise<Re
     });
   }
 
-  return new Response(JSON.stringify({ summary, probes, hourly, campaigns }), {
-    headers: noStore({ "content-type": "application/json" }),
-  });
+  return new Response(
+    JSON.stringify({
+      summary,
+      probes: probes.map(hideIp),
+      hourly,
+      campaigns: campaigns.map(hideIp),
+    }),
+    { headers: noStore({ "content-type": "application/json" }) },
+  );
 }
 
 async function handleSecurity(
@@ -1835,9 +1842,14 @@ async function handleApiAgent(req: Request, db: D1Database, rawSlug: string): Pr
         headers: noStore({ "content-type": "application/json" }),
       });
     }
-    return new Response(JSON.stringify({ window: win, ...profile }), {
-      headers: { "content-type": "application/json" },
-    });
+    return new Response(
+      JSON.stringify({
+        window: win,
+        ...profile,
+        recentTraces: profile.recentTraces.map(publicTraceStats),
+      }),
+      { headers: { "content-type": "application/json" } },
+    );
   });
 }
 

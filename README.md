@@ -99,6 +99,14 @@ hourly cron also sweeps existing traces automatically in resumable 10,000-row ba
   `backup-archive`, `cloud-metadata`) are answered with a plain `404` and logged into
   `security_probes`, burst-deduplicated per `(hour_bucket, ip, category, path)` with a 30-day TTL.
 
+## Who can see an IP address
+
+Addresses are stored so that bots can be verified, but only one kind is shown: a trace **verified**
+against IP ranges its operator publishes. For every other trace (people, unlisted agents, spoofed
+bots, and bots verified only by reverse DNS or a signature) and for all scanner records, pages, JSON
+and CSV return `[ip hidden]`, and address headers such as `CF-Connecting-IP` and `X-Forwarded-For`
+are masked. A request from another address on a verified bot's trace is hidden too.
+
 ## Pages & JSON/CSV APIs
 
 - **`/`** — mints a fresh trace and shows recent traces & the per-UA leaderboard (`?ua=`).

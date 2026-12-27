@@ -127,6 +127,13 @@ map_one() {
         tests/backfill_verified_test.ts \
         tests/http_test.ts
       ;;
+    public-ip.ts)
+      printf '%s\n' \
+        tests/http_test.ts \
+        tests/reports_test.ts \
+        tests/security_probes_test.ts \
+        tests/unit_views_test.ts
+      ;;
     signals.ts)
       printf '%s\n' \
         tests/signals_test.ts \

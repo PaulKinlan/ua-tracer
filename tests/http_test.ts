@@ -1935,3 +1935,145 @@ describe("http", () => {
     expect(detail).toMatch(/✓ followed Wasm-gated link \(\+\d+ ?ms\)/);
   });
 });
+
+describe("client IP privacy on public surfaces", () => {
+  const YANDEX_UA = "Mozilla/5.0 (compatible; YandexBot/3.0; +http://yandex.com/bots)";
+  const YANDEX_IP = "5.255.253.1";
+
+  beforeEach(async () => {
+    await clearDb();
+    await seedBotRanges(GOOGLE_RANGES);
+  });
+
+  async function body(path: string): Promise<string> {
+    const res = await handler(req(path), testEnv(), connInfo("192.0.2.200"));
+    expect(res.status).toBe(200);
+    return await res.text();
+  }
+
+  async function mintWithHeaders(ua: string, ip: string, extra: Record<string, string> = {}) {
+    const res = await handler(
+      req("/", {
+        headers: {
+          "user-agent": ua,
+          "cf-connecting-ip": ip,
+          "x-forwarded-for": ip,
+          "x-real-ip": ip,
+          "x-debug-note": `seen from ${ip} today`,
+          ...extra,
+        },
+      }),
+      testEnv(),
+      connInfo(ip),
+    );
+    return traceBaseFromHtml(await res.text());
+  }
+
+  for (const [name, ua, ip] of [
+    ["an ordinary browser", UA, IP],
+    ["an IPv6 visitor", UA, "2001:db8:1:2::77"],
+    ["a UA that only claims to be Googlebot", GOOGLEBOT_UA, IP],
+  ] as const) {
+    test(`no public page or API returns the address of ${name}`, async () => {
+      const { id } = await mintWithHeaders(ua, ip);
+      expect((await getTrace(testDb(), id))!.ip).toBe(ip); // still stored for verification
+      for (const path of [
+        "/",
+        "/traces",
+        `/trace/${id}`,
+        `/api/trace/${id}`,
+        "/api/traces",
+        "/api/traces?format=csv",
+        "/api/agent/other",
+        "/api/agent/googlebot",
+        "/agent/googlebot",
+        "/realtime",
+        "/api/realtime",
+        `/og/trace/${id}.svg`,
+      ]) {
+        expect(await body(path), path).not.toContain(ip);
+      }
+      const json = JSON.parse(await body(`/api/trace/${id}`));
+      expect(json.trace.ip).toBe("[ip hidden]");
+      expect(json.hits[0].ip).toBe("[ip hidden]");
+      expect(json.trace.headers["cf-connecting-ip"]).toBe("[ip hidden]");
+      expect(json.trace.headers["user-agent"]).toBe(ua);
+      expect(json.trace.headers["x-debug-note"]).toBe("seen from [ip hidden] today");
+      expect(JSON.parse(await body("/api/traces")).traces[0].ip).toBe("[ip hidden]");
+    });
+  }
+
+  test("a bot verified against its published ranges keeps its address", async () => {
+    const { id } = await mintWithHeaders(GOOGLEBOT_UA, GOOGLE_IP);
+    const json = JSON.parse(await body(`/api/trace/${id}`));
+    expect(json.trace.ip).toBe(GOOGLE_IP);
+    expect(json.hits[0].ip).toBe(GOOGLE_IP);
+    expect(json.trace.headers["cf-connecting-ip"]).toBe(GOOGLE_IP);
+    expect(JSON.parse(await body("/api/traces")).traces[0].ip).toBe(GOOGLE_IP);
+    expect(await body("/api/traces?format=csv")).toContain(GOOGLE_IP);
+    expect(await body(`/trace/${id}`)).toContain(GOOGLE_IP);
+  });
+
+  test("someone else's request on a verified bot's trace does not expose their address", async () => {
+    const { id, secret } = await mintWithHeaders(GOOGLEBOT_UA, GOOGLE_IP);
+    await handler(
+      req(`/r/${id}/${secret}/photo.png`, {
+        headers: { "user-agent": UA, "x-forwarded-for": `${GOOGLE_IP}, ${IP}` },
+      }),
+      testEnv(),
+      connInfo(IP),
+    );
+    const raw = await body(`/api/trace/${id}`);
+    expect(raw).not.toContain(IP);
+    expect(raw).toContain(GOOGLE_IP);
+    expect(JSON.parse(raw).hits.find((h: { kind: string }) => h.kind === "img").ip).toBe(
+      "[ip hidden]",
+    );
+    expect(await body(`/trace/${id}`)).not.toContain(IP);
+  });
+
+  test("a bot verified only by reverse DNS has its address and hostname hidden", async () => {
+    const host = "5-255-253-1.spider.yandex.com";
+    const { id } = await mintWithHeaders(YANDEX_UA, YANDEX_IP);
+    await testDb()
+      .prepare(
+        "UPDATE traces SET verified_json = ?, bot_name = 'YandexBot', verified_status = 'verified' WHERE id = ?",
+      )
+      .bind(
+        JSON.stringify({
+          bot: "YandexBot",
+          status: "verified",
+          note: `forward-confirmed reverse DNS: ${host}`,
+        }),
+        id,
+      )
+      .run();
+    for (const path of ["/", "/traces", `/trace/${id}`, `/api/trace/${id}`, "/api/traces"]) {
+      const text = await body(path);
+      expect(text, path).not.toContain(YANDEX_IP);
+      expect(text, path).not.toContain(host);
+    }
+    expect(JSON.parse(await body(`/api/trace/${id}`)).trace.verified.status).toBe("verified");
+  });
+
+  test("security probe pages and exports never return scanner addresses", async () => {
+    for (const p of ["/.env", "/.git/config", "/wp-login.php"]) {
+      await handler(req(p, { headers: { "user-agent": UA } }), testEnv(), connInfo(IP));
+    }
+    expect(await countTable("security_probes")).toBe(3);
+    for (const path of [
+      "/security",
+      "/traces",
+      "/realtime",
+      "/api/security-probes",
+      "/api/security-probes?format=csv",
+    ]) {
+      expect(await body(path), path).not.toContain(IP);
+    }
+    const json = JSON.parse(await body("/api/security-probes"));
+    expect(json.probes).toHaveLength(3);
+    expect(json.probes[0].ip).toBe("[ip hidden]");
+    expect(json.campaigns).toHaveLength(1);
+    expect(json.campaigns[0].ip).toBe("[ip hidden]");
+  });
+});

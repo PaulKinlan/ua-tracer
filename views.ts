@@ -9,6 +9,7 @@ import {
   trackedKindSpec,
 } from "./changes.ts";
 import { assetBase } from "./probes.ts";
+import { ipIsPublic, publicTrace, publicVerification } from "./public-ip.ts";
 import {
   type BotSpoofingRow,
   type DailyActivityPoint,
@@ -761,7 +762,8 @@ function kindBadges(kinds: AssetKind[]): string {
     .join("");
 }
 
-function verifiedBadge(v?: BotVerification | null): string {
+function verifiedBadge(raw?: BotVerification | null): string {
+  const v = publicVerification(raw);
   if (!v) return "";
   const title = escapeHtml(v.note);
   if (v.status === "verified") {
@@ -1980,10 +1982,11 @@ function parseJsonEvidence(raw: string | undefined): Record<string, unknown> | n
 }
 
 export function traceDetailHtml(
-  trace: TraceRecord,
-  hits: HitRecord[],
+  storedTrace: TraceRecord,
+  storedHits: HitRecord[],
   opts?: { baseline?: TraceBaselineComparison | null; build?: BuildInfo },
 ): string {
+  const { trace, hits } = publicTrace(storedTrace, storedHits);
   const id = trace.id;
   const t0 = trace.ts;
 
@@ -2423,6 +2426,11 @@ browser&apos;s <code>performance.timeOrigin</code> (<code>t = 0</code> when navi
 </div>
 <p><strong>First seen:</strong> ${fmtTs(t0)}<br>
 <strong>User-Agent:</strong> <span class="mono">${escapeHtml(trace.ua || "—")}</span><br>
+<strong>IP address:</strong> ${
+    ipIsPublic(trace.verified)
+      ? `<span class="mono">${escapeHtml(trace.ip)}</span>`
+      : '<span class="muted">Hidden. Only shown for bots verified against IP ranges their operator publishes.</span>'
+  }<br>
 <strong>Bot verification:</strong> ${
     trace.verified
       ? `<span class="badge ${trace.verified.status}" title="${escapeHtml(trace.verified.note)}">${
@@ -3403,7 +3411,7 @@ export function securityPageHtml(opts: {
         .join(" ");
       return `<tr>
   <td class="mono">${fmtTs(c.lastTs)}</td>
-  <td><div class="mono">${escapeHtml(c.ip)}</div><div class="muted mono">${asnHtml}${
+  <td><div class="mono">${asnHtml}${
     c.country ? ` &middot; ${escapeHtml(c.country)}` : ""
   }</div></td>
   <td><span class="ua" title="${escapeHtml(c.ua)}">${escapeHtml(
@@ -3458,7 +3466,6 @@ export function securityPageHtml(opts: {
   <td><span class="badge sec">${escapeHtml(sp.category)}</span> <span class="muted mono">${escapeHtml(sp.rule)}</span></td>
   <td class="mono" style="word-break:break-all"><span class="muted">${escapeHtml(sp.method)}</span> ${escapeHtml(pathFull)}</td>
   <td class="mono">${sp.hitCount}×</td>
-  <td class="mono">${escapeHtml(sp.ip)}</td>
   <td><span class="ua" title="${escapeHtml(sp.ua)}">${escapeHtml(
     sp.ua.slice(0, MAX_PROBE_UA_CHARS) || "—",
   )}</span>${net ? `<div class="muted mono">${escapeHtml(net)}</div>` : ""}</td>
@@ -3487,7 +3494,7 @@ ${securityHourlySvg(hourly)}
 ${
   campaigns.length
     ? `<div class="scrollx"><table>
-<thead><tr><th scope="col">Last seen</th><th scope="col">Source IP &amp; ASN</th><th scope="col">User-Agent</th><th scope="col">Volume</th><th scope="col">Categories</th><th scope="col">Sample paths</th></tr></thead>
+<thead><tr><th scope="col">Last seen</th><th scope="col">Source network</th><th scope="col">User-Agent</th><th scope="col">Volume</th><th scope="col">Categories</th><th scope="col">Sample paths</th></tr></thead>
 <tbody>${campaignRows}</tbody>
 </table></div>`
     : '<p class="empty">No multi-path scanner campaigns detected in this window.</p>'
@@ -3524,7 +3531,7 @@ ${
 ${
   probes.length
     ? `<div class="scrollx"><table>
-<thead><tr><th scope="col">Last seen</th><th scope="col">Category / rule</th><th scope="col">Request</th><th scope="col">Hits</th><th scope="col">IP</th><th scope="col">UA &amp; network</th></tr></thead>
+<thead><tr><th scope="col">Last seen</th><th scope="col">Category / rule</th><th scope="col">Request</th><th scope="col">Hits</th><th scope="col">UA &amp; network</th></tr></thead>
 <tbody>${eventRows}</tbody>
 </table></div>`
     : `<p class="empty">No security recon events${

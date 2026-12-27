@@ -101,12 +101,18 @@ describe("owner reports", () => {
   const REPORT = `${PAGE}/third-party`;
   test("need the Cloudflare Access sign-in, and do not exist without its settings", async () => {
     expect((await send(REPORT)).status).toBe(403);
+    expect((await send(`${PAGE}/platform`)).status).toBe(403);
     expect((await send(REPORT, {}, { ACCESS_AUD: undefined })).status).toBe(404);
+    const page = await send(`${PAGE}/platform`, { headers: OWNER });
+    expect(page.headers.get("cache-control")).toBe("no-store");
+    expect(await page.text()).toContain("No answers yet");
     expect((await send(`${PAGE}/toString`, { headers: OWNER })).status).toBe(404);
     for (const headers of [OWNER, AGENT]) {
       const res = await send(`${REPORT}?format=json`, { headers });
       expect(res.status).toBe(200);
       expect(await res.json()).toMatchObject({ traces: 0, agents: [] });
+      const platform = await send(`${PAGE}/platform?format=json`, { headers });
+      expect(await platform.json()).toMatchObject({ days: 30, columns: [], truncated: false });
     }
   });
 });

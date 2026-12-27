@@ -5,7 +5,7 @@
 // rendered as markup. Source comes from the deploy-time snapshot in the `ASSETS` binding
 // (`tools/fabric-build.mjs`); it is only reachable through this module. The only data offered is a
 // pointer to the anonymised open dataset (`dataset.ts`): traces carry full IP addresses and are
-// never exposed here.
+// never exposed here. The owner's signed-in reports (`OWNER_REPORTS`) read counts from them.
 //
 // A proposed change is stored for the owner and nothing in it runs. It stays unlisted until the
 // owner marks it public. Cloudflare Access signs in the owner and their agents, and without its settings
@@ -14,6 +14,7 @@
 import { ALERT_FROM_ADDRESS, type EmailSenderBinding, hashPeerIp } from "./changes.ts";
 import { type AccessConfig, identify, isAccessConfigured, type Role } from "./fabric-access.ts";
 import { AUTHORS, fabricOwner } from "./fabric-admin.ts";
+import { thirdPartyOwnerReport } from "./third-party.ts";
 import { CANONICAL_ORIGIN } from "./views.ts";
 
 export const FABRIC_PROTOCOL_URL = "https://fabric.stevekrouse.com/protocol";
@@ -585,7 +586,14 @@ async function inboxRoutes(
   return text(transcript, last.role === "visitor" ? 202 : 200, headers);
 }
 
-/** The owner's page and the agents' tools. No CORS header on any of it. */
+/** Private reports at `/_fabric/admin/{name}`, for the owner and the owner's agents. */
+const OWNER_REPORTS: Readonly<
+  Record<string, (req: Request, db: D1Database, now: number) => Promise<Response>>
+> = {
+  "third-party": thirdPartyOwnerReport,
+};
+
+/** The owner's page, the private reports and the agents' tools. No CORS header on any of it. */
 async function ownerRoutes(
   req: Request,
   env: FabricEnv,
@@ -593,9 +601,11 @@ async function ownerRoutes(
   rest: string,
   now: number,
 ): Promise<Response> {
-  if (!isAccessConfigured(env) || (rest !== "" && rest !== "mcp")) return notFound();
+  const report = Object.hasOwn(OWNER_REPORTS, rest) ? OWNER_REPORTS[rest] : undefined;
+  if (!isAccessConfigured(env) || (rest !== "" && rest !== "mcp" && !report)) return notFound();
   const who = await identify(req, env);
   if (!who) return text("This needs the owner's Cloudflare Access sign-in", 403);
+  if (report) return report(req, env.DB, now);
   await ensureFabricSchema(env.DB);
   return fabricOwner(req, env.DB, ctx.readBody, now, who, rest === "mcp");
 }

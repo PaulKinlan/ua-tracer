@@ -11,7 +11,10 @@
     "binding": "CF_VERSION_METADATA"
   },
   "vars": {
-    "UA_TRACER_CRON": "1"
+    "UA_TRACER_CRON": "1",
+    // Second origin for the third-party fetch probes (third-party.ts): this Worker's workers_dev
+    // address. Remove it to take the probes off the homepage.
+    "THIRD_PARTY_ORIGIN": "https://ua-tracer.kinlan-test.workers.dev"
   },
   "triggers": {
     "crons": ["0 * * * *"]

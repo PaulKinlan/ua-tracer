@@ -886,6 +886,8 @@ interface HomepageOpts {
   distinctUas?: number;
   /** Traces that ran JS overall, when `uaGroups` holds only the busiest user agents. */
   totalJsRan?: number;
+  /** Probes that point at the third-party origin (`third-party.ts`), as ready HTML. */
+  thirdPartyProbes?: string;
   build?: BuildInfo;
 }
 
@@ -1210,7 +1212,7 @@ ${uaSummary}
 </section>
 <script src="${base}/main.js"></script>
 <script type="module" src="${base}/module.js"></script>
-`;
+${opts.thirdPartyProbes ?? ""}`;
 
   return pageShell("ua-tracer", body, "/", probeHead, build);
 }

@@ -122,6 +122,15 @@ import {
   testLinkUrls,
 } from "./test-links.ts";
 import {
+  handleThirdParty,
+  recordThirdPartyOffer,
+  THIRD_PARTY_JS,
+  type ThirdPartyEnv,
+  thirdPartyCspSource,
+  thirdPartyOrigin,
+  thirdPartyProbeHtml,
+} from "./third-party.ts";
+import {
   aboutPageHtml,
   agentOgSvg,
   agentPageHtml,
@@ -161,7 +170,7 @@ export type {
 export { hitIdFor, normUa } from "./storage.ts";
 export { escapeHtml, fmtDelta, fmtTs, uaHeadline } from "./views.ts";
 
-export interface Env extends FabricEnv {
+export interface Env extends FabricEnv, ThirdPartyEnv {
   DB: D1Database;
   EMAIL?: EmailSenderBinding;
   CF_VERSION_METADATA?: {
@@ -281,14 +290,19 @@ function extractCfMeta(req: Request): CfEdgeMeta | undefined {
   };
 }
 
+/** The site's CSP. `thirdParty` is the one extra source the homepage's third-party probes need. */
+function contentSecurityPolicy(thirdParty = ""): string {
+  const also = thirdParty ? ` ${thirdParty}` : "";
+  return (
+    `default-src 'self'; img-src 'self' data:${also}; style-src 'self' 'unsafe-inline'${also}; ` +
+    `font-src 'self'${also}; script-src 'self' 'wasm-unsafe-eval'${also}; frame-src 'self'${also}; ` +
+    `connect-src 'self' ws: wss:${also}; object-src 'none'; base-uri 'self'; form-action 'self'`
+  );
+}
+
 function securityHeaders(h: Headers): Headers {
   if (!h.has("content-security-policy")) {
-    h.set(
-      "content-security-policy",
-      "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; " +
-        "font-src 'self'; script-src 'self' 'wasm-unsafe-eval'; frame-src 'self'; connect-src 'self' ws: wss:; " +
-        "object-src 'none'; base-uri 'self'; form-action 'self'",
-    );
+    h.set("content-security-policy", contentSecurityPolicy());
   }
   h.set("strict-transport-security", "max-age=63072000; includeSubDomains");
   h.set("x-content-type-options", "nosniff");
@@ -1098,6 +1112,7 @@ async function handleHomepage(
   build?: BuildInfo,
   cacheVersion?: string,
   ctx?: HandlerContext,
+  thirdParty: string | null = null,
 ): Promise<Response> {
   const ua = req.headers.get("user-agent") ?? "";
   const headers = clientHeaders(req.headers);
@@ -1160,6 +1175,13 @@ async function handleHomepage(
   } catch {
     console.warn(`[homepage] could not store root hit for trace ${id}; seed may still exist`);
   }
+  if (thirdParty) {
+    try {
+      await afterResponse(ctx, "third-party", () => recordThirdPartyOffer(db, id, ts));
+    } catch {
+      console.warn(`[third-party] could not note the offer on trace ${id}`);
+    }
+  }
   const testLinkId = reqUrl.searchParams.get("l");
   if (testLinkId) await recordTestLinkVisit(db, testLinkId, id, ts);
 
@@ -1202,11 +1224,13 @@ async function handleHomepage(
   const filtered: TraceStats[] = filteredRes ? filteredRes.traces : recent;
 
   const ab = assetBase(id, secret);
+  const thirdPartySource = thirdParty ? thirdPartyCspSource(thirdParty) : "";
   const reportHeaders: Record<string, string> = {
+    "content-security-policy": contentSecurityPolicy(thirdPartySource),
     "content-type": "text/html; charset=utf-8",
     "reporting-endpoints": `ua-tracer="${ab}/report"`,
     "report-to": `{"group":"ua-tracer","max_age":86400,"endpoints":[{"url":"${ab}/report"}]}`,
-    "content-security-policy-report-only": `style-src 'self'; report-uri ${ab}/csp-report; report-to ua-tracer`,
+    "content-security-policy-report-only": `style-src 'self'${thirdPartySource && ` ${thirdPartySource}`}; report-uri ${ab}/csp-report; report-to ua-tracer`,
     "speculation-rules": `"${ab}/speculation.json"`,
     "accept-ch": [
       "Sec-CH-UA",
@@ -1247,6 +1271,7 @@ async function handleHomepage(
       totalTraces: totalTracesAll,
       distinctUas: aggResult.distinct,
       totalJsRan: aggResult.jsRanTotal,
+      thirdPartyProbes: thirdParty ? thirdPartyProbeHtml(thirdParty, id, secret) : undefined,
       build,
     }),
     { headers: noStore(reportHeaders) },
@@ -2217,6 +2242,7 @@ function allowedMethodsFor(path: string): string[] | null {
     path === "/realtime/" ||
     path === "/static/trace-live.js" ||
     path === "/static/realtime.js" ||
+    path === "/static/third-party.js" ||
     path === "/api/traces" ||
     path === "/api/stats" ||
     path === "/api/drift" ||
@@ -2458,6 +2484,15 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
     });
   }
 
+  if (path === "/static/third-party.js") {
+    return new Response(THIRD_PARTY_JS, {
+      headers: {
+        "content-type": "text/javascript; charset=utf-8",
+        "cache-control": "public, max-age=3600",
+      },
+    });
+  }
+
   if (path === "/favicon.ico") {
     await afterResponse(ctx, "probe", () => logProbe(env.DB, path, req, ip, ctx?.cf));
     return new Response(ICO_FAVICON, {
@@ -2612,6 +2647,7 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
       build,
       cacheVersion,
       ctx,
+      thirdPartyOrigin(env),
     );
   }
 
@@ -2656,6 +2692,13 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
 export async function handler(req: Request, env: Env, ctx?: HandlerContext): Promise<Response> {
   let res: Response;
   try {
+    // Answered apart from the site's own routes, whose headers would stop another site from framing
+    // or reading a probe.
+    const thirdParty = await handleThirdParty(req, env, {
+      ip: clientIp(req, ctx),
+      background: (task) => afterResponse(ctx, "third-party", task),
+    });
+    if (thirdParty) return thirdParty;
     res = await routeHandler(req, env, ctx);
   } catch (err) {
     console.error("routeHandler threw:", err);

@@ -58,6 +58,15 @@ IP, so a follow is matched to its trace by the per-trace secret in the URL, neve
 trace page shows how long after the visit it arrived and whether the follower claimed a different
 user agent. The target page is `noindex` and contains no links.
 
+**Third-party fetches.** The homepage also references a second site: this Worker's own `workers.dev`
+address, which browsers treat as cross-site from `uatracer.com`. It serves an image, a stylesheet (with
+a font and a background image), a script, a `fetch()` target, a beacon and an iframe with an image.
+Many scrapers fetch only from the page's own host, and blockers often drop scripts or beacons but keep
+images. These results are not public yet: they are kept apart from the trace, and the owner reads them
+at `/_fabric/admin/third-party`, next to the first-party result for the same kind. Set
+`THIRD_PARTY_ORIGIN` in `wrangler.jsonc` to another hostname routed to this Worker to change the second
+site, or remove it to take the probes off the page.
+
 Each trace also records **Edge & State signals**:
 
 - **Cloudflare `request.cf` telemetry**: ASN, AS organization, country, edge PoP (`colo`), HTTP protocol (`HTTP/2`, `HTTP/3`), TLS version/cipher, and TCP/QUIC RTT.

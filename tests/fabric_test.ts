@@ -97,6 +97,20 @@ beforeEach(async () => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
+describe("owner reports", () => {
+  const REPORT = `${PAGE}/third-party`;
+  test("need the Cloudflare Access sign-in, and do not exist without its settings", async () => {
+    expect((await send(REPORT)).status).toBe(403);
+    expect((await send(REPORT, {}, { ACCESS_AUD: undefined })).status).toBe(404);
+    expect((await send(`${PAGE}/toString`, { headers: OWNER })).status).toBe(404);
+    for (const headers of [OWNER, AGENT]) {
+      const res = await send(`${REPORT}?format=json`, { headers });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ traces: 0, agents: [] });
+    }
+  });
+});
+
 describe("discovery and reading", () => {
   test("HTML pages link to /_fabric and other responses do not", async () => {
     expect((await send("/about")).headers.get("link")).toContain('</_fabric>; rel="fabric"');

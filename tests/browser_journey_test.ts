@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import { handler } from "../server.ts";
 import { getTraceStats, listHits, type TraceRecord } from "../storage.ts";
+import { THIRD_PARTY_PROBES } from "../third-party.ts";
 import { clearDb, connInfo, testDb, testEnv } from "./testenv.ts";
 
 const UA = "ua-tracer-browser-journey/1.0";
@@ -271,6 +272,8 @@ function startWorkerBridgeServer(): Promise<{
         reject(new Error("failed to bind loopback bridge"));
         return;
       }
+      // The same server under another host name, which a browser treats as another site.
+      env.THIRD_PARTY_ORIGIN = `http://localhost:${addr.port}`;
       resolve({
         origin: `http://127.0.0.1:${addr.port}`,
         served,
@@ -451,6 +454,21 @@ describe("browser_journey", () => {
       const cookieSub = hits.filter((h) => h.kind !== "homepage" && h.cookieSent === true);
       expect(cookieSub.length).toBeGreaterThan(0);
       expect(cookieSub[0].headers.cookie).toBe("[redacted]");
+
+      // A real browser fetches every third-party kind, marked cross-site, with only the origin as referrer.
+      const thirdParty = await db
+        .prepare(
+          "SELECT kind, same_ua, referrer, sec_fetch_site FROM third_party_hits WHERE trace_id = ? AND kind <> 'offered'",
+        )
+        .bind(trace.id)
+        .all<{ kind: string; same_ua: number; referrer: string; sec_fetch_site: string }>();
+      expect(thirdParty.results.map((r) => r.kind).sort()).toEqual(
+        Object.values(THIRD_PARTY_PROBES)
+          .map((p) => p.kind)
+          .sort(),
+      );
+      const image = thirdParty.results.find((r) => r.kind === "image");
+      expect(image).toMatchObject({ same_ua: 1, referrer: "origin", sec_fetch_site: "cross-site" });
 
       const stats = (await getTraceStats(db, trace.id))!;
       expect(stats.jsRan).toBe(true);

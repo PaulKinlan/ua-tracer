@@ -2,7 +2,6 @@
 // preserve bot verification verdicts, reconcile `ua_aggregates`, stay idempotent,
 // and defer traces still inside the settle window.
 
-import { clearDb, testDb } from "./testenv.ts";
 import { beforeEach, describe, expect, test } from "vitest";
 import {
   backfillExitCode,
@@ -10,8 +9,11 @@ import {
   maxHitRowid,
   rebuildStats,
   runBackfill,
+  runSweepStep,
+  type SweepCursor,
 } from "../backfill.ts";
 import { type AssetKind, getTraceStats, type HitRecord, uaAggregate } from "../storage.ts";
+import { clearDb, testDb } from "./testenv.ts";
 
 const UA = "LegacyBot/1.0";
 const ID = "legacy001";
@@ -341,6 +343,48 @@ describe("backfill", () => {
     expect(res.scanned).toBe(1);
     expect(res.deferred).toBe(1);
     expect(res.rebuilt).toBe(0);
+  });
+
+  test("sweep steps stay bounded, together repair everything a full pass would, then restart", async () => {
+    const db = testDb();
+    // Seven drifted traces, two sharing a timestamp across a step boundary, one UA each.
+    const at = [0, 1, 2, 2, 3, 4, 5].map((n) => OLD + n * 1000);
+    for (const [i, ts] of at.entries()) {
+      await insertTraceRow(db, { id: `sw${i}`, ts, ua: `Bot/${i}`, assetCount: 9 });
+      await seedHits(db, `sw${i}`, [["css", ts + 1]], `Bot/${i}`);
+    }
+    // Aggregates: one wrong, one orphan, the others missing.
+    for (const [ua, count] of [
+      ["bot/3", 50],
+      ["ghost/1", 5],
+    ] as const) {
+      await db
+        .prepare("INSERT INTO ua_aggregates (norm_ua, ua, count, js_ran) VALUES (?, ?, ?, 0)")
+        .bind(ua, ua, count)
+        .run();
+    }
+    let cursor: SweepCursor = { beforeTs: null, afterUa: null };
+    const seen: number[] = [];
+    let rebuilt = 0;
+    do {
+      const step = await runSweepStep(db, cursor, { ...NO_WAIT, log: () => {}, traces: 2, uas: 1 });
+      expect(step.result.mode).toBe("slice");
+      seen.push(step.result.scanned);
+      rebuilt += step.result.rebuilt;
+      cursor = step.next;
+    } while (cursor.beforeTs !== null && seen.length < 10);
+    // The step that lands on the shared timestamp takes both traces.
+    expect(seen).toEqual([2, 3, 2, 0]);
+    expect(rebuilt).toBe(7);
+    expect(cursor.beforeTs).toBeNull();
+    while (cursor.afterUa !== null) {
+      cursor = (await runSweepStep(db, cursor, { ...NO_WAIT, log: () => {}, uas: 1 })).next;
+    }
+    const agg = await uaAggregate(db);
+    expect(agg.entries.map(([, v]) => v.count)).toEqual([1, 1, 1, 1, 1, 1, 1]);
+
+    const full = await runBackfill(db, { ...NO_WAIT, log: () => {} });
+    expect([full.rebuilt, full.aggregates]).toEqual([0, 0]);
   });
 
   test("backfillExitCode returns non-zero when unsettled > 0 and 0 when settled", () => {

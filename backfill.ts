@@ -23,6 +23,11 @@ export interface BackfillOptions {
    * full GROUP BY over `traces`) is skipped. Without it the pass scans every trace, as before.
    */
   since?: { traceTs: number; hitRowid: number };
+  /**
+   * Sweep mode. Only traces created between `fromTs` and `toTs` (both inclusive) are checked,
+   * and the aggregate reconciliation is skipped as in incremental mode. Ignored with `since`.
+   */
+  slice?: { fromTs: number; toTs: number };
 }
 
 export interface BackfillResult {
@@ -33,9 +38,9 @@ export interface BackfillResult {
   aggregates: number;
   deferred: number;
   unsettled: number;
-  /** "incremental" when `since` was given, otherwise "full". */
-  mode?: "full" | "incremental";
-  /** UTC days (YYYY-MM-DD) of the traces an incremental pass checked; their rollups may have moved. */
+  /** "incremental" when `since` was given, "slice" when `slice` was, otherwise "full". */
+  mode?: "full" | "incremental" | "slice";
+  /** UTC days (YYYY-MM-DD) of the traces an incremental or slice pass checked; their rollups may have moved. */
   touchedDays?: string[];
 }
 
@@ -87,6 +92,128 @@ export function backfillExitCode(result: BackfillResult): number {
   return result.unsettled > 0 ? 1 : 0;
 }
 
+/**
+ * Rewrite the `ua_aggregates` rows that disagree with `traces`; returns how many changed.
+ * `range` limits it to user agents with `after < norm_ua <= upTo`; a null end is open.
+ */
+export async function reconcileAggregates(
+  db: D1Database,
+  range: { after: string | null; upTo: string | null } = { after: null, upTo: null },
+): Promise<number> {
+  const conds: string[] = [];
+  const params: string[] = [];
+  if (range.after !== null) {
+    conds.push("norm_ua > ?");
+    params.push(range.after);
+  }
+  if (range.upTo !== null) {
+    conds.push("norm_ua <= ?");
+    params.push(range.upTo);
+  }
+  const where = conds.length > 0 ? `WHERE ${conds.join(" AND ")}` : "";
+  const expectedAggs = await db
+    .prepare(
+      `SELECT norm_ua, MIN(CASE WHEN ua = '' THEN '(no user-agent)' ELSE ua END) AS sample_ua,
+            COUNT(*) AS count, SUM(js_ran) AS js_ran
+     FROM traces ${where}
+     GROUP BY norm_ua`,
+    )
+    .bind(...params)
+    .all<{ norm_ua: string; sample_ua: string; count: number; js_ran: number }>();
+
+  const currentAggs = await db
+    .prepare(`SELECT norm_ua, ua, count, js_ran FROM ua_aggregates ${where}`)
+    .bind(...params)
+    .all<{ norm_ua: string; ua: string; count: number; js_ran: number }>();
+
+  const currentByKey = new Map(
+    currentAggs.results.map((r) => [
+      r.norm_ua,
+      { ua: r.ua, count: Number(r.count), jsRan: Number(r.js_ran) },
+    ]),
+  );
+  const expectedKeys = new Set<string>();
+  const aggStmts: D1PreparedStatement[] = [];
+
+  for (const row of expectedAggs.results) {
+    const key = normUa(row.norm_ua);
+    expectedKeys.add(key);
+    const count = Number(row.count);
+    const jsRan = Number(row.js_ran ?? 0);
+    const cur = currentByKey.get(key);
+    if (!cur) {
+      aggStmts.push(
+        db
+          .prepare("INSERT INTO ua_aggregates (norm_ua, ua, count, js_ran) VALUES (?, ?, ?, ?)")
+          .bind(key, row.sample_ua || "(no user-agent)", count, jsRan),
+      );
+    } else if (cur.count !== count || cur.jsRan !== jsRan) {
+      aggStmts.push(
+        db
+          .prepare("UPDATE ua_aggregates SET count = ?, js_ran = ? WHERE norm_ua = ?")
+          .bind(count, jsRan, key),
+      );
+    }
+  }
+
+  for (const existingKey of currentByKey.keys()) {
+    if (!expectedKeys.has(existingKey)) {
+      aggStmts.push(db.prepare("DELETE FROM ua_aggregates WHERE norm_ua = ?").bind(existingKey));
+    }
+  }
+
+  const aggregates = aggStmts.length;
+  for (let i = 0; i < aggStmts.length; i += 100) {
+    await db.batch(aggStmts.slice(i, i + 100));
+  }
+  return aggregates;
+}
+
+/**
+ * Most traces one sweep step checks. The whole table in one run overloads D1; 4,000 recent traces
+ * took 0.9 s of query time in production, so an hourly run takes a quarter of that.
+ */
+export const SWEEP_TRACES = 1000;
+/** User agents whose aggregate one sweep step reconciles. */
+export const SWEEP_UAS = 300;
+
+/** Where the rolling full check has got to. */
+export interface SweepCursor {
+  /** Traces older than this are still to be checked in the current round; null starts a new one. */
+  beforeTs: number | null;
+  /** User agents after this one are still to be reconciled; null starts a new round. */
+  afterUa: string | null;
+}
+
+/**
+ * One bounded step of the full check: the next `SWEEP_TRACES` older traces and the next
+ * `SWEEP_UAS` user agents. Repeated steps cover every trace and aggregate, then start again.
+ */
+export async function runSweepStep(
+  db: D1Database,
+  cursor: SweepCursor,
+  options: Pick<BackfillOptions, "now" | "log"> & { traces?: number; uas?: number } = {},
+): Promise<{ result: BackfillResult; next: SweepCursor }> {
+  const now = options.now ?? (() => Date.now());
+  const toTs = cursor.beforeTs === null ? now() : cursor.beforeTs - 1;
+  const first = await db
+    .prepare("SELECT ts FROM traces WHERE ts <= ? ORDER BY ts DESC LIMIT 1 OFFSET ?")
+    .bind(toTs, (options.traces ?? SWEEP_TRACES) - 1)
+    .first<{ ts: number }>();
+  const fromTs = first ? Number(first.ts) : 0;
+  const result = await runBackfill(db, { now, log: options.log, slice: { fromTs, toTs } });
+
+  const last = await db
+    .prepare(
+      "SELECT norm_ua FROM ua_aggregates WHERE norm_ua > ? ORDER BY norm_ua LIMIT 1 OFFSET ?",
+    )
+    .bind(cursor.afterUa ?? "", (options.uas ?? SWEEP_UAS) - 1)
+    .first<{ norm_ua: string }>();
+  const upTo = last?.norm_ua ?? null;
+  result.aggregates = await reconcileAggregates(db, { after: cursor.afterUa, upTo });
+  return { result, next: { beforeTs: first ? fromTs : null, afterUa: upTo } };
+}
+
 export async function runBackfill(
   db: D1Database,
   options: BackfillOptions = {},
@@ -96,22 +223,37 @@ export async function runBackfill(
   const log = options.log ?? ((line: string) => console.log(line));
   const cutoff = now() - settleMs;
   const since = options.since;
+  const slice = since ? undefined : options.slice;
+  const partial = since ?? slice;
 
   // Incremental mode narrows every scan to a candidate set found through two cheap range reads:
   // idx_traces_ts_id for new traces and the hits rowid b-tree for new hits. The per-trace hit
-  // aggregation then goes through idx_hits_trace_ts for those ids only.
+  // aggregation then goes through idx_hits_trace_ts for those ids only. A slice does the same
+  // with one bounded range of traces.
   const cand = since
     ? `cand AS (
          SELECT id FROM traces WHERE ts >= ?1
          UNION ALL
          SELECT trace_id AS id FROM hits WHERE rowid > ?2
        ),`
-    : "";
-  const candFilter = (col: string) => (since ? `${col} IN (SELECT id FROM cand)` : "1");
-  const candParams: number[] = since ? [since.traceTs, since.hitRowid] : [];
-  const cutoffParam = since ? "?3" : "?1";
+    : slice
+      ? "cand AS (SELECT id FROM traces WHERE ts >= ?1 AND ts <= ?2),"
+      : "";
+  const candFilter = (col: string) => (partial ? `${col} IN (SELECT id FROM cand)` : "1");
+  const candParams: number[] = since
+    ? [since.traceTs, since.hitRowid]
+    : slice
+      ? [slice.fromTs, slice.toTs]
+      : [];
+  const cutoffParam = partial ? "?3" : "?1";
 
-  log(since ? "backfill: scanning recently active traces…" : "backfill: scanning traces…");
+  log(
+    since
+      ? "backfill: scanning recently active traces…"
+      : slice
+        ? "backfill: scanning a slice of older traces…"
+        : "backfill: scanning traces…",
+  );
   const summary = await db
     .prepare(
       `WITH ${cand} hit_max AS (
@@ -208,7 +350,7 @@ export async function runBackfill(
   const rebuilt = driftedRes.results.length;
   const written = rebuilt;
 
-  if (since) {
+  if (partial) {
     const daysRes = await db
       .prepare(
         `WITH ${cand.replace(/,$/, "")}
@@ -219,7 +361,7 @@ export async function runBackfill(
       .all<{ day: string }>();
     const touchedDays = daysRes.results.map((r) => r.day).sort();
     log(
-      `backfill: incremental done. ${scanned} recent trace(s) scanned, ${written} rebuilt, ${deferred} deferred, ${touchedDays.length} day(s) touched.`,
+      `backfill: ${since ? "incremental" : "slice"} done. ${scanned} trace(s) scanned, ${written} rebuilt, ${deferred} deferred, ${touchedDays.length} day(s) touched.`,
     );
     return {
       scanned,
@@ -229,65 +371,13 @@ export async function runBackfill(
       aggregates: 0,
       deferred,
       unsettled: 0,
-      mode: "incremental",
+      mode: since ? "incremental" : "slice",
       touchedDays,
     };
   }
 
   log("backfill: reconciling per-UA aggregates…");
-  const expectedAggs = await db
-    .prepare(
-      `SELECT norm_ua, MIN(CASE WHEN ua = '' THEN '(no user-agent)' ELSE ua END) AS sample_ua,
-            COUNT(*) AS count, SUM(js_ran) AS js_ran
-     FROM traces
-     GROUP BY norm_ua`,
-    )
-    .all<{ norm_ua: string; sample_ua: string; count: number; js_ran: number }>();
-
-  const currentAggs = await db
-    .prepare("SELECT norm_ua, ua, count, js_ran FROM ua_aggregates")
-    .all<{ norm_ua: string; ua: string; count: number; js_ran: number }>();
-
-  const currentByKey = new Map(
-    currentAggs.results.map((r) => [
-      r.norm_ua,
-      { ua: r.ua, count: Number(r.count), jsRan: Number(r.js_ran) },
-    ]),
-  );
-  const expectedKeys = new Set<string>();
-  const aggStmts: D1PreparedStatement[] = [];
-
-  for (const row of expectedAggs.results) {
-    const key = normUa(row.norm_ua);
-    expectedKeys.add(key);
-    const count = Number(row.count);
-    const jsRan = Number(row.js_ran ?? 0);
-    const cur = currentByKey.get(key);
-    if (!cur) {
-      aggStmts.push(
-        db
-          .prepare("INSERT INTO ua_aggregates (norm_ua, ua, count, js_ran) VALUES (?, ?, ?, ?)")
-          .bind(key, row.sample_ua || "(no user-agent)", count, jsRan),
-      );
-    } else if (cur.count !== count || cur.jsRan !== jsRan) {
-      aggStmts.push(
-        db
-          .prepare("UPDATE ua_aggregates SET count = ?, js_ran = ? WHERE norm_ua = ?")
-          .bind(count, jsRan, key),
-      );
-    }
-  }
-
-  for (const existingKey of currentByKey.keys()) {
-    if (!expectedKeys.has(existingKey)) {
-      aggStmts.push(db.prepare("DELETE FROM ua_aggregates WHERE norm_ua = ?").bind(existingKey));
-    }
-  }
-
-  const aggregates = aggStmts.length;
-  for (let i = 0; i < aggStmts.length; i += 100) {
-    await db.batch(aggStmts.slice(i, i + 100));
-  }
+  const aggregates = await reconcileAggregates(db);
 
   log(
     `backfill: done. ${scanned} traces scanned, ${written} rebuilt, ${deferred} deferred, ${aggregates} per-UA aggregate(s) reconciled.`,

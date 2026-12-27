@@ -4,14 +4,15 @@ import { beforeEach, describe, expect, test } from "vitest";
 import type { BackfillResult } from "../backfill.ts";
 import { createSubscription, DAY_MS, V2_PROBE_INTRODUCED_AT_MS } from "../changes.ts";
 import {
-  FULL_REPAIR_EVERY_MS,
   getIncrementalState,
   handleScheduledRepair,
   incrementalWindow,
+  nextMarks,
   REPAIR_STALE_AFTER_MS,
   type RepairStatus,
   repairHealth,
   runRepairPass,
+  STATUS_RETRY_MS,
 } from "../crons.ts";
 import {
   type DatasetIndex,
@@ -129,12 +130,12 @@ describe("cron", () => {
     expect((await getRepairStatus<RepairStatus>(db))?.rollupRows).toBe(2);
   });
 
-  test("incrementalWindow needs two marks, an hour apart, and a full pass in the last day", () => {
+  test("incrementalWindow needs two marks, an hour apart, however old the last full pass is", () => {
     const now = Date.UTC(2026, 11, 5, 12, 0, 0);
     const H = 3_600_000;
-    expect(incrementalWindow(null, now)).toBeNull();
+    expect(incrementalWindow(null)).toBeNull();
     expect(
-      incrementalWindow({ marks: [{ at: now - H, hitRowid: 5 }], lastFullAt: now - H }, now),
+      incrementalWindow({ marks: [{ at: now - H, hitRowid: 5 }], lastFullAt: now - H }),
     ).toBeNull();
     const state = {
       marks: [
@@ -143,8 +144,8 @@ describe("cron", () => {
       ],
       lastFullAt: now - 2 * H,
     };
-    expect(incrementalWindow(state, now)).toEqual({ traceTs: now - 2 * H - 300_000, hitRowid: 5 });
-    expect(incrementalWindow({ ...state, lastFullAt: now - FULL_REPAIR_EVERY_MS }, now)).toBeNull();
+    expect(incrementalWindow(state)).toEqual({ traceTs: now - 2 * H - 300_000, hitRowid: 5 });
+    expect(incrementalWindow({ ...state, lastFullAt: 0 })).not.toBeNull();
     const tooClose = {
       marks: [
         { at: now - H, hitRowid: 5 },
@@ -152,10 +153,19 @@ describe("cron", () => {
       ],
       lastFullAt: now - H,
     };
-    expect(incrementalWindow(tooClose, now)).toBeNull();
+    expect(incrementalWindow(tooClose)).toBeNull();
+    // Two runs in quick succession never leave such a pair behind.
+    expect(nextMarks(state.marks, { at: now - H + 60_000, hitRowid: 11 })).toEqual([
+      { at: now - 2 * H, hitRowid: 5 },
+      { at: now - H + 60_000, hitRowid: 11 },
+    ]);
+    expect(nextMarks(state.marks, { at: now, hitRowid: 12 })).toEqual([
+      { at: now - H, hitRowid: 9 },
+      { at: now, hitRowid: 12 },
+    ]);
   });
 
-  test("hourly runs go incremental after two full runs, rebuild only touched rollup days, and go full daily", async () => {
+  test("hourly runs go incremental after two full runs, rebuild only touched rollup days, and sweep the rest", async () => {
     const db = testDb();
     const H = 3_600_000;
     const t0 = Date.UTC(2026, 11, 5, 1, 0, 0);
@@ -173,6 +183,12 @@ describe("cron", () => {
     expect((await run(t0)).mode).toBe("full");
     expect((await run(t0 + H)).mode).toBe("full");
 
+    // A sweep that has already passed the old day leaves it to the incremental window.
+    const st = await getIncrementalState(db);
+    await db
+      .prepare("UPDATE repair_status SET status_json = ? WHERE id = 'incremental'")
+      .bind(JSON.stringify({ ...st, sweep: { beforeTs: oldDayTs, afterUa: null } }))
+      .run();
     // Tamper with the old day's rollup: an incremental run must not touch that day.
     await db.prepare("UPDATE daily_trace_rollups SET traces = 99 WHERE day = ?").bind(oldDay).run();
     await seedTrace(
@@ -205,10 +221,62 @@ describe("cron", () => {
     expect(await rollup(new Date(t0).toISOString().slice(0, 10))).toBe(1);
     expect((await getIncrementalState(db))?.marks.length).toBe(2);
 
-    // A day after the last full pass the run is full again and repairs the old day.
-    const daily = await run(t0 + H + FULL_REPAIR_EVERY_MS);
-    expect(daily.mode).toBe("full");
+    // That sweep round is finished, so the next run starts a new one and repairs the old day.
+    expect((await getIncrementalState(db))?.lastFullAt).toBe(t0 + 2 * H);
+    const swept = await run(t0 + 3 * H);
+    expect(swept.mode).toBe("incremental");
+    expect(swept.sweepScanned).toBe(2);
     expect(await rollup(oldDay)).toBe(1);
+
+    // A day (or a long outage) later the run is still incremental: a full pass overloads D1.
+    const later = await run(t0 + 60 * H);
+    expect(later.mode).toBe("incremental");
+    expect(later.error).toBeUndefined();
+  });
+
+  test("a failing sweep step does not fail the hourly run or lose its place", async () => {
+    const db = testDb();
+    const H = 3_600_000;
+    const t0 = Date.UTC(2026, 11, 5, 1, 0, 0);
+    for (const at of [t0, t0 + H]) await runRepairPass(db, { now: () => at, log: () => {} });
+    const broken = {
+      prepare(sql: string) {
+        if (sql.includes("ts <= ? ORDER BY ts DESC LIMIT 1 OFFSET")) {
+          throw new Error("D1 DB is overloaded");
+        }
+        return db.prepare(sql);
+      },
+      batch: db.batch.bind(db),
+    } as unknown as D1Database;
+    const status = await runRepairPass(broken, { now: () => t0 + 2 * H, log: () => {} });
+    expect(status.error).toBeUndefined();
+    expect(status.sweepError).toContain("overloaded");
+    expect((await getIncrementalState(db))?.marks.at(-1)?.at).toBe(t0 + 2 * H);
+    const next = await runRepairPass(db, { now: () => t0 + 3 * H, log: () => {} });
+    expect(next.sweepError).toBeUndefined();
+  });
+
+  test("a run that overloads D1 still records its error once D1 accepts writes again", async () => {
+    const db = testDb();
+    let overloaded = true;
+    const waits: number[] = [];
+    const flaky = {
+      prepare(sql: string) {
+        if (overloaded) throw new Error("D1 DB is overloaded");
+        return db.prepare(sql);
+      },
+    } as unknown as D1Database;
+    const status = await runRepairPass(flaky, {
+      log: () => {},
+      sleep: (ms) => {
+        waits.push(ms);
+        overloaded = false;
+        return Promise.resolve();
+      },
+    });
+    expect(waits).toEqual([STATUS_RETRY_MS]);
+    expect(status.error).toContain("overloaded");
+    expect((await getRepairStatus<RepairStatus>(db))?.error).toContain("overloaded");
   });
 
   test("a run is recorded, and failing/unsettled runs record evidence and reject", async () => {

@@ -14,6 +14,7 @@ import {
 import { handleScheduledRepair, repairHealth } from "./crons.ts";
 import { dataPathToKey, datasetPageHtml, readDatasetIndex, serveDatasetFile } from "./dataset.ts";
 import { type FabricEnv, fabricMethodsFor, handleFabric, isFabricPath } from "./fabric.ts";
+import { recordPlatformAnswers } from "./platform-apis.ts";
 import {
   AVIF_64x64,
   assetBase,
@@ -23,12 +24,12 @@ import {
   GIF_1x1,
   ICO_FAVICON,
   jsBody,
+  type LINK_PROBE_SOURCES,
+  linkProbeBody,
   MP4_TINY,
   makeCardPng,
   makePng,
   manifestBody,
-  LINK_PROBE_SOURCES,
-  linkProbeBody,
   markdownAltBody,
   moduleBody,
   printCssBody,
@@ -779,6 +780,16 @@ async function handleAsset(
     return new Response(speculationRulesBody(id, storedSecret), {
       headers: noStore({ "content-type": "application/speculationrules+json; charset=utf-8" }),
     });
+  }
+
+  // Counted per agent in its own table, never recorded as a hit on the trace (platform-apis.ts).
+  if (!disallowedOnly && asset === "platform" && req.method === "POST") {
+    const body = await readBoundedBody(req);
+    if (body === null) return payloadTooLarge();
+    if (trace) {
+      await afterResponse(ctx, "platform", () => recordPlatformAnswers(db, trace, body, ts));
+    }
+    return new Response(null, { status: 204, headers: noStore() });
   }
 
   const kind = assetKind(asset);

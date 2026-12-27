@@ -1,3 +1,4 @@
+import { platformScript } from "./platform-apis.ts";
 import type { AssetKind } from "./storage.ts";
 
 // Probe URL contract, generated resource bodies, tiny binary assets, and client live-tail script.
@@ -615,6 +616,8 @@ export function jsBody(id: string, secret?: string): string {
       });
     }
   } catch (_e) {}
+
+  ${platformScript(`${base}/platform`)}
 
   function send() {
     try {

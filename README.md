@@ -58,6 +58,16 @@ IP, so a follow is matched to its trace by the per-trace secret in the URL, neve
 trace page shows how long after the visit it arrived and whether the follower claimed a different
 user agent. The target page is `noindex` and contains no links.
 
+**Platform APIs and automation signs.** `main.js` also checks which of about 90 web platform APIs exist
+(storage, workers, media, device, identity, built-in AI and others) and whether the browser is
+automated: `navigator.webdriver`, HeadlessChrome, what Puppeteer, Playwright and ChromeDriver leave in
+the page, and weaker hints such as their default viewport sizes, `--hide-scrollbars` or a missing
+`window.chrome`. An automated browser can hide all of these, so no sign does not mean no automation.
+It is not a fingerprint. It asks only whether a name exists, never reads a value, and leaves
+out canvas, WebGL and audio output, fonts, screen size, languages and hardware. Answers are counted per
+day and browser version with no address or time; a trace id is kept only beside a definite automation
+sign. These results are not public yet either: the owner reads them at `/_fabric/admin/platform`.
+
 **Third-party fetches.** The homepage also references a second site: this Worker's own `workers.dev`
 address, which browsers treat as cross-site from `uatracer.com`. It serves an image, a stylesheet (with
 a font and a background image), a script, a `fetch()` target, a beacon and an iframe with an image.

@@ -4081,7 +4081,7 @@ export function aboutPageHtml(build?: BuildInfo): string {
   </div>
   <div class="stat-card">
     <h3>6. Edge runtime &amp; privacy</h3>
-    <p>ua-tracer runs on <strong>Cloudflare Workers + Cloudflare D1</strong>. Credential-bearing headers (such as <code>Cookie</code> and <code>Authorization</code>) are automatically redacted before persistence, trace secrets are never exposed on public APIs, and there are no third-party trackers.</p>
+    <p>ua-tracer runs on <strong>Cloudflare Workers + Cloudflare D1</strong>. Credential-bearing headers (such as <code>Cookie</code> and <code>Authorization</code>) are automatically redacted before persistence, trace secrets are never exposed on public APIs, and there are no third-party trackers. The page's script also notes which browser features exist and whether the browser is automated. Those answers are counted per browser version, without an address or a record per visitor; only a browser that identifies itself as automated is linked to a trace.</p>
   </div>
 </div>
 

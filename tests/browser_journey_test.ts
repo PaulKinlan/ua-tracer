@@ -8,6 +8,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
+import { PLATFORM_APIS } from "../platform-apis.ts";
 import { handler } from "../server.ts";
 import { getTraceStats, listHits, type TraceRecord } from "../storage.ts";
 import { THIRD_PARTY_PROBES } from "../third-party.ts";
@@ -470,6 +471,16 @@ describe("browser_journey", () => {
       const image = thirdParty.results.find((r) => r.kind === "image");
       expect(image).toMatchObject({ same_ua: 1, referrer: "origin", sec_fetch_site: "cross-site" });
 
+      // A Chrome with a remote debugging port reports itself as automated, so the check must see it.
+      const platform = await db
+        .prepare("SELECT apis, signals, example_trace FROM platform_profiles")
+        .first<{ apis: string; signals: string; example_trace: string }>();
+      expect(platform?.signals.split(",")).toContain("webdriver");
+      expect(platform?.example_trace).toBe(trace.id);
+      for (const api of ["fetch", "Worker", "WebSocket", "localStorage", "PushManager"]) {
+        expect(platform?.apis[PLATFORM_APIS.indexOf(api)], api).toBe("1");
+      }
+
       const stats = (await getTraceStats(db, trace.id))!;
       expect(stats.jsRan).toBe(true);
       expect(stats.assetCount).toBe(hits.length - 1);
@@ -488,7 +499,9 @@ describe("browser_journey", () => {
       const servedProbeResponses = bridge.served.filter((r) => r.url.includes(`/r/${trace.id}/`));
       const allowedStatus = (urlStr: string): number[] => {
         const p = new URL(urlStr).pathname;
-        if (/\/(csp-report|report|ping|fetch-later|pagehide|harness|webmcp-api)$/.test(p)) {
+        if (
+          /\/(csp-report|report|ping|fetch-later|pagehide|harness|platform|webmcp-api)$/.test(p)
+        ) {
           return [204];
         }
         if (/\/clip\.mp4$/.test(p)) return [200, 206];

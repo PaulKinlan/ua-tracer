@@ -33,6 +33,10 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .875rem; margin
 form { display: grid; gap: .75rem; }
 textarea, select, button { font: inherit; min-height: 2.75rem; box-sizing: border-box; }
 textarea { width: 100%; }
+.wide { overflow-x: auto; }
+table { border-collapse: collapse; }
+th, td { border: 1px solid GrayText; padding: .25rem .5rem; text-align: start; }
+td { white-space: nowrap; }
 .check { display: flex; gap: .5rem; align-items: center; min-height: 2.75rem; }
 `;
 
@@ -78,11 +82,33 @@ ${said.join("")}
 <button>Send reply</button></form></article>`;
 }
 
-const plain = (body: string, status: number) =>
+export const plain = (body: string, status: number) =>
   new Response(`${body}\n`, {
     status,
     headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" },
   });
+
+/** A page only the owner sees: no script, no caching, no indexing. `body` is trusted HTML. */
+export function ownerPage(title: string, body: string): Response {
+  return new Response(
+    `<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${title}</title><style>${STYLE}</style></head><body><main>
+<h1>${title}</h1>
+${body}
+</main></body></html>`,
+    {
+      headers: {
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "no-store",
+        "content-security-policy":
+          "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+        "referrer-policy": "same-origin",
+        "x-robots-tag": "noindex, nofollow",
+      },
+    },
+  );
+}
 
 async function readPullRequests(db: D1Database): Promise<PullRequestRow[]> {
   const { results } = await db
@@ -316,27 +342,13 @@ export async function fabricOwner(
 
   const prs = await readPullRequests(db);
   const inbox = await readThreads(db);
-  const title = "Fabric inbox for ua-tracer";
-  return new Response(
-    `<!doctype html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${title}</title><style>${STYLE}</style></head><body><main>
-<h1>${title}</h1>
-${url.searchParams.has("saved") ? '<p role="status">Saved.</p>' : ""}
+  return ownerPage(
+    "Fabric inbox for ua-tracer",
+    `${url.searchParams.has("saved") ? '<p role="status">Saved.</p>' : ""}
 <p>Signed in as ${escapeHtml(who.name)}. <a href="/cdn-cgi/access/logout">Sign out</a></p>
+<p>Reports: <a href="/_fabric/admin/third-party">third-party fetches</a></p>
 <p>Strangers wrote everything below. Nothing here runs. Accepting a change does not apply it.</p>
 <h2>Messages (${inbox.length})</h2>${inbox.map(threadHtml).join("") || "<p>None.</p>"}
-<h2>Pull requests (${prs.length})</h2>${prs.map(pullHtml).join("") || "<p>None.</p>"}
-</main></body></html>`,
-    {
-      headers: {
-        "content-type": "text/html; charset=utf-8",
-        "cache-control": "no-store",
-        "content-security-policy":
-          "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
-        "referrer-policy": "same-origin",
-        "x-robots-tag": "noindex, nofollow",
-      },
-    },
+<h2>Pull requests (${prs.length})</h2>${prs.map(pullHtml).join("") || "<p>None.</p>"}`,
   );
 }

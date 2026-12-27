@@ -76,6 +76,7 @@ const TABLES = [
   "rdns_results",
   "fabric_pull_requests",
   "fabric_messages",
+  "third_party_hits",
 ] as const;
 
 export type KnownTable = (typeof TABLES)[number];

@@ -9,11 +9,11 @@ in-memory SQLite D1 adapter (`tests/testenv.ts`).
 | Tier              | Command                                     | Budget                  | Notes                                                                    |
 | ----------------- | ------------------------------------------- | ----------------------- | ------------------------------------------------------------------------ |
 | Fast              | `npm run test:fast` (`= npm run check:fast`)| **<= 60 s** (fleet R2)  | `npm run check:all` + 2 gate guards + affected fast suites (~1–2 s warm) |
-| Full              | `npm run test:full` (`= npm run check`)     | **<= 300 s** (fleet R1) | `check:all` + guards + all 17 fast suites + headless Chrome (~5 s total) |
+| Full              | `npm run test:full` (`= npm run check`)     | **<= 300 s** (fleet R1) | `check:all` + guards + all 19 fast suites + headless Chrome (~5 s total) |
 | Changed file only | `npm run test:file -- tests/<suite>.ts`     | —                       | Single-suite iteration via Vitest                                        |
 
 Both tiers run `npm run check:all` (`fmt:check` + `lint:check` + `typecheck`). On an empty delta,
-`tools/fast-gate.sh` runs all 17 fast suites + guards (skipping headless Chrome).
+`tools/fast-gate.sh` runs all 19 fast suites + guards (skipping headless Chrome).
 
 ### On-demand live scripts (never in any gate tier)
 
@@ -55,6 +55,7 @@ bash tools/check-cmd.sh --install
 | `tests/deploy_check_test.ts`       | `deploy-check.ts`: build payload readings, exit codes, loop sampling bounds via injected `fetchImpl`                                      |
 | `tests/migration_test.ts`          | Deno KV NDJSON -> chunked D1 SQL (<90KB, no transactions) -> SQLite import & verify parity, delta merge, legacy provenance, `RemoteD1`   |
 | `tests/fabric_test.ts`             | `/_fabric`: discovery, source snapshot, change proposals, inbox, owner token, caps, retention, no raw addresses                            |
+| `tests/third_party_test.ts`        | Third-party fetch probes on the second origin: secrets, CORS and framing headers, one row per kind, CSP scope, redirect kept, owner-only report |
 | `tests/gate_mapping_test.ts`       | Affected-path dispatcher fail-closed checks, doc table parity, Biome fmt coverage, reserved evidence namespace, `THREAT_MODEL.md` audit   |
 | `tests/gate_config_test.ts`        | `tools/check.conf` + `tools/check-cmd.sh` + `package.json` scripts + documented `npm run` command verification                            |
 | `tests/browser_journey_test.ts`    | **Full tier, CI, or self-change** — headless Chrome over loopback bridge verifies 46 probe kinds (incl. SSE, `<a ping>`, Wasm, Worker, cookies) |
@@ -81,6 +82,7 @@ bash tools/check-cmd.sh --install
 | `rdns.ts`                                                                                                                                                         | `unit_bot_test`, `cron_test`, `http_test`                                                                        |
 | `public-ip.ts`                                                                                                                                                    | `http_test`, `reports_test`, `security_probes_test`, `unit_views_test`                                           |
 | `dataset.ts`                                                                                                                                                      | `cron_test`, `http_test`                                                                                         |
+| `third-party.ts`                                                                                                                                                  | `third_party_test`, `fabric_test`, `http_test`                                                                  |
 | `fabric.ts`, `fabric-admin.ts`, `fabric-access.ts`, `fabric-mcp.ts`, `tools/fabric-build.mjs`                                                                                                            | `fabric_test`, `http_test`                                                                                      |
 | `reports.ts`                                                                                                                                                       | `reports_test`, `http_test`, `scale_and_profiles_test`                                                          |
 | `views.ts`                                                                                                                                                         | `unit_views_test`, `unit_format_test`, `reports_test`, `http_test`                                              |

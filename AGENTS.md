@@ -15,7 +15,7 @@ Live at uatracer.com, **Cloudflare Workers + Cloudflare D1** (`wrangler.jsonc`).
 The **entrypoint is `server.ts`** (exported `handler` + Cloudflare Worker `default` export with
 `fetch` and `scheduled`). All runtime Worker modules (`server.ts`, `storage.ts`,
 `bot-verification.ts`, `public-ip.ts`, `signals.ts`, `probes.ts`, `security-probes.ts`, `reports.ts`, `snapshots.ts`, `robots-scorecard.ts`, `capabilities.ts`, `realtime.ts`, `views.ts`,
-`crons.ts`, `changes.ts`, `spoof-alerts.ts`, `test-links.ts`, `rdns.ts`, `dataset.ts`, `fabric.ts`, `fabric-admin.ts`, `fabric-access.ts`, `fabric-mcp.ts`, `backfill.ts`, `backfill-verified.ts`) are free of `node:*` imports so they bundle
+`crons.ts`, `changes.ts`, `spoof-alerts.ts`, `test-links.ts`, `rdns.ts`, `dataset.ts`, `fabric.ts`, `fabric-admin.ts`, `fabric-access.ts`, `fabric-mcp.ts`, `third-party.ts`, `backfill.ts`, `backfill-verified.ts`) are free of `node:*` imports so they bundle
 cleanly for Cloudflare Workers. Node-only SQLite/REST adapters live in `d1-client.ts` and CLI
 scripts live under `tools/` and `deploy-check.ts`. Every tracked top-level `.ts` module must appear
 in `map_one()` in `tools/fast-gate.sh` and in the table below (`tests/gate_mapping_test.ts`
@@ -46,11 +46,12 @@ enforces both):
 | `fabric.ts`                           | Fabric protocol (`/_fabric`): source snapshot from the `ASSETS` binding (`tools/fabric-build.mjs`), change proposals, inbox, token-gated owner routes. Text and JSON only, never trace data. |
 | `fabric-admin.ts`                     | The owner's page at `/_fabric/admin` and the agents' MCP tools at `/_fabric/admin/mcp`. No script; visitor text is escaped. `fabric.ts` checks the sign-in first. |
 | `fabric-access.ts`, `fabric-mcp.ts`   | Checks a Cloudflare Access token; answers MCP over HTTP. Both are the same file on Paul's other Fabric sites. |
+| `third-party.ts`                      | Third-party fetch probes served from `THIRD_PARTY_ORIGIN` (this Worker's `workers.dev` address) under `/tp/{id}/{secret}/`, their own `third_party_hits` table, and the owner's report at `/_fabric/admin/third-party`. |
 | `backfill.ts`                         | Recomputes trace stats & reconciles `ua_aggregates` in D1; imported by `crons.ts` and `tools/run-backfill.ts`.                                  |
 | `backfill-verified.ts`                | Re-tags traces with IPv4/IPv6 CIDR verdicts respecting explicit `ip_source` vs legacy Deno provenance; imported by `crons.ts` and `tools/run-backfill-verified.ts`.|
 | `deploy-check.ts`                     | Standalone deploy verification (`node deploy-check.ts`): samples `/api/health` for `CF_VERSION_METADATA.id`.                                      |
 | `vitest.config.ts`                    | Vitest runner configuration (Node environment, `tests/*_test.ts`).                                                                               |
-| `migrations/`                         | D1 SQL schema migrations (`0001_initial.sql`, `0002_rollups_and_signals.sql`, `0003_change_detector.sql`, `0004_stats_snapshots.sql`, `0005_probes_path_index.sql`, `0006_spoof_alerts.sql`, `0007_test_links.sql`, `0008_rdns_results.sql`, `0009_traces_filter_indexes.sql`, `0010_fabric.sql`).                                    |
+| `migrations/`                         | D1 SQL schema migrations (`0001_initial.sql`, `0002_rollups_and_signals.sql`, `0003_change_detector.sql`, `0004_stats_snapshots.sql`, `0005_probes_path_index.sql`, `0006_spoof_alerts.sql`, `0007_test_links.sql`, `0008_rdns_results.sql`, `0009_traces_filter_indexes.sql`, `0010_fabric.sql`, `0011_third_party_hits.sql`).                                    |
 | `tools/`                              | Gate dispatchers (`fast-gate.sh`, `full-gate.sh`, `check.conf`, `check-cmd.sh`), Deno KV export/SQL/verify scripts, CLI backfill runners, and `tools/prod-probe-loop.ts`. |
 | `tests/`                              | Vitest suites + `tests/testenv.ts` (hermetic `:memory:` SQLite D1 + fail-closed `globalThis.fetch` blocker).                                    |
 | `docs/`                               | Gate budgets & mapping ([docs/speed.md](docs/speed.md)) and Deno KV cutover runbook ([docs/cloudflare-migration.md](docs/cloudflare-migration.md)).|
@@ -67,7 +68,7 @@ enforces both):
 | Guards only | `npm run test:guards`                     | —              | When touching the gate, config, docs, or `THREAT_MODEL.md`.    |
 
 `npm run check:all` (`fmt:check` via Biome + `lint:check` via Biome + `tsc --noEmit`) runs in both
-tiers. The tiers run across 21 suite files: 2 gate guards, 18 code suites, 1 real-browser journey
+tiers. The tiers run across 22 suite files: 2 gate guards, 19 code suites, 1 real-browser journey
 plus `tests/testenv.ts`.
 
 `CHECK_CMD` in `tools/check.conf` is empty so `fleet-check` auto-detects `npm test` from
@@ -99,6 +100,7 @@ verifies all three):
 | `rdns.ts`                                                                                                                                                         | `unit_bot_test`, `cron_test`, `http_test`                                                                        |
 | `public-ip.ts`                                                                                                                                                    | `http_test`, `reports_test`, `security_probes_test`, `unit_views_test`                                           |
 | `dataset.ts`                                                                                                                                                      | `cron_test`, `http_test`                                                                                         |
+| `third-party.ts`                                                                                                                                                  | `third_party_test`, `fabric_test`, `http_test`                                                                  |
 | `fabric.ts`, `fabric-admin.ts`, `fabric-access.ts`, `fabric-mcp.ts`, `tools/fabric-build.mjs`                                                                                                            | `fabric_test`, `http_test`                                                                                      |
 | `reports.ts`                                                                                                                                                       | `reports_test`, `http_test`, `scale_and_profiles_test`                                                          |
 | `views.ts`                                                                                                                                                         | `unit_views_test`, `unit_format_test`, `reports_test`, `http_test`                                              |
@@ -146,6 +148,8 @@ State lives in D1 (`migrations/0001_initial.sql`):
 - `rdns_results` — forward-confirmed reverse-DNS verdicts per (IP, bot), reused for 7 days (`rdns.ts`).
 - `fabric_pull_requests` & `fabric_messages` — proposals and questions sent through `/_fabric`,
   deleted 180 days after their last activity (`fabric.ts`).
+- `third_party_hits` — one row per (trace, kind) fetched from the third-party origin, plus an `offered` row
+  per page that carried the probes (`third-party.ts`). Not part of `hits`, so no public page shows it.
 - `stats_snapshots` — precomputed JSON aggregates (UA leaderboard, trace total, security summaries)
   keyed by name, so shared stats cost one row read instead of a full scan (`snapshots.ts`).
 
@@ -165,7 +169,8 @@ State lives in D1 (`migrations/0001_initial.sql`):
 - Unknown 404 fallthrough runs `classifySecurityProbe` only when `req.method !== "OPTIONS"` and
   never on `/r/...`, `/trace/...`, or well-known routes.
 - `*.workers.dev` (and legacy `*.deno.net` / `*.deno.dev`) redirect `301` to `https://uatracer.com`,
-  with `/api/health` exempt.
+  with `/api/health` exempt. On the host in `THIRD_PARTY_ORIGIN`, `/tp/*` and `/robots.txt` are answered
+  by `handleThirdParty` first, without the site's own security headers.
 - `allowedMethodsFor()` handles `OPTIONS` (`204` + `Allow`) and `405` + `Allow` centrally above
   dispatch, leaving unknown paths as `404` without `Allow` and `/api/health` unrestricted.
 

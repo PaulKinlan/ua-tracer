@@ -55,6 +55,7 @@ FAST_SUITES=(
   tests/deploy_check_test.ts
   tests/migration_test.ts
   tests/fabric_test.ts
+  tests/third_party_test.ts
 )
 
 # Real-browser suite (headless Chrome over a loopback bridge).
@@ -166,6 +167,9 @@ map_one() {
       ;;
     fabric.ts | fabric-*.ts | tools/fabric-build.mjs)
       printf '%s\n' tests/fabric_test.ts tests/http_test.ts
+      ;;
+    third-party.ts)
+      printf '%s\n' tests/third_party_test.ts tests/fabric_test.ts tests/http_test.ts
       ;;
     dataset.ts)
       printf '%s\n' tests/cron_test.ts tests/http_test.ts

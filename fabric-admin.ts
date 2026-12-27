@@ -36,6 +36,7 @@ textarea { width: 100%; }
 .wide { overflow-x: auto; }
 table { border-collapse: collapse; }
 th, td { border: 1px solid GrayText; padding: .25rem .5rem; text-align: start; }
+td { white-space: nowrap; }
 .check { display: flex; gap: .5rem; align-items: center; min-height: 2.75rem; }
 `;
 

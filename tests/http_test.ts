@@ -1554,6 +1554,28 @@ describe("http", () => {
       expect(await cached.text()).not.toContain("LaterBot/2.0");
       expect(hits).toContain("/traces");
 
+      // A crawler walking filter and page links misses the page cache on every URL. Only the
+      // filtered list is read again; the reads every variant shares come from the edge.
+      const sqls: string[] = [];
+      const db = testDb();
+      const counted = {
+        prepare(sql: string) {
+          sqls.push(sql);
+          return db.prepare(sql);
+        },
+        batch: db.batch.bind(db),
+      } as unknown as D1Database;
+      const variant = await handler(
+        req("/traces?path=%2F.env&uap=3&ua=LaterBot"),
+        testEnv({ DB: counted }),
+      );
+      expect(await variant.text()).toContain("LaterBot/2.0");
+      expect(sqls.length).toBeGreaterThan(0);
+      expect(sqls.filter((q) => /FROM (probes|security_probes|stats_snapshots)/.test(q))).toEqual(
+        [],
+      );
+      expect(sqls.filter((q) => /FROM traces ORDER BY/.test(q))).toEqual([]);
+
       const api = await handler(req("/api/traces?ua=FirstBot"), testEnv());
       expect(api.headers.get("cache-control")).toContain("public, max-age=60");
       await handler(req("/api/traces?ua=FirstBot&junk=1"), testEnv());

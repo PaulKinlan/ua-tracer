@@ -2,7 +2,14 @@
 // repairs settled trace stats, prunes expired unsolicited & security probes,
 // records run evidence in D1, and drives /api/health's `repair` status.
 
-import { type BackfillResult, DEFAULT_SETTLE_MS, maxHitRowid, runBackfill } from "./backfill.ts";
+import {
+  type BackfillResult,
+  DEFAULT_SETTLE_MS,
+  maxHitRowid,
+  runBackfill,
+  runSweepStep,
+  type SweepCursor,
+} from "./backfill.ts";
 import { runVerifiedBackfillStep } from "./backfill-verified.ts";
 import { refreshBotRanges } from "./bot-verification.ts";
 import {
@@ -25,8 +32,12 @@ export const REPAIR_CRON_SCHEDULE = "0 * * * *";
 /** Older than two missed hourly runs (150m) reports as stale. */
 export const REPAIR_STALE_AFTER_MS = 150 * 60 * 1000;
 
-/** A full (every-trace) pass runs at least this often; the hourly runs in between are incremental. */
-export const FULL_REPAIR_EVERY_MS = 24 * 60 * 60 * 1000;
+/**
+ * How long to wait before writing a run's status again when the first write fails. D1 refuses
+ * every query for a while once it has used too much in a 10-second window, and without this the
+ * run's own error could not be recorded.
+ */
+export const STATUS_RETRY_MS = 15_000;
 const INCREMENTAL_STATE_ID = "incremental";
 
 /** A completed run's start time and the hits rowid watermark read when it began. */
@@ -39,7 +50,10 @@ export interface RepairMark {
 export interface IncrementalState {
   /** The last two successful runs, newest last. */
   marks: RepairMark[];
+  /** When every trace had last been checked, by a full pass or a completed sweep round. */
   lastFullAt: number;
+  /** Progress of the rolling full check; absent until the first sweep step. */
+  sweep?: SweepCursor;
 }
 
 export async function getIncrementalState(db: D1Database): Promise<IncrementalState | null> {
@@ -73,18 +87,33 @@ async function setIncrementalState(db: D1Database, state: IncrementalState): Pro
  * inside its settle window) may have had its last hit just before that run began, so starting
  * at the previous run's watermark could miss it; the run before that is an hour older, well
  * past the 5-minute settle window. A failed run stores nothing, so the next window just widens.
+ *
+ * Only a database without that history gets a full pass. Older traces are rechecked by
+ * `runSweepStep`, a slice an hour, because a full pass over a grown table overloads D1.
  */
 export function incrementalWindow(
   state: IncrementalState | null,
-  now: number,
   settleMs = DEFAULT_SETTLE_MS,
 ): { traceTs: number; hitRowid: number } | null {
   if (!state || state.marks.length < 2) return null;
-  if (now - state.lastFullAt >= FULL_REPAIR_EVERY_MS) return null;
   const [older, newer] = state.marks.slice(-2);
   // Two runs closer together than the settle window (a manual re-run) cannot guarantee cover.
   if (newer.at - older.at < 2 * settleMs) return null;
   return { traceTs: older.at - settleMs, hitRowid: older.hitRowid };
+}
+
+/**
+ * The two marks to keep after a run. A run that starts within two settle windows of the previous
+ * one replaces its mark, so the kept pair always spans enough time for an incremental window.
+ */
+export function nextMarks(
+  marks: readonly RepairMark[],
+  mark: RepairMark,
+  settleMs = DEFAULT_SETTLE_MS,
+): RepairMark[] {
+  const last = marks.at(-1);
+  const kept = last && mark.at - last.at < 2 * settleMs ? marks.slice(0, -1) : marks;
+  return [...kept, mark].slice(-2);
 }
 
 export interface RepairStatus {
@@ -115,6 +144,11 @@ export interface RepairStatus {
   verifiedBackfillScanned?: number;
   verifiedBackfillUpdated?: number;
   verifiedBackfillCompleted?: boolean;
+  /** This run's step of the rolling full check. */
+  sweepScanned?: number;
+  sweepRebuilt?: number;
+  sweepAggregates?: number;
+  sweepError?: string;
   error?: string;
 }
 
@@ -133,6 +167,36 @@ function bounded(value: unknown): string {
   return String((value as Error)?.message ?? value).slice(0, 200);
 }
 
+/** Run one step of the rolling full check, refresh the rollups it may have moved, save progress. */
+async function runSweep(
+  db: D1Database,
+  state: IncrementalState,
+  now: number,
+  log: (line: string) => void,
+): Promise<Partial<RepairStatus>> {
+  try {
+    const cursor = state.sweep ?? { beforeTs: null, afterUa: null };
+    const { result, next } = await runSweepStep(db, cursor, { now: () => now, log });
+    await refreshDailyRollups(db, now, {
+      traceDays: result.touchedDays ?? [],
+      securitySinceMs: now,
+    });
+    await setIncrementalState(db, {
+      ...state,
+      lastFullAt: next.beforeTs === null ? now : state.lastFullAt,
+      sweep: next,
+    });
+    return {
+      sweepScanned: result.scanned,
+      sweepRebuilt: result.rebuilt,
+      sweepAggregates: result.aggregates,
+    };
+  } catch (err) {
+    log(`[cron] sweep step failed: ${bounded(err)}`);
+    return { sweepError: bounded(err) };
+  }
+}
+
 export async function runRepairPass(
   db: D1Database,
   opts: {
@@ -144,6 +208,7 @@ export async function runRepairPass(
     dataBucket?: R2Bucket;
     /** Fetch for bot IP-range feeds; defaults to the global fetch. */
     rangeFetch?: typeof fetch;
+    sleep?: (ms: number) => Promise<void>;
   } = {},
 ): Promise<RepairStatus> {
   const now = opts.now ?? (() => Date.now());
@@ -154,7 +219,7 @@ export async function runRepairPass(
   try {
     const [state, hitRowid] = await Promise.all([getIncrementalState(db), maxHitRowid(db)]);
     // An injected backfill (tests, tools) always runs as a full pass.
-    const since = opts.backfill ? null : incrementalWindow(state, runStart);
+    const since = opts.backfill ? null : incrementalWindow(state);
     const result = opts.backfill
       ? await opts.backfill(db)
       : await runBackfill(db, { now, log, ...(since ? { since } : {}) });
@@ -214,10 +279,15 @@ export async function runRepairPass(
     });
     const dataset = await runDatasetExport(db, opts.dataBucket, { now: tsNow, log });
     const mark = { at: runStart, hitRowid };
-    await setIncrementalState(db, {
-      marks: [...(state?.marks ?? []), mark].slice(-2),
+    const nextState: IncrementalState = {
+      marks: nextMarks(state?.marks ?? [], mark),
       lastFullAt: since ? (state?.lastFullAt ?? runStart) : runStart,
-    });
+      ...(since && state?.sweep ? { sweep: state.sweep } : {}),
+    };
+    await setIncrementalState(db, nextState);
+    // Last, and after this run's progress is saved: a failed step is retried next hour and
+    // cannot hold up the hourly work.
+    const sweep = since ? await runSweep(db, nextState, runStart, log) : {};
     status = {
       ts: tsNow,
       mode: since ? "incremental" : "full",
@@ -245,6 +315,7 @@ export async function runRepairPass(
       verifiedBackfillScanned: verifiedBackfill.scanned,
       verifiedBackfillUpdated: verifiedBackfill.updated,
       verifiedBackfillCompleted: verifiedBackfill.completed,
+      ...sweep,
     };
   } catch (err) {
     status = {
@@ -260,7 +331,6 @@ export async function runRepairPass(
       error: bounded(err),
     };
   }
-  await setRepairStatus(db, status);
   log(
     `[cron] ${status.mode ?? "full"} snapshot repair ${status.error ? "failed" : "finished"}: ` +
       `${status.scanned} scanned, ${status.written} written, ${status.rebuilt} rebuilt, ` +
@@ -270,6 +340,15 @@ export async function runRepairPass(
         : "") +
       (status.error ? `, error: ${status.error}` : ""),
   );
+  try {
+    await setRepairStatus(db, status);
+  } catch (err) {
+    log(`[cron] status write failed, retrying: ${bounded(err)}`);
+    await (opts.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms))))(
+      STATUS_RETRY_MS,
+    );
+    await setRepairStatus(db, status);
+  }
   return status;
 }
 
@@ -328,6 +407,7 @@ export async function handleScheduledRepair(
     log?: (line: string) => void;
     email?: EmailSenderBinding;
     fetchImpl?: typeof fetch;
+    sleep?: (ms: number) => Promise<void>;
   } = {},
 ): Promise<CronRunOutcome> {
   if (env.UA_TRACER_CRON !== "1") {

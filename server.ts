@@ -1306,14 +1306,23 @@ async function handleTraces(
   return edgeCached(
     req,
     120,
-    () => renderTraces(req, db, build),
+    () => renderTraces(req, db, build, cacheVersion),
     cacheVersion,
     HANDLETRACES_KEY_PARAMS,
   );
 }
 
-async function renderTraces(req: Request, db: D1Database, build?: BuildInfo): Promise<Response> {
+async function renderTraces(
+  req: Request,
+  db: D1Database,
+  build?: BuildInfo,
+  cacheVersion?: string,
+): Promise<Response> {
   const url = new URL(req.url);
+  // Crawlers follow every filter and page link, so most URLs miss the page cache. These reads are
+  // the same on all of them: share one copy per edge location instead of repeating them each time.
+  const shared = <T>(name: string, load: () => Promise<T>) =>
+    edgeCachedData(url.origin, name, HOME_DATA_TTL_SEC, load, cacheVersion);
   const uaFilter = url.searchParams.get("ua")?.trim() ?? "";
   const pathFilter = url.searchParams.get("path")?.trim() ?? "";
   const jsOnly = url.searchParams.get("js") === "1";
@@ -1332,8 +1341,8 @@ async function renderTraces(req: Request, db: D1Database, build?: BuildInfo): Pr
   const before = url.searchParams.get("before")?.trim() || undefined;
 
   const [allTraces, aggResult, queried, allProbes, secProbes, secSummary] = await Promise.all([
-    recentTraces(db, 200),
-    uaLeaderboard(db),
+    shared("home-recent", () => recentTraces(db, 200)),
+    shared("home-ua-leaderboard", () => uaLeaderboard(db)),
     queryTraces(
       db,
       {
@@ -1350,11 +1359,13 @@ async function renderTraces(req: Request, db: D1Database, build?: BuildInfo): Pr
         offset: reqPage * 50,
         before,
       },
-      { unfilteredTotal: () => tracesTotal(db) },
+      { unfilteredTotal: () => shared("traces-total", () => tracesTotal(db)) },
     ),
-    recentProbes(db, 400),
-    recentSecurityProbes(db, { category: secCat || undefined, limit: 100 }),
-    securityProbeSummarySnapshot(db, "all"),
+    shared("traces-probes", () => recentProbes(db, 400)),
+    secCat
+      ? recentSecurityProbes(db, { category: secCat, limit: 100 })
+      : shared("traces-security-probes", () => recentSecurityProbes(db, { limit: 100 })),
+    shared("security-summary:all", () => securityProbeSummarySnapshot(db, "all")),
   ]);
 
   const { entries: uaEntriesAll, total: totalTracesAll } = aggResult;

@@ -80,8 +80,7 @@ export interface TestLink {
 }
 
 export type CreateTestLinkResult =
-  | { ok: true; link: TestLink }
-  | { ok: false; status: number; message: string };
+  { ok: true; link: TestLink } | { ok: false; status: number; message: string };
 
 export async function createTestLink(
   db: D1Database,

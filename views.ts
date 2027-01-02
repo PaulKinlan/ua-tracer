@@ -551,6 +551,8 @@ function quickLinks(opts: { currentId?: string; origin?: string; build?: BuildIn
       ${pathPill("/sitemap.xml", "sitemap.xml")}
       ${pathPill("/llms.txt", "llms.txt")}
       ${pathPill("/.well-known/", ".well-known/*")}
+      ${pathPill("/openapi.json", "openapi.json")}
+      ${pathPill("/mcp", "MCP server")}
       ${pathPill("/security.txt", "security.txt")}
       ${pathPill("/ai-plugin.json", "ai-plugin.json")}
       ${pathPill("/ai.txt", "ai.txt")}
@@ -1604,9 +1606,9 @@ agents). Click one to set the filter above.</p>
 ${uaSummary}
 
 <h2 id="unsolicited">Unsolicited / well-known requests</h2>
-<p>Paths a user agent fetched on its own that ua-tracer never links to: robots.txt, sitemap.xml,
-<code>/.well-known/*</code>, llms.txt, the root favicon, and similar. Reveals what an agent probes
-on its own initiative.</p>
+<p>Files an agent asks for by name, whether they exist or not: robots.txt, sitemap.xml,
+<code>/.well-known/*</code>, llms.txt, openapi.json, the root favicon, and calls to the MCP server
+(<code>/mcp#</code> and the method or tool).</p>
 ${
   uaFilter || pathFilter
     ? `<p class="active-filter">Filtered${
@@ -1631,7 +1633,7 @@ ${securitySection}
   return pageShell("recent traces · ua-tracer", body, "/traces", "", build);
 }
 
-const KIND_LABEL: Record<AssetKind, string> = {
+export const KIND_LABEL: Record<AssetKind, string> = {
   homepage: "homepage",
   css: "CSS",
   js: "JS",

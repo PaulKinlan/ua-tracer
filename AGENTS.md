@@ -15,7 +15,7 @@ Live at uatracer.com, **Cloudflare Workers + Cloudflare D1** (`wrangler.jsonc`).
 The **entrypoint is `server.ts`** (exported `handler` + Cloudflare Worker `default` export with
 `fetch` and `scheduled`). All runtime Worker modules (`server.ts`, `storage.ts`,
 `bot-verification.ts`, `public-ip.ts`, `signals.ts`, `probes.ts`, `security-probes.ts`, `reports.ts`, `snapshots.ts`, `robots-scorecard.ts`, `capabilities.ts`, `realtime.ts`, `views.ts`,
-`crons.ts`, `changes.ts`, `spoof-alerts.ts`, `test-links.ts`, `rdns.ts`, `dataset.ts`, `fabric.ts`, `fabric-admin.ts`, `fabric-access.ts`, `fabric-mcp.ts`, `third-party.ts`, `platform-apis.ts`, `api-calls.ts`, `markdown.ts`, `markdown-probes.ts`, `backfill.ts`, `backfill-verified.ts`) are free of `node:*` imports so they bundle
+`crons.ts`, `changes.ts`, `spoof-alerts.ts`, `test-links.ts`, `rdns.ts`, `dataset.ts`, `fabric.ts`, `fabric-admin.ts`, `fabric-access.ts`, `fabric-mcp.ts`, `third-party.ts`, `platform-apis.ts`, `api-calls.ts`, `markdown.ts`, `markdown-probes.ts`, `agent-ready.ts`, `public-mcp.ts`, `backfill.ts`, `backfill-verified.ts`) are free of `node:*` imports so they bundle
 cleanly for Cloudflare Workers. Node-only SQLite/REST adapters live in `d1-client.ts` and CLI
 scripts live under `tools/` and `deploy-check.ts`. Every tracked top-level `.ts` module must appear
 in `map_one()` in `tools/fast-gate.sh` and in the table below (`tests/gate_mapping_test.ts`
@@ -51,6 +51,8 @@ enforces both):
 | `api-calls.ts`                        | Shims in `main.js` that note which page APIs other scripts call (WebMCP, page reading, finding what can be clicked, acting): names, rounded counts and order only, one batch per visit, the per-day, per-agent `api_call_profiles` counts, and the owner's report at `/_fabric/admin/api-calls`. |
 | `markdown.ts`                         | Which clients get Markdown (`prefersMarkdown`), the `.md` address of each page (`markdownPath`), and the HTML-to-Markdown conversion `handler` applies to every page. Pure, no imports. |
 | `markdown-probes.ts`                  | The Markdown homepage and its link and image tests under `/md/{id}/{secret}/`, the visit tag on its links to real pages, `markdown_hits`, the trace page's section, and the owner's report at `/_fabric/admin/markdown`. |
+| `agent-ready.ts`                      | Files that tell agents what the site offers: robots.txt with Content Signals, llms.txt, llms-full.txt, `/openapi.json`, `/.well-known/` catalogues, the MCP server card, the agent skill, and the pages' `Link` header. `API_OPERATIONS` is the one list of public JSON APIs. |
+| `public-mcp.ts`                       | Public read-only MCP server at `/mcp`, for 2026-07-28 and older clients. Each tool reads one of the public JSON APIs, never D1. |
 | `backfill.ts`                         | Recomputes trace stats & reconciles `ua_aggregates` in D1; imported by `crons.ts` and `tools/run-backfill.ts`.                                  |
 | `backfill-verified.ts`                | Re-tags traces with IPv4/IPv6 CIDR verdicts respecting explicit `ip_source` vs legacy Deno provenance; imported by `crons.ts` and `tools/run-backfill-verified.ts`.|
 | `deploy-check.ts`                     | Standalone deploy verification (`node deploy-check.ts`): samples `/api/health` for `CF_VERSION_METADATA.id`.                                      |
@@ -72,7 +74,7 @@ enforces both):
 | Guards only | `npm run test:guards`                     | —              | When touching the gate, config, docs, or `THREAT_MODEL.md`.    |
 
 `npm run check:all` (`fmt:check` via Biome + `lint:check` via Biome + `tsc --noEmit`) runs in both
-tiers. The tiers run across 25 suite files: 2 gate guards, 22 code suites, 1 real-browser journey
+tiers. The tiers run across 26 suite files: 2 gate guards, 23 code suites, 1 real-browser journey
 plus `tests/testenv.ts`.
 
 `CHECK_CMD` in `tools/check.conf` is empty so `fleet-check` auto-detects `npm test` from
@@ -109,6 +111,7 @@ verifies all three):
 | `api-calls.ts`                                                                                                                                                    | `api_calls_test`, `fabric_test`, `unit_probes_test`, `http_test`                                            |
 | `markdown.ts`                                                                                                                                                      | `markdown_test`, `reports_test`, `changes_test`, `http_test`                                                    |
 | `markdown-probes.ts`                                                                                                                                               | `markdown_test`, `fabric_test`, `http_test`                                                                     |
+| `agent-ready.ts`, `public-mcp.ts` | `agent_ready_test`, `fabric_test`, `http_test` |
 | `fabric.ts`, `fabric-admin.ts`, `fabric-access.ts`, `fabric-mcp.ts`, `tools/fabric-build.mjs`                                                                                                            | `fabric_test`, `http_test`                                                                                      |
 | `reports.ts`                                                                                                                                                       | `reports_test`, `http_test`, `scale_and_profiles_test`                                                          |
 | `views.ts`                                                                                                                                                         | `unit_views_test`, `unit_format_test`, `reports_test`, `http_test`                                              |
@@ -180,6 +183,9 @@ State lives in D1 (`migrations/0001_initial.sql`):
   prefix in any other non-test `.ts` file fails `tests/gate_mapping_test.ts`.
 - Unknown 404 fallthrough runs `classifySecurityProbe` only when `req.method !== "OPTIONS"` and
   never on `/r/...`, `/trace/...`, or well-known routes.
+- A `/.well-known/` path, `/ai.txt`, `/humans.txt` or `/security.txt` with no file behind it is a 404,
+  recorded in `probes` like the files that exist. A new public JSON API needs an entry in
+  `API_OPERATIONS` (`agent-ready.ts`), which writes both `/openapi.json` and `/llms-full.txt`.
 - `*.workers.dev` (and legacy `*.deno.net` / `*.deno.dev`) redirect `301` to `https://uatracer.com`,
   with `/api/health` exempt. On the host in `THIRD_PARTY_ORIGIN`, `/tp/*` and `/robots.txt` are answered
   by `handleThirdParty` first, without the site's own security headers.

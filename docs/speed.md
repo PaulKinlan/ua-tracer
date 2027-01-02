@@ -9,11 +9,11 @@ in-memory SQLite D1 adapter (`tests/testenv.ts`).
 | Tier              | Command                                     | Budget                  | Notes                                                                    |
 | ----------------- | ------------------------------------------- | ----------------------- | ------------------------------------------------------------------------ |
 | Fast              | `npm run test:fast` (`= npm run check:fast`)| **<= 60 s** (fleet R2)  | `npm run check:all` + 2 gate guards + affected fast suites (~1–2 s warm) |
-| Full              | `npm run test:full` (`= npm run check`)     | **<= 300 s** (fleet R1) | `check:all` + guards + all 20 fast suites + headless Chrome (~5 s total) |
+| Full              | `npm run test:full` (`= npm run check`)     | **<= 300 s** (fleet R1) | `check:all` + guards + all 22 fast suites + headless Chrome (~5 s total) |
 | Changed file only | `npm run test:file -- tests/<suite>.ts`     | —                       | Single-suite iteration via Vitest                                        |
 
 Both tiers run `npm run check:all` (`fmt:check` + `lint:check` + `typecheck`). On an empty delta,
-`tools/fast-gate.sh` runs all 20 fast suites + guards (skipping headless Chrome).
+`tools/fast-gate.sh` runs all 22 fast suites + guards (skipping headless Chrome).
 
 ### On-demand live scripts (never in any gate tier)
 
@@ -58,6 +58,7 @@ bash tools/check-cmd.sh --install
 | `tests/third_party_test.ts`        | Third-party fetch probes on the second origin: secrets, CORS and framing headers, one row per kind, CSP scope, redirect kept, owner-only report |
 | `tests/platform_apis_test.ts`      | Platform API and automation check: page script in a fake page, accepted answers, nothing about the visitor stored, report columns, escaping |
 | `tests/api_calls_test.ts`          | Page API shims: what is noted and sent in a fake page, accepted answers, nothing about the visitor stored, report, escaping |
+| `tests/markdown_test.ts`           | Markdown pages: Accept rules, `.md` addresses, conversion and escaping, link tests, visit tags, trace page and owner report, HTML rates unaffected |
 | `tests/gate_mapping_test.ts`       | Affected-path dispatcher fail-closed checks, doc table parity, Biome fmt coverage, reserved evidence namespace, `THREAT_MODEL.md` audit   |
 | `tests/gate_config_test.ts`        | `tools/check.conf` + `tools/check-cmd.sh` + `package.json` scripts + documented `npm run` command verification                            |
 | `tests/browser_journey_test.ts`    | **Full tier, CI, or self-change** — headless Chrome over loopback bridge verifies 46 probe kinds (incl. SSE, `<a ping>`, Wasm, Worker, cookies) |
@@ -87,6 +88,8 @@ bash tools/check-cmd.sh --install
 | `third-party.ts`                                                                                                                                                  | `third_party_test`, `fabric_test`, `http_test`                                                                  |
 | `platform-apis.ts`                                                                                                                                                | `platform_apis_test`, `fabric_test`, `unit_probes_test`, `http_test`                                            |
 | `api-calls.ts`                                                                                                                                                    | `api_calls_test`, `fabric_test`, `unit_probes_test`, `http_test`                                            |
+| `markdown.ts`                                                                                                                                                      | `markdown_test`, `reports_test`, `changes_test`, `http_test`                                                    |
+| `markdown-probes.ts`                                                                                                                                               | `markdown_test`, `fabric_test`, `http_test`                                                                     |
 | `fabric.ts`, `fabric-admin.ts`, `fabric-access.ts`, `fabric-mcp.ts`, `tools/fabric-build.mjs`                                                                                                            | `fabric_test`, `http_test`                                                                                      |
 | `reports.ts`                                                                                                                                                       | `reports_test`, `http_test`, `scale_and_profiles_test`                                                          |
 | `views.ts`                                                                                                                                                         | `unit_views_test`, `unit_format_test`, `reports_test`, `http_test`                                              |

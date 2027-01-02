@@ -15,6 +15,17 @@ import { handleScheduledRepair, repairHealth } from "./crons.ts";
 import { dataPathToKey, datasetPageHtml, readDatasetIndex, serveDatasetFile } from "./dataset.ts";
 import { type FabricEnv, fabricMethodsFor, handleFabric, isFabricPath } from "./fabric.ts";
 import { recordApiCalls } from "./api-calls.ts";
+import { htmlToMarkdown, markdownPath, pageForMarkdownPath, prefersMarkdown } from "./markdown.ts";
+import {
+  handleMarkdownProbe,
+  isMarkdownProbePath,
+  markdownFollows,
+  markdownFollowsHtml,
+  markdownHomepage,
+  markdownIndex,
+  recordMarkdownServed,
+  takeVisitTag,
+} from "./markdown-probes.ts";
 import { recordPlatformAnswers } from "./platform-apis.ts";
 import {
   AVIF_64x64,
@@ -1139,6 +1150,7 @@ async function handleHomepage(
   const host = req.headers.get("x-forwarded-host") ?? req.headers.get("host") ?? reqUrl.host;
   const proto = req.headers.get("x-forwarded-proto") ?? reqUrl.protocol.replace(":", "");
   const origin = `${proto}://${host}`;
+  const markdown = prefersMarkdown(req.headers.get("accept"));
 
   const COOKIE_NAME = "ua-tracer-trace";
   const COOKIE_TTL_SEC = 60 * 60;
@@ -1194,7 +1206,13 @@ async function handleHomepage(
   } catch {
     console.warn(`[homepage] could not store root hit for trace ${id}; seed may still exist`);
   }
-  if (thirdParty) {
+  if (markdown) {
+    try {
+      await afterResponse(ctx, "markdown", () => recordMarkdownServed(db, id, ts));
+    } catch {
+      console.warn(`[markdown] could not note the Markdown page on trace ${id}`);
+    }
+  } else if (thirdParty) {
     try {
       await afterResponse(ctx, "third-party", () => recordThirdPartyOffer(db, id, ts));
     } catch {
@@ -1205,6 +1223,18 @@ async function handleHomepage(
   if (testLinkId) await recordTestLinkVisit(db, testLinkId, id, ts);
 
   console.log(`[homepage] trace=${id} ip=${ip.slice(0, 80)} ua="${ua.slice(0, 80)}"`);
+
+  const setCookie = `${COOKIE_NAME}=${id}; Path=/; Max-Age=${COOKIE_TTL_SEC}; SameSite=Lax${
+    proto === "https" ? "; Secure" : ""
+  }`;
+  if (markdown) {
+    return new Response(markdownHomepage(origin, id, secret), {
+      headers: noStore({
+        "content-type": "text/markdown; charset=utf-8",
+        "set-cookie": setCookie,
+      }),
+    });
+  }
 
   const uaFilter = reqUrl.searchParams.get("ua")?.trim() ?? "";
   // The page itself is per-visit (it mints a trace), but the recent list and UA leaderboard are
@@ -1275,9 +1305,7 @@ async function handleHomepage(
       "ECT",
       "RTT",
     ].join(", "),
-    "set-cookie": `${COOKIE_NAME}=${id}; Path=/; Max-Age=${COOKIE_TTL_SEC}; SameSite=Lax${
-      proto === "https" ? "; Secure" : ""
-    }`,
+    "set-cookie": setCookie,
   };
   return new Response(
     homepageHtml({
@@ -1469,7 +1497,7 @@ async function handleTrace(db: D1Database, id: string, build?: BuildInfo): Promi
   if (!PROBE_SEGMENT.test(id)) return traceNotFoundHtml(id, build);
   const trace = await getTrace(db, id);
   if (!trace) return traceNotFoundHtml(id, build);
-  const hits = await listHits(db, id);
+  const [hits, follows] = await Promise.all([listHits(db, id), markdownFollows(db, trace)]);
   const baseline = await traceBaselineComparison(
     db,
     {
@@ -1480,9 +1508,16 @@ async function handleTrace(db: D1Database, id: string, build?: BuildInfo): Promi
     },
     { familyBaselines: () => familyBaselinesSnapshot(db) },
   );
-  return new Response(traceDetailHtml(trace, hits, { baseline, build }), {
-    headers: noStore({ "content-type": "text/html; charset=utf-8" }),
-  });
+  return new Response(
+    traceDetailHtml(trace, hits, {
+      baseline,
+      build,
+      markdownHtml: follows ? markdownFollowsHtml(follows, trace.ts) : "",
+    }),
+    {
+      headers: noStore({ "content-type": "text/html; charset=utf-8" }),
+    },
+  );
 }
 
 async function handleApiTrace(db: D1Database, id: string): Promise<Response> {
@@ -1499,7 +1534,8 @@ async function handleApiTrace(db: D1Database, id: string): Promise<Response> {
       headers: noStore({ "content-type": "application/json" }),
     });
   }
-  const shown = publicTrace(trace, await listHits(db, id));
+  const [hits, follows] = await Promise.all([listHits(db, id), markdownFollows(db, trace)]);
+  const shown = publicTrace(trace, hits);
   const { secret: _secret, ...safeTrace } = shown.trace;
   const safeHits = shown.hits.map((h) => ({
     ...h,
@@ -1509,6 +1545,7 @@ async function handleApiTrace(db: D1Database, id: string): Promise<Response> {
     JSON.stringify({
       trace: { ...safeTrace, headers: redactHeaders(safeTrace.headers) },
       hits: safeHits,
+      ...(follows ? { markdown: follows } : {}),
     }),
     { headers: noStore({ "content-type": "application/json" }) },
   );
@@ -2315,6 +2352,7 @@ function allowedMethodsFor(path: string): string[] | null {
     return PROBE_METHODS;
   }
   if (path === "/sitemap.xml" || path === "/sitemap_index.xml") return READ_METHODS;
+  if (isMarkdownProbePath(path) || path === markdownPath("/")) return READ_METHODS;
   if (path.startsWith("/data/v1/")) return READ_METHODS;
   if (isFabricPath(path)) return fabricMethodsFor(path);
   if (wellKnownResponse(path, "") !== null) return READ_METHODS;
@@ -2445,6 +2483,9 @@ function cacheVersionFor(build: BuildInfo): string | undefined {
   return build.commit ?? build.versionId ?? undefined;
 }
 
+const isRedirectedHost = (hostname: string) =>
+  /\.(?:workers\.dev|deno\.net|deno\.dev)$/.test(hostname);
+
 async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promise<Response> {
   const url = new URL(req.url);
   const path = url.pathname;
@@ -2476,11 +2517,7 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
   }
 
   // Canonical-domain redirect: workers.dev and legacy deno deploy hosts redirect to uatracer.com.
-  if (
-    url.hostname.endsWith(".workers.dev") ||
-    url.hostname.endsWith(".deno.net") ||
-    url.hostname.endsWith(".deno.dev")
-  ) {
+  if (isRedirectedHost(url.hostname)) {
     return new Response(null, {
       status: 301,
       headers: { location: `${CANONICAL_ORIGIN}${path}${url.search}` },
@@ -2550,6 +2587,18 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
   if (disallowedMatch) {
     const [, id, asset] = disallowedMatch;
     return await handleAsset(req, env.DB, id, asset, ip, undefined, true, ctx);
+  }
+
+  if (path === markdownPath("/")) {
+    return new Response(markdownIndex(url.origin), {
+      headers: noStore({ "content-type": "text/markdown; charset=utf-8" }),
+    });
+  }
+  if (isMarkdownProbePath(path)) {
+    return await handleMarkdownProbe(req, env.DB, url.origin, {
+      ip,
+      background: (task) => afterResponse(ctx, "markdown", task),
+    });
   }
 
   // Trace detail, agent profile, comparison, OG cards, & JSON endpoints.
@@ -2719,7 +2768,27 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
   return new Response("Not found", { status: 404 });
 }
 
-export async function handler(req: Request, env: Env, ctx?: HandlerContext): Promise<Response> {
+/** HTML that is converted on request: all of it but the HTML probes and the Fabric pages. */
+const hasMarkdownVersion = (path: string) =>
+  !/^\/r(-disallowed)?\//.test(path) && !isFabricPath(path);
+
+/** `/about.md` is `/about` asked for as Markdown. `/index.md` is not the homepage: it has no trace. */
+function fromMarkdownPath(req: Request): Request {
+  const url = new URL(req.url);
+  const page = pageForMarkdownPath(url.pathname);
+  if (page === null || page === "/") return req;
+  url.pathname = page;
+  const asked = new Request(url, req);
+  asked.headers.set("accept", "text/markdown");
+  return asked;
+}
+
+export async function handler(
+  original: Request,
+  env: Env,
+  ctx?: HandlerContext,
+): Promise<Response> {
+  let req = original;
   let res: Response;
   try {
     // Answered apart from the site's own routes, whose headers would stop another site from framing
@@ -2729,6 +2798,14 @@ export async function handler(req: Request, env: Env, ctx?: HandlerContext): Pro
       background: (task) => afterResponse(ctx, "third-party", task),
     });
     if (thirdParty) return thirdParty;
+    // A redirect to the canonical host must carry the address as it was asked for.
+    if (!isRedirectedHost(new URL(req.url).hostname)) {
+      req = await takeVisitTag(req, env.DB, {
+        ip: clientIp(req, ctx),
+        background: (task) => afterResponse(ctx, "markdown", task),
+      });
+      req = fromMarkdownPath(req);
+    }
     res = await routeHandler(req, env, ctx);
   } catch (err) {
     console.error("routeHandler threw:", err);
@@ -2739,14 +2816,30 @@ export async function handler(req: Request, env: Env, ctx?: HandlerContext): Pro
   }
   const headers = new Headers(res.headers);
   securityHeaders(headers);
-  if (headers.get("content-type")?.startsWith("text/html")) {
-    headers.append("link", '</_fabric>; rel="fabric"');
+  let body: BodyInit | null = res.body;
+  const type = headers.get("content-type") ?? "";
+  const path = new URL(req.url).pathname;
+  if (type.startsWith("text/html")) headers.append("link", '</_fabric>; rel="fabric"');
+  if ((type.startsWith("text/html") && hasMarkdownVersion(path)) || path === "/") {
+    // Both versions share an address, so a cache must keep them apart. The Worker's own edge cache
+    // holds only the HTML.
+    headers.append("vary", "Accept");
+    if (type.startsWith("text/html") && prefersMarkdown(req.headers.get("accept"))) {
+      const html = req.method === "HEAD" ? "" : await res.text();
+      try {
+        body = htmlToMarkdown(html, req.url);
+        headers.set("content-type", "text/markdown; charset=utf-8");
+      } catch (err) {
+        console.error(`[markdown] could not convert ${path}:`, err);
+        body = html;
+      }
+    }
   }
   if (req.method === "HEAD") {
     await res.body?.cancel();
     return new Response(null, { status: res.status, statusText: res.statusText, headers });
   }
-  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+  return new Response(body, { status: res.status, statusText: res.statusText, headers });
 }
 
 export default {

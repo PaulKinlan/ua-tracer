@@ -1,4 +1,5 @@
 // SQL-backed analytical queries, multi-filter trace search, and CSV export for /traces, /reports, and /api/*.
+import { prefersMarkdown } from "./markdown.ts";
 import { publicTraceStats } from "./public-ip.ts";
 import {
   type AgentCategory,
@@ -1977,6 +1978,7 @@ interface RawDriftTraceRow {
   js_ran: number;
   kinds_json: string;
   web_bot_auth_json: string | null;
+  accept: string | null;
 }
 
 function round1(value: number): number {
@@ -2004,7 +2006,8 @@ export async function computeBotDriftWatchlist(
   const [cidrRes, wbaRes] = await Promise.all([
     db
       .prepare(
-        `SELECT id, ts, ua, bot_name, verified_status, js_ran, kinds_json, web_bot_auth_json
+        `SELECT id, ts, ua, bot_name, verified_status, js_ran, kinds_json, web_bot_auth_json,
+                json_extract(headers_json, '$.accept') AS accept
          FROM traces
          WHERE verified_status = 'verified' AND ts >= ? AND ts <= ?
          ORDER BY ts DESC, id ASC
@@ -2014,7 +2017,8 @@ export async function computeBotDriftWatchlist(
       .all<RawDriftTraceRow>(),
     db
       .prepare(
-        `SELECT id, ts, ua, bot_name, verified_status, js_ran, kinds_json, web_bot_auth_json
+        `SELECT id, ts, ua, bot_name, verified_status, js_ran, kinds_json, web_bot_auth_json,
+                json_extract(headers_json, '$.accept') AS accept
          FROM traces
          WHERE web_bot_auth_json IS NOT NULL AND ts >= ? AND ts <= ?
          ORDER BY ts DESC, id ASC
@@ -2042,6 +2046,8 @@ export async function computeBotDriftWatchlist(
     const wba = parseDriftWebBotAuth(row.web_bot_auth_json);
     const isVerified = row.verified_status === "verified" || wba?.verified === true;
     if (!isVerified) continue;
+    // The Markdown page has none of these probes, so such a visit says nothing about drift.
+    if (prefersMarkdown(row.accept)) continue;
 
     const ts = Number(row.ts);
     if (!Number.isFinite(ts) || ts < baselineStart || ts > now) continue;

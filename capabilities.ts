@@ -3,6 +3,7 @@
 // a spoofed UA can't change a verified cell. One `stats_snapshots` row refreshed at most hourly;
 // optional `?add=` columns compare unverified crawlers, social unfurlers, or browsers alongside.
 
+import { prefersMarkdown } from "./markdown.ts";
 import { SCORECARD_BOT_NAMES } from "./robots-scorecard.ts";
 import { readThroughSnapshot } from "./snapshots.ts";
 import {
@@ -506,6 +507,8 @@ export interface CapabilityCell {
   level: SupportLevel;
   pct: number;
   count: number;
+  /** Visits this cell is based on. Absent in snapshots stored before Markdown visits were left out. */
+  samples?: number;
 }
 
 export interface CapabilityBotColumn {
@@ -599,6 +602,21 @@ export function supportLevel(count: number, samples: number, inverted = false): 
           : "yes"
         : "partial";
   return { level, pct, count: n };
+}
+
+/**
+ * One feature's cell for one bot. A visit that got the Markdown page was never offered the HTML page's
+ * features, so it counts only for what the request itself shows.
+ */
+function featureCell(
+  feature: (typeof CAPABILITY_FEATURES)[number],
+  all: readonly FeatureSample[],
+): CapabilityCell {
+  // `harness` is listed with the request's own traits, but main.js reports it.
+  const fromRequest = feature.group === "Transport & Identity" && feature.key !== "harness";
+  const samples = fromRequest ? all : all.filter((s) => !prefersMarkdown(s.headers.accept));
+  const count = samples.filter((s) => feature.test(s)).length;
+  return { ...supportLevel(count, samples.length, feature.inverted), samples: samples.length };
 }
 
 /**
@@ -854,10 +872,7 @@ export async function computeCapabilityMatrix(
   const features = CAPABILITY_FEATURES.map((f) => {
     const cells: Record<string, CapabilityCell> = {};
     for (const bot of bots) {
-      const samples = byFamily.get(bot.familySlug)?.samples ?? [];
-      let count = 0;
-      for (const s of samples) if (f.test(s)) count += 1;
-      cells[bot.familySlug] = supportLevel(count, samples.length, f.inverted);
+      cells[bot.familySlug] = featureCell(f, byFamily.get(bot.familySlug)?.samples ?? []);
     }
     return { key: f.key, group: f.group, label: f.label, description: f.description, cells };
   });
@@ -921,9 +936,7 @@ export async function capabilityMatrix(
     for (const row of features) {
       const def = featureByKey.get(row.key);
       if (!def) continue;
-      let count = 0;
-      for (const s of samples) if (def.test(s)) count += 1;
-      row.cells[colSlug] = supportLevel(count, samples.length, def.inverted);
+      row.cells[colSlug] = featureCell(def, samples);
     }
   }
 
@@ -1173,10 +1186,11 @@ export function capabilityMatrixHtml(
     const cells = m.bots
       .map((b) => {
         const c = f.cells[b.familySlug];
+        const seen = c.samples ?? b.samples;
         const title =
           c.level === "unknown"
-            ? `fewer than ${m.minSamples} traces (${b.samples} seen)`
-            : `${c.count} of ${b.samples} traces (${c.pct}%)`;
+            ? `fewer than ${m.minSamples} traces (${seen} seen)`
+            : `${c.count} of ${seen} traces (${c.pct}%)`;
         const text =
           c.level === "yes" || c.level === "partial"
             ? `<strong>${LEVEL_TEXT[c.level]}</strong><span class="cell-pct">${c.pct}%</span>`

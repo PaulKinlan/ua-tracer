@@ -1986,7 +1986,12 @@ function parseJsonEvidence(raw: string | undefined): Record<string, unknown> | n
 export function traceDetailHtml(
   storedTrace: TraceRecord,
   storedHits: HitRecord[],
-  opts?: { baseline?: TraceBaselineComparison | null; build?: BuildInfo },
+  opts?: {
+    baseline?: TraceBaselineComparison | null;
+    build?: BuildInfo;
+    /** What followed a Markdown visit (markdown-probes.ts). */
+    markdownHtml?: string;
+  },
 ): string {
   const { trace, hits } = publicTrace(storedTrace, storedHits);
   const id = trace.id;
@@ -2444,6 +2449,7 @@ browser&apos;s <code>performance.timeOrigin</code> (<code>t = 0</code> when navi
         }</span> <span class="muted">${escapeHtml(trace.verified.note)}.</span>`
       : `<span class="muted">Not a known bot (no IP-range check applies).</span>`
   }</p>
+${opts?.markdownHtml ?? ""}
 ${capabilityBar}
 ${baselineBanner}
 ${edgeStrip}

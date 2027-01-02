@@ -103,6 +103,7 @@ describe("owner reports", () => {
     expect((await send(REPORT)).status).toBe(403);
     expect((await send(`${PAGE}/platform`)).status).toBe(403);
     expect((await send(`${PAGE}/api-calls`)).status).toBe(403);
+    expect((await send(`${PAGE}/markdown`)).status).toBe(403);
     expect((await send(REPORT, {}, { ACCESS_AUD: undefined })).status).toBe(404);
     const page = await send(`${PAGE}/platform`, { headers: OWNER });
     expect(page.headers.get("cache-control")).toBe("no-store");

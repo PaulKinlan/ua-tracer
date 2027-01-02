@@ -1,6 +1,7 @@
 // Verified-bot capability change detector, Atom XML feed builder, email (Cloudflare Email Sending)
 // and SSRF-safe HMAC-SHA256 webhook subscriptions. Pure Cloudflare Worker code (no node:* imports).
 
+import { prefersMarkdown } from "./markdown.ts";
 import { isSafePublicHttpsUrl } from "./signals.ts";
 import {
   type AssetKind,
@@ -264,6 +265,7 @@ interface RawVerifiedTraceRow {
   js_ran: number;
   kinds_json: string;
   web_bot_auth_json: string | null;
+  accept: string | null;
 }
 
 function parseJsonSafe<T>(raw: string | null | undefined, fallback: T): T {
@@ -281,6 +283,8 @@ function parseSample(row: RawVerifiedTraceRow): VerifiedTraceSample | null {
     : null;
   const isVerified = row.verified_status === "verified" || wba?.verified === true;
   if (!isVerified) return null;
+  // The Markdown page has none of the tracked probes, so such a visit shows no change in behaviour.
+  if (prefersMarkdown(row.accept)) return null;
 
   const family = classifyAgentFamily(row.ua, row.bot_name ?? wba?.agent ?? null);
   if (family.slug === "other" && !row.bot_name) return null;
@@ -312,7 +316,8 @@ async function loadVerifiedTraceSamples(
   const [cidrRes, wbaRes] = await Promise.all([
     db
       .prepare(
-        `SELECT id, ts, ua, bot_name, verified_status, js_ran, kinds_json, web_bot_auth_json
+        `SELECT id, ts, ua, bot_name, verified_status, js_ran, kinds_json, web_bot_auth_json,
+                json_extract(headers_json, '$.accept') AS accept
          FROM traces
          WHERE verified_status = 'verified' AND ts >= ? AND ts <= ?
          ORDER BY ts DESC LIMIT ?`,
@@ -321,7 +326,8 @@ async function loadVerifiedTraceSamples(
       .all<RawVerifiedTraceRow>(),
     db
       .prepare(
-        `SELECT id, ts, ua, bot_name, verified_status, js_ran, kinds_json, web_bot_auth_json
+        `SELECT id, ts, ua, bot_name, verified_status, js_ran, kinds_json, web_bot_auth_json,
+                json_extract(headers_json, '$.accept') AS accept
          FROM traces
          WHERE web_bot_auth_json IS NOT NULL AND ts >= ? AND ts <= ?
          ORDER BY ts DESC LIMIT ?`,

@@ -99,7 +99,7 @@ describe("storage_behaviour", () => {
       testEnv(),
       connInfo(IP),
     );
-    expect(response.status).toBe(200);
+    expect(response.status).toBe(404);
     const records = await recentProbes(testDb(), 10);
     expect(records.length).toBe(1);
     expect(records[0].path).toBe(path.slice(0, MAX_PROBE_PATH_CHARS));

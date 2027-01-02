@@ -1,3 +1,4 @@
+import { DISCOVERY_LINKS, discoveryResponse, isDiscoveryPath } from "./agent-ready.ts";
 import { classifyBot } from "./bot-verification.ts";
 import { capabilityMatrix, capabilityMatrixHtml, parseAddedBotSpecs } from "./capabilities.ts";
 import {
@@ -53,6 +54,7 @@ import {
   workerBody,
 } from "./probes.ts";
 import { hideIp, publicTrace, publicTraceStats } from "./public-ip.ts";
+import { handlePublicMcp, MCP_MAX_BODY_BYTES, MCP_PATH, mcpError } from "./public-mcp.ts";
 import {
   REALTIME_API_TTL_SEC,
   REALTIME_CLIENT_JS,
@@ -209,10 +211,10 @@ export const TRACE_MINT_LIMIT = { limit: 30, periodSec: 60 } as const;
  * The limit is approximate and per Cloudflare location. Without the binding (tests, local dev)
  * nothing is limited, and a limiter failure fails open.
  */
-async function traceMintAllowed(env: Env, key: string): Promise<boolean> {
+async function traceMintAllowed(env: Env, key: string, use = "mint"): Promise<boolean> {
   if (!env.TRACE_RATE_LIMITER) return true;
   try {
-    const { success } = await env.TRACE_RATE_LIMITER.limit({ key: `mint:${key}` });
+    const { success } = await env.TRACE_RATE_LIMITER.limit({ key: `${use}:${key}` });
     return success;
   } catch (err) {
     console.warn(`[ratelimit] limiter unavailable, allowing: ${String(err)}`);
@@ -2355,33 +2357,8 @@ function allowedMethodsFor(path: string): string[] | null {
   if (isMarkdownProbePath(path) || path === markdownPath("/")) return READ_METHODS;
   if (path.startsWith("/data/v1/")) return READ_METHODS;
   if (isFabricPath(path)) return fabricMethodsFor(path);
-  if (wellKnownResponse(path, "") !== null) return READ_METHODS;
-  return null;
-}
-
-function wellKnownResponse(path: string, origin: string): Response | null {
-  const p = path.toLowerCase();
-  const txt = (body: string) =>
-    new Response(body, {
-      headers: noStore({ "content-type": "text/plain; charset=utf-8" }),
-    });
-  if (p === "/robots.txt") {
-    return txt(
-      `User-agent: *\nAllow: /\nDisallow: /r-disallowed/\nSitemap: ${origin}/sitemap.xml\n`,
-    );
-  }
-  if (p === "/llms.txt" || p === "/llms-full.txt") {
-    return txt(llmsTxtBody(origin));
-  }
-  if (
-    p.startsWith("/.well-known/") ||
-    p === "/ai.txt" ||
-    p === "/humans.txt" ||
-    p === "/security.txt" ||
-    p === "/apple-app-site-association"
-  ) {
-    return txt("ua-tracer: this path is tracked but not otherwise served.\n");
-  }
+  if (path === MCP_PATH) return ["POST", "OPTIONS"];
+  if (isDiscoveryPath(path)) return READ_METHODS;
   return null;
 }
 
@@ -2529,6 +2506,10 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
   const allowedMethods = allowedMethodsFor(path);
   if (allowedMethods && (req.method === "OPTIONS" || !allowedMethods.includes(req.method))) {
     const isOptions = req.method === "OPTIONS";
+    // Agents and crawlers that follow a link to the MCP server arrive with a GET.
+    if (path === MCP_PATH && !isOptions) {
+      await afterResponse(ctx, "probe", () => logProbe(env.DB, path, req, ip, ctx?.cf));
+    }
     return new Response(null, {
       status: isOptions ? 204 : 405,
       headers: noStore({ allow: allowedMethods.join(", ") }),
@@ -2742,10 +2723,11 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
     });
   }
 
-  const probeResp = wellKnownResponse(path, origin);
-  if (probeResp) {
+  if (path === MCP_PATH) return await handleMcpRequest(req, env, ctx);
+
+  if (isDiscoveryPath(path)) {
     await afterResponse(ctx, "probe", () => logProbe(env.DB, path, req, ip, ctx?.cf));
-    return probeResp;
+    return await discoveryResponse(req, origin);
   }
 
   // Unknown 404 fallthrough: classify security recon / vulnerability-scanner paths.
@@ -2767,6 +2749,34 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
   }
 
   return new Response("Not found", { status: 404 });
+}
+
+/** The public MCP server (public-mcp.ts). Its tools read this site's own JSON APIs. */
+async function handleMcpRequest(req: Request, env: Env, ctx?: HandlerContext): Promise<Response> {
+  const ip = clientIp(req, ctx);
+  if (!(await traceMintAllowed(env, trustedPeerIp(ctx) ?? ip, "mcp"))) {
+    const res = mcpError(
+      -32600,
+      "Too many requests from this address. Try again in a minute.",
+      429,
+    );
+    res.headers.set("retry-after", String(TRACE_MINT_LIMIT.periodSec));
+    return res;
+  }
+  const api = async (pathAndQuery: string): Promise<unknown> => {
+    try {
+      const res = await routeHandler(new Request(`${CANONICAL_ORIGIN}${pathAndQuery}`), env);
+      return res.status === 404 ? null : await res.json();
+    } catch (err) {
+      // The caller is shown the error's message, so it must not be the database's own.
+      console.error("mcp tool read failed:", err);
+      throw new Error("ua-tracer could not read that just now. Try again shortly.");
+    }
+  };
+  // The part after "#" never comes from the address: it says which method or tool was called.
+  return await handlePublicMcp(req, await readBoundedBody(req, MCP_MAX_BODY_BYTES), api, (label) =>
+    afterResponse(ctx, "probe", () => logProbe(env.DB, `${MCP_PATH}#${label}`, req, ip, ctx?.cf)),
+  );
 }
 
 /** HTML that is converted on request: all of it but the HTML probes and the Fabric pages. */
@@ -2818,6 +2828,11 @@ export async function handler(
   const type = headers.get("content-type") ?? "";
   const path = new URL(req.url).pathname;
   if (type.startsWith("text/html")) headers.append("link", '</_fabric>; rel="fabric"');
+  if (res.ok && /^text\/(html|markdown)/.test(type) && !/^\/(r|r-disallowed|md)\//.test(path)) {
+    headers.append("link", DISCOVERY_LINKS);
+    const markdown = markdownPath(path);
+    if (markdown) headers.append("link", `<${markdown}>; rel="alternate"; type="text/markdown"`);
+  }
   if ((type.startsWith("text/html") && hasMarkdownVersion(path)) || path === "/") {
     // Both versions share an address, so a cache must keep them apart. The Worker's own edge cache
     // holds only the HTML.
@@ -3123,47 +3138,4 @@ async function handleDataset(
   return edgeCached(req, key.endsWith("index.json") ? 3600 : 86400, () =>
     serveDatasetFile(bucket, key),
   );
-}
-
-function llmsTxtBody(origin: string): string {
-  return [
-    "# ua-tracer",
-    "",
-    "See what a user agent downloads, follows, and executes.",
-    "",
-    "## Endpoints & Feeds",
-    `- Home (mint trace): ${origin}/`,
-    `- Traces browser: ${origin}/traces`,
-    `- Analytics reports: ${origin}/reports`,
-    `- Realtime Crawl Observatory: ${origin}/realtime`,
-    `- Realtime Crawl Stream (JSON): ${origin}/api/realtime`,
-    `- Bot Drift Watchlist (JSON): ${origin}/api/drift`,
-    `- Bot Drift Watchlist (Atom 1.0): ${origin}/drift.xml`,
-    `- robots.txt compliance scorecard: ${origin}/robots-scorecard`,
-    `- robots.txt compliance scorecard (JSON): ${origin}/api/robots-scorecard`,
-    `- Can bots use it? (verified bot capability table): ${origin}/capabilities`,
-    `- Bot capability table (JSON): ${origin}/api/capabilities`,
-    `- Bot spoofing alerts: ${origin}/spoofing`,
-    `- Bot spoofing alerts (Atom 1.0): ${origin}/spoofing.xml`,
-    `- Private labelled test links for your own agent: ${origin}/links`,
-    `- Open dataset (daily NDJSON, anonymised): ${origin}/dataset`,
-    `- Open dataset index (JSON): ${origin}/data/v1/index.json`,
-    `- Verified Bot Capability Changes: ${origin}/changes`,
-    `- Verified Bot Capability Changes (Atom 1.0): ${origin}/changes.xml`,
-    `- Capability Changes JSON API: ${origin}/api/changes`,
-    `- Corpus Stats JSON API: ${origin}/api/stats`,
-    `- Traces JSON/CSV API: ${origin}/api/traces`,
-    "",
-    "## Source, suggestions and questions",
-    `- Read this site's code, suggest a change or ask a question (no account needed): ${origin}/_fabric`,
-    "- That address follows the Fabric protocol: https://fabric.stevekrouse.com/protocol",
-    "",
-    "## Web Platform Observatory",
-    "- ChromeStatusLite: https://chromestatuslite.com",
-    "- Time to Stable: https://timetostable.com",
-    "- iwanttouse.com: https://iwanttouse.com",
-    "- gendn: https://gendn.dev",
-    "- Chrome Platform Showcase: https://chrome-platform-showcase.com",
-    "",
-  ].join("\n");
 }

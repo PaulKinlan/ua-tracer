@@ -59,6 +59,7 @@ FAST_SUITES=(
   tests/platform_apis_test.ts
   tests/api_calls_test.ts
   tests/markdown_test.ts
+  tests/agent_ready_test.ts
 )
 
 # Real-browser suite (headless Chrome over a loopback bridge).
@@ -170,6 +171,12 @@ map_one() {
       ;;
     fabric.ts | fabric-*.ts | tools/fabric-build.mjs)
       printf '%s\n' tests/fabric_test.ts tests/http_test.ts
+      ;;
+    agent-ready.ts | public-mcp.ts)
+      printf '%s\n' \
+        tests/agent_ready_test.ts \
+        tests/fabric_test.ts \
+        tests/http_test.ts
       ;;
     platform-apis.ts)
       printf '%s\n' tests/platform_apis_test.ts tests/fabric_test.ts tests/unit_probes_test.ts tests/http_test.ts

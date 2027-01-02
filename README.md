@@ -129,8 +129,9 @@ hourly cron also sweeps existing traces automatically in resumable 10,000-row ba
 ## Unsolicited & security recon probes
 
 - **Well-known / agent files** (`/robots.txt`, `/sitemap.xml`, `/llms.txt`, `/llms-full.txt`,
-  `/.well-known/*`, `/ai.txt`, `/security.txt`, `/humans.txt`, `/favicon.ico`) are served and
-  recorded in `probes` (`7`-day TTL, visible at `/traces#unsolicited`).
+  `/openapi.json`, `/.well-known/*`, `/ai.txt`, `/security.txt`, `/humans.txt`, `/favicon.ico`) are
+  recorded in `probes` (`7`-day TTL, visible at `/traces#unsolicited`), whether the file exists or the
+  answer is a 404.
 - **Security & recon sensor (`/traces#security`, `/api/security-probes`)**: unknown 404 requests
   matching scanner patterns (`secrets`, `cms-exploit`, `admin-debug`, `injection-traversal`,
   `backup-archive`, `cloud-metadata`) are answered with a plain `404` and logged into
@@ -187,6 +188,22 @@ are masked. A request from another address on a verified bot's trace is hidden t
   - `/api/robots-scorecard` — the robots.txt compliance scorecard as JSON.
   - `/api/security-probes` — recon probe summary + recent deduplicated scanner buckets.
   - `/api/health` — `{ ok, ts, build, repair }` (`CF_VERSION_METADATA.id` + cron health).
+
+## For agents
+
+Each of these is also a test: `/traces#unsolicited` shows who asked for it.
+
+- **`/llms.txt`** and **`/llms-full.txt`**: a short index, and a full reference of every API, tool,
+  agent and resource kind.
+- **`/openapi.json`**: every public JSON API (OpenAPI 3.1), listed in `/.well-known/api-catalog`
+  (RFC 9727).
+- **`/mcp`**: a read-only MCP server over those APIs, with no sign-in. Its server card is at
+  `/mcp/server-card`, listed in `/.well-known/ai-catalog.json`. Calls are recorded as `/mcp#` and the
+  method or tool.
+- **`/.well-known/agent-skills/index.json`**: the `test-your-agent` skill, which shows an agent how to
+  measure what another agent does here.
+- **`robots.txt`** has a Content Signals line that allows search, AI answers and AI training.
+- Every page has a `Link` header that points to these files.
 
 ## Fabric: read the code, suggest a change, ask a question
 

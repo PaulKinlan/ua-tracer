@@ -102,6 +102,7 @@ describe("owner reports", () => {
   test("need the Cloudflare Access sign-in, and do not exist without its settings", async () => {
     expect((await send(REPORT)).status).toBe(403);
     expect((await send(`${PAGE}/platform`)).status).toBe(403);
+    expect((await send(`${PAGE}/api-calls`)).status).toBe(403);
     expect((await send(REPORT, {}, { ACCESS_AUD: undefined })).status).toBe(404);
     const page = await send(`${PAGE}/platform`, { headers: OWNER });
     expect(page.headers.get("cache-control")).toBe("no-store");
@@ -113,6 +114,8 @@ describe("owner reports", () => {
       expect(await res.json()).toMatchObject({ traces: 0, agents: [] });
       const platform = await send(`${PAGE}/platform?format=json`, { headers });
       expect(await platform.json()).toMatchObject({ days: 30, columns: [], truncated: false });
+      const calls = await send(`${PAGE}/api-calls?format=json`, { headers });
+      expect(await calls.json()).toMatchObject({ days: 30, agents: [], truncated: false });
     }
   });
 });

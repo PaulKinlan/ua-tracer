@@ -1981,7 +1981,8 @@ describe("reports", () => {
 
   describe("can bots use it? capability table", () => {
     const DAY = 24 * 60 * 60 * 1000;
-    const now = Date.UTC(2026, 11, 1, 12, 0, 0);
+    // The routes use the real clock and count 30 days back, so a fixed date would expire.
+    const now = Date.now();
 
     async function seed(
       id: string,

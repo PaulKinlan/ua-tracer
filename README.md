@@ -68,6 +68,16 @@ out canvas, WebGL and audio output, fonts, screen size, languages and hardware. 
 day and browser version with no address or time; a trace id is kept only beside a definite automation
 sign. These results are not public yet either: the owner reads them at `/_fabric/admin/platform`.
 
+**Page API calls.** Once `main.js` has done its own work, it wraps about 30 page APIs to see which ones
+other scripts call: WebMCP (`getTools()`, `executeTool()`, `registerTool()`), reading the page (`innerText`,
+`querySelectorAll("*")`), finding what can be clicked (`getComputedStyle()`, `elementFromPoint()`) and acting
+(`click()`, `dispatchEvent()`, setting a field). It also counts events made by a script rather than by a
+person, and notes when one of the page's two WebMCP tools runs. It keeps names, rounded counts and the order
+of first use, never arguments, values or text, and sends one request per visit, or none if nothing was
+called. It cannot see extension content scripts, accessibility tree reads, screenshots, or a built-in agent
+that only lists the tools. Results are counted per day and browser version with no address or time; a trace
+id is kept only when one of our WebMCP tools ran. The owner reads them at `/_fabric/admin/api-calls`.
+
 **Third-party fetches.** The homepage also references a second site: this Worker's own `workers.dev`
 address, which browsers treat as cross-site from `uatracer.com`. It serves an image, a stylesheet (with
 a font and a background image), a script, a `fetch()` target, a beacon and an iframe with an image.

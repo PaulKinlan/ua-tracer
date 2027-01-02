@@ -359,7 +359,7 @@ describe("public MCP server", () => {
   test("an agent with too few verified visits is reported as such, not compared", async () => {
     for (const [bot, count] of [
       ["Googlebot", 2],
-      ["bingbot", 3],
+      ["Bingbot", 3],
     ] as const) {
       for (let i = 0; i < count; i++) {
         const visit = {

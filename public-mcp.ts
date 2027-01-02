@@ -9,7 +9,11 @@ import type { McpTool } from "./fabric-mcp.ts";
 import { KNOWN_AGENT_FAMILIES, resolveAgentFamilyBySlug } from "./storage.ts";
 
 export const MCP_PATH = "/mcp";
-export const MCP_SERVER_INFO = { name: "ua-tracer", title: "ua-tracer", version: "1.0.0" } as const;
+export const MCP_SERVER_INFO = {
+  name: "com.uatracer/ua-tracer",
+  title: "ua-tracer",
+  version: "1.0.0",
+} as const;
 export const MCP_MODERN_VERSION = "2026-07-28";
 export const MCP_LEGACY_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"] as const;
 export const MCP_VERSIONS: readonly string[] = [MCP_MODERN_VERSION, ...MCP_LEGACY_VERSIONS];
@@ -133,7 +137,9 @@ export function publicMcpTools(api: PublicApi): McpTool[] {
         }
         const wanted = (args.agents as unknown[] | undefined)?.slice(0, 10).map(agentSlug);
         const m = found((await api("/api/capabilities")) as MatrixJson | null, "No data yet.");
-        const bots = m.bots.filter((b) => !wanted?.length || wanted.includes(b.familySlug));
+        const bots = m.bots.filter(
+          (b) => b.samples >= m.minSamples && (!wanted?.length || wanted.includes(b.familySlug)),
+        );
         return {
           generatedAt: m.generatedAt,
           windowDays: m.windowDays,

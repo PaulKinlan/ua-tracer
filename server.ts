@@ -1,4 +1,10 @@
-import { DISCOVERY_LINKS, discoveryResponse, isDiscoveryPath } from "./agent-ready.ts";
+import {
+  DISCOVERY_LINKS,
+  DISCOVERY_PREFLIGHT,
+  discoveryResponse,
+  isDiscoveryPath,
+} from "./agent-ready.ts";
+import { recordApiCalls } from "./api-calls.ts";
 import { classifyBot } from "./bot-verification.ts";
 import { capabilityMatrix, capabilityMatrixHtml, parseAddedBotSpecs } from "./capabilities.ts";
 import {
@@ -15,7 +21,6 @@ import {
 import { handleScheduledRepair, repairHealth } from "./crons.ts";
 import { dataPathToKey, datasetPageHtml, readDatasetIndex, serveDatasetFile } from "./dataset.ts";
 import { type FabricEnv, fabricMethodsFor, handleFabric, isFabricPath } from "./fabric.ts";
-import { recordApiCalls } from "./api-calls.ts";
 import { htmlToMarkdown, markdownPath, pageForMarkdownPath, prefersMarkdown } from "./markdown.ts";
 import {
   handleMarkdownProbe,
@@ -2511,7 +2516,10 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
     }
     return new Response(null, {
       status: isOptions ? 204 : 405,
-      headers: noStore({ allow: allowedMethods.join(", ") }),
+      headers: noStore({
+        allow: allowedMethods.join(", "),
+        ...(isOptions && isDiscoveryPath(path) ? DISCOVERY_PREFLIGHT : {}),
+      }),
     });
   }
 

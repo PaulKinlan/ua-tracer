@@ -6,7 +6,7 @@ import { beforeEach, describe, expect, test } from "vitest";
 import { API_OPERATIONS, DISCOVERY_PATHS } from "../agent-ready.ts";
 import { MCP_VERSIONS } from "../public-mcp.ts";
 import { type Env, handler } from "../server.ts";
-import { recentProbes } from "../storage.ts";
+import { recentProbes, seedTrace } from "../storage.ts";
 import { clearDb, connInfo, countTable, req, testDb, testEnv, withClosedDb } from "./testenv.ts";
 
 const ORIGIN = "https://uatracer.com";
@@ -104,6 +104,14 @@ describe("discovery files", () => {
     const etag = card.headers.get("etag") ?? "";
     const again = await send("/mcp/server-card", { headers: { "if-none-match": etag } });
     expect(again.status).toBe(304);
+
+    // A browser on another site asks before it sends If-None-Match. /mcp stays closed to them.
+    const preflight = await send("/mcp/server-card", { method: "OPTIONS" });
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers.get("access-control-allow-origin")).toBe("*");
+    expect(preflight.headers.get("access-control-allow-headers")).toContain("If-None-Match");
+    const closed = await send("/mcp", { method: "OPTIONS" });
+    expect(closed.headers.get("access-control-allow-origin")).toBeNull();
   });
 
   test("the skill matches its digest and only names addresses and kinds that exist", async () => {
@@ -139,6 +147,18 @@ describe("discovery files", () => {
       "{id}": traces[0].id,
       "{viewToken}": link.apiUrl.split("/").pop() ?? "",
     };
+    const posts = API_OPERATIONS.filter((op) => op.method === "post").map((op) => op.path);
+    expect(posts.sort()).toEqual(["/api/subscriptions", "/api/test-links"]);
+    const subscribe = doc.paths["/api/subscriptions"].post;
+    const schema = subscribe.requestBody.content["application/json"].schema;
+    expect(schema.required).toEqual(["channel", "target"]);
+    const refused = await send("/api/subscriptions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: '{"channel":"fax","target":"x"}',
+    });
+    expect(Object.keys(subscribe.responses)).toContain(String(refused.status));
+
     for (const op of API_OPERATIONS) {
       expect(doc.paths[op.path][op.method].operationId).toBe(op.id);
       for (const name of op.path.match(/\{\w+\}/g) ?? []) {
@@ -224,7 +244,7 @@ describe("public MCP server", () => {
     ).json()) as Rpc;
     expect(init.result).toMatchObject({
       protocolVersion: "2025-06-18",
-      serverInfo: { name: "ua-tracer" },
+      serverInfo: { name: "com.uatracer/ua-tracer" },
     });
     const unknown = (await (
       await legacy("initialize", { protocolVersion: "1999-01-01" })
@@ -249,7 +269,7 @@ describe("public MCP server", () => {
       resultType: "complete",
       supportedVersions: MCP_VERSIONS,
       cacheScope: "public",
-      _meta: { [`${META}serverInfo`]: { name: "ua-tracer" } },
+      _meta: { [`${META}serverInfo`]: { name: "com.uatracer/ua-tracer" } },
     });
     const res = await modern("tools/call", { name: "list_agents", arguments: {} });
     expect(res.status).toBe(200);
@@ -334,6 +354,32 @@ describe("public MCP server", () => {
     expect(JSON.stringify([trace, agent])).not.toContain(IP);
     expect(trace.trace).not.toHaveProperty("secret");
     expect(await countTable("traces")).toBe(before);
+  });
+
+  test("an agent with too few verified visits is reported as such, not compared", async () => {
+    for (const [bot, count] of [
+      ["Googlebot", 2],
+      ["bingbot", 3],
+    ] as const) {
+      for (let i = 0; i < count; i++) {
+        const visit = {
+          id: `${bot}-${i}`,
+          ts: Date.now() - i * 1000,
+          ua: `Mozilla/5.0 (compatible; ${bot}/2.1)`,
+          ip: "66.249.66.1",
+        };
+        const verified = { bot, status: "verified" as const, note: "ok" };
+        await seedTrace(
+          testDb(),
+          { ...visit, ipSource: "peer", method: "GET", headers: {}, verified },
+          { ...visit, assetCount: 1, jsRan: false, kinds: ["css"] },
+        );
+      }
+    }
+    expect(await call("compare_capabilities", { agents: ["googlebot", "bingbot"] })).toMatchObject({
+      agents: [{ slug: "bingbot", visits: 3 }],
+      notEnoughVerifiedVisits: ["googlebot"],
+    });
   });
 
   test("a tool's problem is explained, and a database error is not passed on", async () => {

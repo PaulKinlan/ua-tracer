@@ -106,6 +106,9 @@ interface ApiOperation {
   /** Top-level members of the JSON answer. */
   returns: Record<string, string>;
   notFound?: string;
+  /** For a POST: its JSON body, and the status codes it answers with. */
+  body?: { properties: Record<string, Record<string, unknown>>; required: string[] };
+  responses?: Record<string, string>;
 }
 
 /** Every public JSON API. `/openapi.json` and `/llms-full.txt` are both written from this list. */
@@ -278,6 +281,15 @@ export const API_OPERATIONS: readonly ApiOperation[] = [
     summary: "Create a private link that groups your own agent's visits",
     description:
       "The link and its results expire after 30 days. The visits themselves are also listed publicly, like any other.",
+    body: {
+      properties: { label: { type: "string", description: "A name for the test" } },
+      required: ["label"],
+    },
+    responses: {
+      "201": "Created",
+      "400": "The label or body is not valid",
+      "429": "Too many links from this address in the last hour",
+    },
     returns: {
       visitUrl: "The address to give your agent",
       resultsUrl: "A private page with its visits",
@@ -293,6 +305,48 @@ export const API_OPERATIONS: readonly ApiOperation[] = [
     params: [inPath("viewToken", "The last part of `apiUrl` from createTestLink.")],
     returns: { label: "The link's label", traces: "Its visits, newest first" },
     notFound: "The link is unknown or has expired",
+  },
+  {
+    method: "post",
+    path: "/api/subscriptions",
+    id: "createSubscription",
+    summary: "Get capability changes by email or webhook",
+    description:
+      "An email subscription starts only after its owner opens the link sent to them. A webhook must answer a test request with a 2xx first. Subscribe only an address or webhook that you or your user own.",
+    body: {
+      properties: {
+        channel: { type: "string", enum: ["email", "webhook"], description: "How to send them" },
+        target: { type: "string", description: "The email address, or the webhook's https URL" },
+        botFilter: {
+          type: "array",
+          items: { type: "string" },
+          description: "Agent slugs to hear about. Leave out for all.",
+        },
+        topics: {
+          type: "array",
+          items: { type: "string", enum: ["changes", "spoofing"] },
+          description: "Add `spoofing` for spoofing alerts too. Changes are always included.",
+        },
+      },
+      required: ["channel", "target"],
+    },
+    responses: {
+      "201": "The webhook is active",
+      "202": "The email has been sent, and waits for its owner to confirm",
+      "400": "A value is not valid, or the webhook did not accept the test request",
+      "409": "This webhook is already subscribed",
+      "413": "The body is over 8 KiB",
+      "429": "Too many subscriptions from this address",
+      "502": "The email could not be sent",
+      "503": "Subscriptions are not available right now",
+    },
+    returns: {
+      ok: "Whether it worked",
+      status: "`active` for a webhook, `pending` for an email address",
+      message: "What happened, or what to do next",
+      signingSecret: "Webhooks only: the key that signs each delivery",
+      unsubscribeUrl: "Webhooks only: the link that ends the subscription",
+    },
   },
   {
     method: "get",
@@ -332,36 +386,29 @@ export function openApiDocument() {
         summary: op.summary,
         ...(op.description ? { description: op.description } : {}),
         ...(op.params ? { parameters: op.params } : {}),
-        ...(op.method === "post"
+        ...(op.body
           ? {
               requestBody: {
                 required: true,
-                content: {
-                  "application/json": {
-                    schema: {
-                      type: "object",
-                      properties: { label: { type: "string", description: "A name for the test" } },
-                      required: ["label"],
-                    },
-                  },
-                },
+                content: { "application/json": { schema: { type: "object", ...op.body } } },
               },
             }
           : {}),
         responses: {
-          [op.method === "post" ? "201" : "200"]: {
-            description: op.method === "post" ? "Created" : "OK",
-            content: {
-              "application/json": { schema },
-              ...(csv ? { "text/csv": { schema: { type: "string" } } } : {}),
-            },
-          },
-          ...(op.method === "post"
-            ? {
-                "400": { description: "The label or body is not valid" },
-                "429": { description: "Too many links from this address in the last hour" },
-              }
-            : {}),
+          ...Object.fromEntries(
+            Object.entries(op.responses ?? { "200": "OK" }).map(([code, description]) => [
+              code,
+              code.startsWith("2")
+                ? {
+                    description,
+                    content: {
+                      "application/json": { schema },
+                      ...(csv ? { "text/csv": { schema: { type: "string" } } } : {}),
+                    },
+                  }
+                : { description },
+            ]),
+          ),
           ...(op.notFound ? { "404": { description: op.notFound } } : {}),
         },
       },
@@ -436,7 +483,7 @@ function aiCatalog() {
 function serverCard() {
   return {
     $schema: "https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json",
-    name: "com.uatracer/ua-tracer",
+    name: MCP_SERVER_INFO.name,
     title: MCP_SERVER_INFO.title,
     version: MCP_SERVER_INFO.version,
     description: MCP_DESCRIPTION,
@@ -637,7 +684,10 @@ function llmsFullTxt(origin: string): string {
       const choices = Array.isArray(p.schema.enum) ? ` One of: ${p.schema.enum.join(", ")}.` : "";
       return `- \`${p.name}\`${p.required ? " (required)" : ""}: ${p.description}${choices}`;
     }),
-    ...(op.method === "post" ? ['- JSON body: `{"label": "a name for the test"}`'] : []),
+    ...Object.entries(op.body?.properties ?? {}).map(
+      ([name, field]) =>
+        `- JSON body \`${name}\`${op.body?.required.includes(name) ? " (required)" : ""}: ${field.description}`,
+    ),
     ...Object.entries(op.returns).map(([name, text]) => `- returns \`${name}\`: ${text}`),
     "",
   ]);
@@ -731,6 +781,13 @@ async function discoveryFile(
   }
   return null;
 }
+
+/** Lets a script on any site send `If-None-Match`, which a browser asks about first. */
+export const DISCOVERY_PREFLIGHT = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-methods": "GET",
+  "access-control-allow-headers": "Content-Type, If-None-Match",
+};
 
 /** The answer for a path `isDiscoveryPath` accepts: the file, or a 404 when there is none. */
 export async function discoveryResponse(req: Request, origin: string): Promise<Response> {

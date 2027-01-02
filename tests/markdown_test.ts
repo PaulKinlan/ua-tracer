@@ -2,7 +2,7 @@
 // about the client that fetched one.
 
 import { beforeEach, describe, expect, test } from "vitest";
-import { CAPABILITY_MIN_SAMPLES, computeCapabilityMatrix } from "../capabilities.ts";
+import { CAPABILITY_MIN_SAMPLES, capabilityMatrix, capabilityMatrixHtml } from "../capabilities.ts";
 import { htmlToMarkdown, markdownPath, pageForMarkdownPath, prefersMarkdown } from "../markdown.ts";
 import {
   MARKDOWN_SITE_PAGES,
@@ -54,6 +54,9 @@ describe("who gets Markdown", () => {
     ["text/html;q=0.7, text/markdown", true],
     ["text/html, application/xml, text/plain, text/markdown", false],
     ["text/html,application/xml;q=0.9,text/markdown;q=0.7,*/*;q=0.5", false],
+    ["text/markdown, */*", true],
+    ["text/markdown;q=0.1, */*;q=1", false],
+    ["text/markdown;q=0.5, text/*;q=0.4, */*;q=1", true],
     ["text/markdown;q=0", false],
     ["text/markdown;q=abc", false],
     ["*/*", false],
@@ -173,6 +176,18 @@ describe("pages", () => {
     const home = await (await send("/", { accept: "text/html" })).text();
     const [link] = /\/r\/[^"]+\/html-link\.html/.exec(home) ?? [];
     expect((await send(link ?? "")).headers.get("content-type")).toContain("text/html");
+  });
+
+  test("the redirect to the canonical host keeps .md addresses and visit tags", async () => {
+    for (const path of ["/about.md", "/about?md_visit=a.b"]) {
+      const res = await handler(
+        new Request(`https://ua-tracer.example.workers.dev${path}`),
+        testEnv(),
+        connInfo(IP),
+      );
+      expect(res.status).toBe(301);
+      expect(res.headers.get("location")).toBe(`https://uatracer.com${path}`);
+    }
   });
 
   test("/index.md lists the pages without minting a trace", async () => {
@@ -313,14 +328,34 @@ describe("results", () => {
     await testDb()
       .prepare(
         `UPDATE traces SET ua = 'GPTBot/1.2', bot_name = 'GPTBot', verified_status = 'verified',
-           kinds_json = CASE WHEN headers_json LIKE '%text/markdown%' THEN '[]' ELSE '["css"]' END`,
+           kinds_json = CASE WHEN headers_json LIKE '%text/markdown%' THEN '[]' ELSE '["css","harness"]' END`,
       )
       .run();
-    const matrix = await computeCapabilityMatrix(testDb());
-    const cell = (key: string) =>
-      Object.values(matrix.features.find((f) => f.key === key)?.cells ?? {})[0];
+    const matrix = await capabilityMatrix(testDb(), {
+      add: [{ kind: "ua", query: "GPTBot", label: "Added", token: "GPTBot" }],
+    });
+    const cells = (key: string) =>
+      Object.values(matrix.features.find((f) => f.key === key)?.cells ?? {});
+    const cell = (key: string) => cells(key)[0];
+    expect(cells("css")).toHaveLength(2);
+    for (const c of [...cells("css"), ...cells("harness")]) {
+      expect(c).toMatchObject({ pct: 100, samples: CAPABILITY_MIN_SAMPLES });
+    }
+    expect(capabilityMatrixHtml(matrix)).toContain("3 of 3 traces (100%)");
     expect(cell("css")).toMatchObject({ count: CAPABILITY_MIN_SAMPLES, pct: 100 });
     expect(cell("accept-markdown")).toMatchObject({ count: CAPABILITY_MIN_SAMPLES, pct: 50 });
+  });
+
+  test("the owner's report reads its period through an index", async () => {
+    await visit();
+    const { results } = await testDb()
+      .prepare(
+        "EXPLAIN QUERY PLAN SELECT trace_id FROM markdown_hits WHERE kind = 'served' AND ts >= 0 ORDER BY ts DESC LIMIT 5",
+      )
+      .all<{ detail: string }>();
+    const plan = results.map((r) => r.detail).join("\n");
+    expect(plan).toContain("idx_markdown_hits_kind_ts");
+    expect(plan).not.toContain("TEMP B-TREE");
   });
 
   test("the homepage text has no address but its own", () => {

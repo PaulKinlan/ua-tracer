@@ -2483,6 +2483,9 @@ function cacheVersionFor(build: BuildInfo): string | undefined {
   return build.commit ?? build.versionId ?? undefined;
 }
 
+const isRedirectedHost = (hostname: string) =>
+  /\.(?:workers\.dev|deno\.net|deno\.dev)$/.test(hostname);
+
 async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promise<Response> {
   const url = new URL(req.url);
   const path = url.pathname;
@@ -2514,11 +2517,7 @@ async function routeHandler(req: Request, env: Env, ctx?: HandlerContext): Promi
   }
 
   // Canonical-domain redirect: workers.dev and legacy deno deploy hosts redirect to uatracer.com.
-  if (
-    url.hostname.endsWith(".workers.dev") ||
-    url.hostname.endsWith(".deno.net") ||
-    url.hostname.endsWith(".deno.dev")
-  ) {
+  if (isRedirectedHost(url.hostname)) {
     return new Response(null, {
       status: 301,
       headers: { location: `${CANONICAL_ORIGIN}${path}${url.search}` },
@@ -2799,11 +2798,14 @@ export async function handler(
       background: (task) => afterResponse(ctx, "third-party", task),
     });
     if (thirdParty) return thirdParty;
-    req = await takeVisitTag(req, env.DB, {
-      ip: clientIp(req, ctx),
-      background: (task) => afterResponse(ctx, "markdown", task),
-    });
-    req = fromMarkdownPath(req);
+    // A redirect to the canonical host must carry the address as it was asked for.
+    if (!isRedirectedHost(new URL(req.url).hostname)) {
+      req = await takeVisitTag(req, env.DB, {
+        ip: clientIp(req, ctx),
+        background: (task) => afterResponse(ctx, "markdown", task),
+      });
+      req = fromMarkdownPath(req);
+    }
     res = await routeHandler(req, env, ctx);
   } catch (err) {
     console.error("routeHandler threw:", err);

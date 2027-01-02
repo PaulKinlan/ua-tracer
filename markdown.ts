@@ -29,7 +29,11 @@ export function prefersMarkdown(accept: string | null | undefined): boolean {
   const markdown = ranges.find((r) => r.type === "text/markdown");
   if (!markdown || markdown.q <= 0) return false;
   const html = ranges.find((r) => r.type === "text/html");
-  if (!html) return true;
+  if (!html) {
+    // A wildcard covers HTML too, but at the same weight the type named outright wins.
+    const any = ranges.find((r) => r.type === "text/*") ?? ranges.find((r) => r.type === "*/*");
+    return markdown.q >= (any?.q ?? 0);
+  }
   return markdown.q > html.q || (markdown.q === html.q && markdown.index < html.index);
 }
 

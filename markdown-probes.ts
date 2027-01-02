@@ -97,12 +97,15 @@ const SCHEMA_SQL = `CREATE TABLE IF NOT EXISTS markdown_hits (
   wants_markdown INTEGER,
   PRIMARY KEY (trace_id, kind)
 ) WITHOUT ROWID`;
+/** Lets the owner's report read only the visits in its period. */
+const INDEX_SQL =
+  "CREATE INDEX IF NOT EXISTS idx_markdown_hits_kind_ts ON markdown_hits (kind, ts DESC)";
 
 let schemaEnsured = false;
 
 async function ensureSchema(db: D1Database): Promise<void> {
   if (schemaEnsured) return;
-  await db.prepare(SCHEMA_SQL).run();
+  await db.batch([db.prepare(SCHEMA_SQL), db.prepare(INDEX_SQL)]);
   schemaEnsured = true;
 }
 

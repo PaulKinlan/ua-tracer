@@ -3,6 +3,7 @@
 import { runInNewContext } from "node:vm";
 import { beforeEach, describe, expect, test } from "vitest";
 import {
+  API_CALL_FIRST_DAY,
   API_CALL_GROUPS,
   API_CALL_HOOKS,
   API_CALL_MAX_AGE_MS,
@@ -280,6 +281,17 @@ describe("the report", () => {
     expect(html).toContain("100 to 999 times");
     expect(html).toContain("innerText read, then click(). Visits: 2");
     expect(html).toContain('href="/trace/tool"');
+  });
+
+  test("visits on days without calls count in the total, and visits before the shims do not", async () => {
+    const db = testDb();
+    const day = (n: number) => Date.parse(API_CALL_FIRST_DAY) + n * 86_400_000;
+    const all = JSON.stringify({ apis: "1".repeat(PLATFORM_APIS.length), signals: [] });
+    for (const n of [-1, 0, 1, 2]) {
+      await recordPlatformAnswers(db, trace({ ts: day(n) }), all, day(n));
+    }
+    await recordApiCalls(db, trace({ ts: day(2) }), answers(["click", 1]), day(2));
+    expect((await apiCallReport(db, day(2))).agents).toMatchObject([{ visits: 1, scripted: 3 }]);
   });
 
   test("old days are left out", async () => {

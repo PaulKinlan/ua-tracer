@@ -10,3 +10,4 @@ CREATE TABLE IF NOT EXISTS markdown_hits (
   wants_markdown INTEGER,
   PRIMARY KEY (trace_id, kind)
 ) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_markdown_hits_kind_ts ON markdown_hits (kind, ts DESC);

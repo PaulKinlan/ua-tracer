@@ -459,6 +459,8 @@ export async function recordApiCalls(
 }
 
 export const API_CALL_REPORT_DAYS = 30;
+/** The day these counts began. Visits before it ran the page's script without the shims. */
+export const API_CALL_FIRST_DAY = "2027-01-02";
 /** Most rows one view of the report reads, newest days first. */
 export const API_CALL_REPORT_MAX_ROWS = 20_000;
 /** Most call orders shown per agent. */
@@ -534,13 +536,16 @@ export async function apiCallReport(db: D1Database, now = Date.now()): Promise<A
     agent.byOrder.set(order, (agent.byOrder.get(order) ?? 0) + visits);
   }
 
-  // The platform check answers on every visit that runs the script, so it supplies the total.
+  // The platform check answers on every visit that runs the script, so it supplies the total. It
+  // covers days on which nothing was called too, unless this read stopped short of them.
+  const truncated = results.length === API_CALL_REPORT_MAX_ROWS;
+  const from = truncated ? results[results.length - 1].day : since;
   const totals = await db
     .prepare(
       `SELECT agent, verified, SUM(visits) AS visits FROM platform_profiles
        WHERE day >= ? GROUP BY agent, verified`,
     )
-    .bind(results[results.length - 1].day)
+    .bind(from > API_CALL_FIRST_DAY ? from : API_CALL_FIRST_DAY)
     .all<{ agent: string; verified: string; visits: number }>();
   for (const row of totals.results) {
     const agent = agents.get(JSON.stringify([row.agent, row.verified]));
@@ -557,7 +562,7 @@ export async function apiCallReport(db: D1Database, now = Date.now()): Promise<A
           .map(([order, visits]) => ({ calls: order.split(","), visits })),
       }))
       .sort((a, b) => b.visits - a.visits),
-    truncated: results.length === API_CALL_REPORT_MAX_ROWS,
+    truncated,
   };
 }
 

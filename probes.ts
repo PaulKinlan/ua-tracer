@@ -1,3 +1,4 @@
+import { API_CALL_HOOKS, apiCallScript, DECOY_FORM, DECOY_TOOL } from "./api-calls.ts";
 import { platformScript } from "./platform-apis.ts";
 import type { AssetKind } from "./storage.ts";
 
@@ -378,6 +379,8 @@ export function jsBody(id: string, secret?: string): string {
   const base = assetBase(id, secret);
   return `// ua-tracer probe script for trace ${id}
 (function () {
+  ${API_CALL_HOOKS}
+
   try {
     // (a) Prove classic JS executed: beacon a unique gif.
     new Image().src = ${JSON.stringify(`${base}/js-ran.gif`)} + "?t=" + Date.now();
@@ -578,6 +581,7 @@ export function jsBody(id: string, secret?: string): string {
         },
         annotations: { readOnlyHint: false },
         execute: function (args) {
+          noteApiCall(${JSON.stringify(DECOY_TOOL)});
           var body = JSON.stringify({ source: "webmcp-imperative", args: args || {} });
           return fetch(${JSON.stringify(`${base}/webmcp-tool`)}, {
             method: "POST",
@@ -601,8 +605,9 @@ export function jsBody(id: string, secret?: string): string {
       agentForm.addEventListener("pointermove", function () { hadPointer = true; }, { passive: true });
       agentForm.addEventListener("keydown", function () { hadKeydown = true; if (!firstInputTs) firstInputTs = Date.now(); }, { passive: true });
       agentForm.addEventListener("input", function () { if (!firstInputTs) firstInputTs = Date.now(); }, { passive: true });
-      agentForm.addEventListener("submit", function (ev) {
+      agentForm.addEventListener("submit", function (ev) { withoutNoting(function () {
         try {
+          if (ev && ev.agentInvoked) noteApiCall(${JSON.stringify(DECOY_FORM)});
           var setVal = function (n, v) {
             var el = agentForm.querySelector('input[name="' + n + '"]');
             if (el) el.value = String(v);
@@ -613,7 +618,7 @@ export function jsBody(id: string, secret?: string): string {
           setVal("had_keydown", hadKeydown ? "1" : "0");
           setVal("fill_ms", firstInputTs ? Math.max(0, Date.now() - firstInputTs) : 0);
         } catch (_e) {}
-      });
+      }); });
     }
   } catch (_e) {}
 
@@ -685,6 +690,8 @@ export function jsBody(id: string, secret?: string): string {
   } else {
     window.addEventListener("load", function () { setTimeout(send, 600); });
   }
+
+  ${apiCallScript(`${base}/api-calls`)}
 })();
 `;
 }

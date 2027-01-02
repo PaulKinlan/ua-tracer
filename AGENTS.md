@@ -15,7 +15,7 @@ Live at uatracer.com, **Cloudflare Workers + Cloudflare D1** (`wrangler.jsonc`).
 The **entrypoint is `server.ts`** (exported `handler` + Cloudflare Worker `default` export with
 `fetch` and `scheduled`). All runtime Worker modules (`server.ts`, `storage.ts`,
 `bot-verification.ts`, `public-ip.ts`, `signals.ts`, `probes.ts`, `security-probes.ts`, `reports.ts`, `snapshots.ts`, `robots-scorecard.ts`, `capabilities.ts`, `realtime.ts`, `views.ts`,
-`crons.ts`, `changes.ts`, `spoof-alerts.ts`, `test-links.ts`, `rdns.ts`, `dataset.ts`, `fabric.ts`, `fabric-admin.ts`, `fabric-access.ts`, `fabric-mcp.ts`, `third-party.ts`, `platform-apis.ts`, `backfill.ts`, `backfill-verified.ts`) are free of `node:*` imports so they bundle
+`crons.ts`, `changes.ts`, `spoof-alerts.ts`, `test-links.ts`, `rdns.ts`, `dataset.ts`, `fabric.ts`, `fabric-admin.ts`, `fabric-access.ts`, `fabric-mcp.ts`, `third-party.ts`, `platform-apis.ts`, `api-calls.ts`, `backfill.ts`, `backfill-verified.ts`) are free of `node:*` imports so they bundle
 cleanly for Cloudflare Workers. Node-only SQLite/REST adapters live in `d1-client.ts` and CLI
 scripts live under `tools/` and `deploy-check.ts`. Every tracked top-level `.ts` module must appear
 in `map_one()` in `tools/fast-gate.sh` and in the table below (`tests/gate_mapping_test.ts`
@@ -48,11 +48,12 @@ enforces both):
 | `fabric-access.ts`, `fabric-mcp.ts`   | Checks a Cloudflare Access token; answers MCP over HTTP. Both are the same file on Paul's other Fabric sites. |
 | `third-party.ts`                      | Third-party fetch probes served from `THIRD_PARTY_ORIGIN` (this Worker's `workers.dev` address) under `/tp/{id}/{secret}/`, their own `third_party_hits` table, and the owner's report at `/_fabric/admin/third-party`. |
 | `platform-apis.ts`                    | Which platform APIs exist in each agent and signs of browser automation: the fixed lists, their part of `main.js`, the per-day, per-agent `platform_profiles` counts, and the owner's report at `/_fabric/admin/platform`. Names only, never values. |
+| `api-calls.ts`                        | Shims in `main.js` that note which page APIs other scripts call (WebMCP, page reading, finding what can be clicked, acting): names, rounded counts and order only, one batch per visit, the per-day, per-agent `api_call_profiles` counts, and the owner's report at `/_fabric/admin/api-calls`. |
 | `backfill.ts`                         | Recomputes trace stats & reconciles `ua_aggregates` in D1; imported by `crons.ts` and `tools/run-backfill.ts`.                                  |
 | `backfill-verified.ts`                | Re-tags traces with IPv4/IPv6 CIDR verdicts respecting explicit `ip_source` vs legacy Deno provenance; imported by `crons.ts` and `tools/run-backfill-verified.ts`.|
 | `deploy-check.ts`                     | Standalone deploy verification (`node deploy-check.ts`): samples `/api/health` for `CF_VERSION_METADATA.id`.                                      |
 | `vitest.config.ts`                    | Vitest runner configuration (Node environment, `tests/*_test.ts`).                                                                               |
-| `migrations/`                         | D1 SQL schema migrations (`0001_initial.sql`, `0002_rollups_and_signals.sql`, `0003_change_detector.sql`, `0004_stats_snapshots.sql`, `0005_probes_path_index.sql`, `0006_spoof_alerts.sql`, `0007_test_links.sql`, `0008_rdns_results.sql`, `0009_traces_filter_indexes.sql`, `0010_fabric.sql`, `0011_third_party_hits.sql`, `0012_platform_profiles.sql`).                                    |
+| `migrations/`                         | D1 SQL schema migrations (`0001_initial.sql`, `0002_rollups_and_signals.sql`, `0003_change_detector.sql`, `0004_stats_snapshots.sql`, `0005_probes_path_index.sql`, `0006_spoof_alerts.sql`, `0007_test_links.sql`, `0008_rdns_results.sql`, `0009_traces_filter_indexes.sql`, `0010_fabric.sql`, `0011_third_party_hits.sql`, `0012_platform_profiles.sql`, `0013_api_call_profiles.sql`).                                    |
 | `tools/`                              | Gate dispatchers (`fast-gate.sh`, `full-gate.sh`, `check.conf`, `check-cmd.sh`), Deno KV export/SQL/verify scripts, CLI backfill runners, and `tools/prod-probe-loop.ts`. |
 | `tests/`                              | Vitest suites + `tests/testenv.ts` (hermetic `:memory:` SQLite D1 + fail-closed `globalThis.fetch` blocker).                                    |
 | `docs/`                               | Gate budgets & mapping ([docs/speed.md](docs/speed.md)) and Deno KV cutover runbook ([docs/cloudflare-migration.md](docs/cloudflare-migration.md)).|
@@ -69,7 +70,7 @@ enforces both):
 | Guards only | `npm run test:guards`                     | —              | When touching the gate, config, docs, or `THREAT_MODEL.md`.    |
 
 `npm run check:all` (`fmt:check` via Biome + `lint:check` via Biome + `tsc --noEmit`) runs in both
-tiers. The tiers run across 23 suite files: 2 gate guards, 20 code suites, 1 real-browser journey
+tiers. The tiers run across 24 suite files: 2 gate guards, 21 code suites, 1 real-browser journey
 plus `tests/testenv.ts`.
 
 `CHECK_CMD` in `tools/check.conf` is empty so `fleet-check` auto-detects `npm test` from
@@ -103,6 +104,7 @@ verifies all three):
 | `dataset.ts`                                                                                                                                                      | `cron_test`, `http_test`                                                                                         |
 | `third-party.ts`                                                                                                                                                  | `third_party_test`, `fabric_test`, `http_test`                                                                  |
 | `platform-apis.ts`                                                                                                                                                | `platform_apis_test`, `fabric_test`, `unit_probes_test`, `http_test`                                            |
+| `api-calls.ts`                                                                                                                                                    | `api_calls_test`, `fabric_test`, `unit_probes_test`, `http_test`                                            |
 | `fabric.ts`, `fabric-admin.ts`, `fabric-access.ts`, `fabric-mcp.ts`, `tools/fabric-build.mjs`                                                                                                            | `fabric_test`, `http_test`                                                                                      |
 | `reports.ts`                                                                                                                                                       | `reports_test`, `http_test`, `scale_and_profiles_test`                                                          |
 | `views.ts`                                                                                                                                                         | `unit_views_test`, `unit_format_test`, `reports_test`, `http_test`                                              |

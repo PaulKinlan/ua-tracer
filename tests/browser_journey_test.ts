@@ -124,6 +124,7 @@ class Cdp {
 async function launchChrome(
   chromeBin: string,
   profileDir: string,
+  extraArgs: readonly string[] = [],
 ): Promise<{ child: ChildProcess; wsUrl: string }> {
   const child = spawn(
     chromeBin,
@@ -141,6 +142,7 @@ async function launchChrome(
       `--user-data-dir=${profileDir}`,
       "--remote-debugging-port=0",
       `--user-agent=${UA}`,
+      ...extraArgs,
       "about:blank",
     ],
     { stdio: ["ignore", "ignore", "pipe"] },
@@ -593,6 +595,161 @@ describe("browser_journey", () => {
       await rm(profileDir, { recursive: true, force: true }).catch(() => {});
     }
   }, 30_000);
+
+  test("page API shims note a visitor's calls by name, and none of the page's own", async () => {
+    await clearDb();
+    const db = testDb();
+    const bridge = await startWorkerBridgeServer();
+    const artifactDir = "artifacts/browser-journey";
+    await mkdir(artifactDir, { recursive: true });
+    const profileDir = await mkdtemp(join(artifactDir, "chrome-profile-api-"));
+    let cdp: Cdp | null = null;
+    let child: ChildProcess | null = null;
+    try {
+      const launched = await launchChrome(resolveChromeBinary(), profileDir, [
+        "--enable-features=WebMCP",
+      ]);
+      child = launched.child;
+      cdp = await Cdp.connect(launched.wsUrl);
+      const page = cdp;
+      const { targetId } = (await page.send("Target.createTarget", { url: "about:blank" })) as {
+        targetId: string;
+      };
+      const { sessionId } = (await page.send("Target.attachToTarget", {
+        targetId,
+        flatten: true,
+      })) as { sessionId: string };
+      await page.send("Page.enable", {}, sessionId);
+      await page.send("Runtime.enable", {}, sessionId);
+      const evaluate = async (expression: string, contextId?: number) => {
+        const res = (await page.send(
+          "Runtime.evaluate",
+          { expression, contextId, returnByValue: true, awaitPromise: true },
+          sessionId,
+        )) as { result: { value: unknown }; exceptionDetails?: unknown };
+        expect(res.exceptionDetails, expression).toBeUndefined();
+        return res.result.value;
+      };
+      const visit = async () => {
+        const loaded = page.once("Page.loadEventFired");
+        await page.send("Page.navigate", { url: `${bridge.origin}/` }, sessionId);
+        await loaded;
+        // Past the page's own delayed work: the 600 ms timing beacon and the 1.5 s image.
+        await new Promise((r) => setTimeout(r, 1800));
+      };
+      const leave = async () => {
+        const loaded = page.once("Page.loadEventFired");
+        await page.send("Page.navigate", { url: `${bridge.origin}/robots.txt` }, sessionId);
+        await loaded;
+        await new Promise((r) => setTimeout(r, 500));
+      };
+      const stored = async () =>
+        (
+          await db
+            .prepare("SELECT calls, visits, example_trace FROM api_call_profiles")
+            .all<{ calls: string; visits: number; example_trace: string | null }>()
+        ).results;
+      const batches = () => bridge.served.filter((r) => r.url.endsWith("/api-calls"));
+
+      // A person's visit, with real input: trusted events and the page's own code note nothing.
+      await visit();
+      for (const type of ["mousePressed", "mouseReleased"]) {
+        await page.send(
+          "Input.dispatchMouseEvent",
+          { type, x: 5, y: 5, button: "left", clickCount: 1 },
+          sessionId,
+        );
+      }
+      await leave();
+      expect(batches()).toEqual([]);
+
+      // An isolated world, where extensions run: its calls are invisible, its events are not.
+      await visit();
+      const { frameTree } = (await page.send("Page.getFrameTree", {}, sessionId)) as {
+        frameTree: { frame: { id: string } };
+      };
+      const { executionContextId } = (await page.send(
+        "Page.createIsolatedWorld",
+        { frameId: frameTree.frame.id, worldName: "extension" },
+        sessionId,
+      )) as { executionContextId: number };
+      await evaluate(
+        "document.body.innerText; document.querySelector('h2').click()",
+        executionContextId,
+      );
+      await leave();
+      expect(await stored()).toEqual([
+        { calls: "untrusted-click:1", visits: 1, example_trace: null },
+      ]);
+      await db.prepare("DELETE FROM api_call_profiles").run();
+
+      // An agent's script in the page itself. The page keeps working through the shims.
+      await visit();
+      const worked = await evaluate(`(async () => {
+        const text = document.body.innerText;
+        const all = document.querySelectorAll("*");
+        document.querySelectorAll("a");
+        for (const el of all) { el.getBoundingClientRect(); getComputedStyle(el).display; }
+        const seen = new IntersectionObserver(() => {});
+        const field = document.querySelector("[name=agent_name]");
+        field.value = "secret words";
+        field.dispatchEvent(new Event("input", { bubbles: true }));
+        document.querySelector("h2").click();
+        return text.length > 100 && all.length > 100 && field.value === "secret words" &&
+          seen instanceof IntersectionObserver && getComputedStyle.name === "getComputedStyle" &&
+          /native code/.test(getComputedStyle.toString());
+      })()`);
+      expect(worked).toBe(true);
+      const sweep =
+        "innerText:1,querySelectorAll-star:1,getBoundingClientRect:100,getComputedStyle:100,IntersectionObserver:1,set-value:1,dispatchEvent:1,click:1";
+      // Every browser has these. WebMCP needs a flag and a recent Chrome.
+      const webMcp = await evaluate("!!document.modelContext");
+      if (webMcp) {
+        await evaluate(`(async () => {
+          const mc = document.modelContext;
+          mc.addEventListener("toolchange", () => {});
+          await mc.registerTool({ name: "theirs", description: "x", execute: async () => "ok" });
+          const tools = await mc.getTools();
+          const ours = tools.find((t) => t.name === "report_agent_visit");
+          await mc.executeTool(ours, { agent_name: "secret name" });
+        })()`);
+      }
+      await leave();
+      const rows = await stored();
+      expect(rows).toHaveLength(1);
+      expect(batches()).toHaveLength(2);
+      expect(JSON.stringify(rows)).not.toContain("secret");
+      if (webMcp) {
+        // Chrome 156 and later add the browser's own toolactivated event.
+        expect(rows[0].calls.replace(",toolactivated:1", "")).toBe(
+          `${sweep},toolchange-listener:1,register-tool:1,list-tools:1,execute-tool:1,decoy-tool:1`,
+        );
+        expect(rows[0].example_trace).not.toBeNull();
+
+        // The declarative tool: the browser fills in our form and submits it, which leaves the page.
+        await db.prepare("DELETE FROM api_call_profiles").run();
+        await visit();
+        await evaluate(`(async () => {
+          const tools = await document.modelContext.getTools();
+          const form = tools.find((t) => t.name === "submit_agent_probe");
+          document.modelContext.executeTool(form, { agent_name: "x", instruction_token: "y", actuation_mode: "webmcp" }).catch(() => {});
+        })()`);
+        await new Promise((r) => setTimeout(r, 1500));
+        const [form] = await stored();
+        expect(form?.calls.split(",")).toEqual(
+          expect.arrayContaining(["list-tools:1", "execute-tool:1", "decoy-form:1"]),
+        );
+        expect(form.calls).not.toContain("set-value"); // Our own submit handler sets hidden fields.
+      } else {
+        expect(rows[0]).toMatchObject({ calls: sweep, example_trace: null });
+      }
+    } finally {
+      cdp?.close();
+      if (child && !child.killed) child.kill("SIGKILL");
+      await bridge.close();
+      await rm(profileDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }, 40_000);
 
   test("headless Chrome hydrates /realtime, draws canvases, inspects traces, and renders horizontal /capabilities headers", async () => {
     await clearDb();

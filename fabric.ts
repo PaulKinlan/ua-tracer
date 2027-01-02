@@ -14,6 +14,7 @@
 import { ALERT_FROM_ADDRESS, type EmailSenderBinding, hashPeerIp } from "./changes.ts";
 import { type AccessConfig, identify, isAccessConfigured, type Role } from "./fabric-access.ts";
 import { AUTHORS, fabricOwner } from "./fabric-admin.ts";
+import { apiCallOwnerReport } from "./api-calls.ts";
 import { platformOwnerReport } from "./platform-apis.ts";
 import { thirdPartyOwnerReport } from "./third-party.ts";
 import { CANONICAL_ORIGIN } from "./views.ts";
@@ -593,6 +594,7 @@ const OWNER_REPORTS: Readonly<
 > = {
   "third-party": thirdPartyOwnerReport,
   platform: platformOwnerReport,
+  "api-calls": apiCallOwnerReport,
 };
 
 /** The owner's page, the private reports and the agents' tools. No CORS header on any of it. */

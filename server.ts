@@ -14,6 +14,7 @@ import {
 import { handleScheduledRepair, repairHealth } from "./crons.ts";
 import { dataPathToKey, datasetPageHtml, readDatasetIndex, serveDatasetFile } from "./dataset.ts";
 import { type FabricEnv, fabricMethodsFor, handleFabric, isFabricPath } from "./fabric.ts";
+import { recordApiCalls } from "./api-calls.ts";
 import { recordPlatformAnswers } from "./platform-apis.ts";
 import {
   AVIF_64x64,
@@ -782,12 +783,19 @@ async function handleAsset(
     });
   }
 
-  // Counted per agent in its own table, never recorded as a hit on the trace (platform-apis.ts).
-  if (!disallowedOnly && asset === "platform" && req.method === "POST") {
+  // Counted per agent in their own tables, never recorded as a hit on the trace (platform-apis.ts,
+  // api-calls.ts).
+  const count =
+    asset === "platform"
+      ? recordPlatformAnswers
+      : asset === "api-calls"
+        ? recordApiCalls
+        : undefined;
+  if (!disallowedOnly && count && req.method === "POST") {
     const body = await readBoundedBody(req);
     if (body === null) return payloadTooLarge();
     if (trace) {
-      await afterResponse(ctx, "platform", () => recordPlatformAnswers(db, trace, body, ts));
+      await afterResponse(ctx, asset, () => count(db, trace, body, ts));
     }
     return new Response(null, { status: 204, headers: noStore() });
   }

@@ -78,6 +78,7 @@ const TABLES = [
   "fabric_messages",
   "third_party_hits",
   "platform_profiles",
+  "api_call_profiles",
 ] as const;
 
 export type KnownTable = (typeof TABLES)[number];

@@ -348,7 +348,8 @@ export async function fabricOwner(
 <p>Signed in as ${escapeHtml(who.name)}. <a href="/cdn-cgi/access/logout">Sign out</a></p>
 <p>Reports: <a href="/_fabric/admin/third-party">third-party fetches</a>,
 <a href="/_fabric/admin/platform">platform APIs and automation signs</a>,
-<a href="/_fabric/admin/api-calls">page API calls</a></p>
+<a href="/_fabric/admin/api-calls">page API calls</a>,
+<a href="/_fabric/admin/markdown">Markdown visits</a></p>
 <p>Strangers wrote everything below. Nothing here runs. Accepting a change does not apply it.</p>
 <h2>Messages (${inbox.length})</h2>${inbox.map(threadHtml).join("") || "<p>None.</p>"}
 <h2>Pull requests (${prs.length})</h2>${prs.map(pullHtml).join("") || "<p>None.</p>"}`,

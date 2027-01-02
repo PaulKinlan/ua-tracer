@@ -58,6 +58,7 @@ FAST_SUITES=(
   tests/third_party_test.ts
   tests/platform_apis_test.ts
   tests/api_calls_test.ts
+  tests/markdown_test.ts
 )
 
 # Real-browser suite (headless Chrome over a loopback bridge).
@@ -175,6 +176,12 @@ map_one() {
       ;;
     api-calls.ts)
       printf '%s\n' tests/api_calls_test.ts tests/fabric_test.ts tests/unit_probes_test.ts tests/http_test.ts
+      ;;
+    markdown.ts)
+      printf '%s\n' tests/markdown_test.ts tests/reports_test.ts tests/changes_test.ts tests/http_test.ts
+      ;;
+    markdown-probes.ts)
+      printf '%s\n' tests/markdown_test.ts tests/fabric_test.ts tests/http_test.ts
       ;;
     third-party.ts)
       printf '%s\n' tests/third_party_test.ts tests/fabric_test.ts tests/http_test.ts

@@ -87,6 +87,14 @@ at `/_fabric/admin/third-party`, next to the first-party result for the same kin
 `THIRD_PARTY_ORIGIN` in `wrangler.jsonc` to another hostname routed to this Worker to change the second
 site, or remove it to take the probes off the page.
 
+**Markdown visits.** A client whose `Accept` header prefers `text/markdown` over HTML gets Markdown from every
+page, at the same address; adding `.md` to a page's address works without the header. The Markdown
+homepage runs nothing, so it tests what the client does next. It writes the same kind of link many ways
+(inline, relative, reference, autolink, bare, in a table, footnote, HTML, code, front matter, a comment),
+adds images and a chain of three pages, and gives each its own address. Links to the site's real pages are
+tagged so that a follow-up counts towards the visit. The trace page lists what was requested, and the owner reads
+the totals per agent at `/_fabric/admin/markdown`.
+
 Each trace also records **Edge & State signals**:
 
 - **Cloudflare `request.cf` telemetry**: ASN, AS organization, country, edge PoP (`colo`), HTTP protocol (`HTTP/2`, `HTTP/3`), TLS version/cipher, and TCP/QUIC RTT.

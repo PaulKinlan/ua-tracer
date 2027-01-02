@@ -3,6 +3,7 @@
 // a spoofed UA can't change a verified cell. One `stats_snapshots` row refreshed at most hourly;
 // optional `?add=` columns compare unverified crawlers, social unfurlers, or browsers alongside.
 
+import { prefersMarkdown } from "./markdown.ts";
 import { SCORECARD_BOT_NAMES } from "./robots-scorecard.ts";
 import { readThroughSnapshot } from "./snapshots.ts";
 import {
@@ -854,7 +855,12 @@ export async function computeCapabilityMatrix(
   const features = CAPABILITY_FEATURES.map((f) => {
     const cells: Record<string, CapabilityCell> = {};
     for (const bot of bots) {
-      const samples = byFamily.get(bot.familySlug)?.samples ?? [];
+      const all = byFamily.get(bot.familySlug)?.samples ?? [];
+      // A visit that got the Markdown page was never offered the HTML page's features.
+      const samples =
+        f.group === "Transport & Identity"
+          ? all
+          : all.filter((s) => !prefersMarkdown(s.headers.accept));
       let count = 0;
       for (const s of samples) if (f.test(s)) count += 1;
       cells[bot.familySlug] = supportLevel(count, samples.length, f.inverted);

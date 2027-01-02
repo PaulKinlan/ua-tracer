@@ -79,6 +79,7 @@ const TABLES = [
   "third_party_hits",
   "platform_profiles",
   "api_call_profiles",
+  "markdown_hits",
 ] as const;
 
 export type KnownTable = (typeof TABLES)[number];
